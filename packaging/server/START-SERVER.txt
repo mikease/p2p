@@ -1,0 +1,43 @@
+Virtual LAN 服务端
+==================
+
+公网部署至少需要开放：
+  TCP 8080    协调、账号、好友和房间 API
+  UDP 3478    STUN 地址发现
+  UDP 3479    无法直连时的加密流量中继
+
+账号注册使用部署口令；协调器和中继还必须使用相同的票据密钥与内部校验口令：
+
+  $env:VIRTUAL_LAN_TOKEN="请替换为随机长口令"
+  $env:VIRTUAL_LAN_TICKET_SECRET="请替换为至少32字符且仅服务端保存的随机密钥"
+  $env:VIRTUAL_LAN_INTERNAL_TOKEN="请替换为另一段仅服务端保存的随机长口令"
+  $env:VIRTUAL_LAN_ADMIN_TOKEN="请替换为第三段至少32字符的管理员口令"
+  coordinator.exe -listen :8080 -social-state .\data\social.json
+  stun-server.exe -listen :3478
+  relay-server.exe -listen :3479
+
+票据密钥不要填写到桌面客户端，也不要发送给普通用户。桌面端登录后会自动申请绑定
+房间和设备的短期票据，并在到期前自动续期。协调器与中继的票据密钥和
+`-ticket-ttl` 必须一致。未配置票据密钥时会进入兼容口令模式，只能用于本地开发。
+
+中继默认调用本机 http://127.0.0.1:8080/v1/tickets/introspect 实时确认房间成员
+状态。如果中继与协调器不在同一台机器，请在中继上设置：
+
+  $env:VIRTUAL_LAN_TICKET_INTROSPECTION_URL="https://你的协调服务器/v1/tickets/introspect"
+
+协调器和中继的 VIRTUAL_LAN_INTERNAL_TOKEN 必须一致，且不能交给客户端。
+
+管理员口令只配置在协调器上。以下操作会撤销现有登录会话和房间票据：
+
+  $headers=@{"X-Virtual-LAN-Admin-Token"=$env:VIRTUAL_LAN_ADMIN_TOKEN}
+  Invoke-RestMethod -Method Post -Headers $headers http://127.0.0.1:8080/v1/admin/users/用户名/disable
+  Invoke-RestMethod -Method Post -Headers $headers http://127.0.0.1:8080/v1/admin/users/用户名/enable
+  Invoke-RestMethod -Method Post -Headers $headers http://127.0.0.1:8080/v1/admin/users/用户名/revoke-sessions
+
+管理接口必须限制在可信管理网络并使用 HTTPS，禁止向普通用户分发管理员口令。
+安全事件默认追加到 .\bin\coordinator-audit.jsonl，不记录密码、设备凭据、票据或口令。
+可用 -audit-log 修改位置。票据内省默认按来源限制为每秒 200 次、突发 400 次。
+
+生产环境应把 TCP 8080 放在 HTTPS 反向代理后面，不要把明文 HTTP 直接暴露到公网。
+STUN 和中继服务必须能从公网直接访问对应 UDP 端口。房主在界面移除成员后，
+协调器会立即拒绝该成员的旧票据，中继最迟在下一次五秒登记时删除旧端点。

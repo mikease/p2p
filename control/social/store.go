@@ -1,0 +1,1099 @@
+// Package social provides the user, friend, and room model used by the
+// desktop application. Network packet coordination remains in control/server.
+package social
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+var (
+	ErrUnauthorized       = errors.New("unauthorized")
+	ErrAccountDisabled    = errors.New("account is disabled")
+	ErrInvalidInput       = errors.New("invalid input")
+	ErrUsernameTaken      = errors.New("username is already taken")
+	ErrDeviceRegistered   = errors.New("device is already registered")
+	ErrUserNotFound       = errors.New("user not found")
+	ErrRequestNotFound    = errors.New("friend request not found")
+	ErrAlreadyFriends     = errors.New("users are already friends")
+	ErrRequestExists      = errors.New("friend request already exists")
+	ErrRoomNotFound       = errors.New("room not found")
+	ErrRoomMemberMissing  = errors.New("room member not found")
+	ErrRoomAccessDenied   = errors.New("room access denied")
+	ErrFriendRequired     = errors.New("room invitations require an accepted friend")
+	ErrAlreadyRoomMember  = errors.New("user is already a room member")
+	ErrMessageRateLimited = errors.New("message rate limit exceeded")
+)
+
+var (
+	usernamePattern = regexp.MustCompile(`^[a-z0-9_]{3,24}$`)
+	clientIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{8,128}$`)
+)
+
+const (
+	maxRoomMessages = 1000
+	maxMessageBytes = 2000
+)
+
+type User struct {
+	ID              string    `json:"id"`
+	Username        string    `json:"username"`
+	DisplayName     string    `json:"display_name"`
+	DeviceID        string    `json:"device_id"`
+	DevicePublicKey string    `json:"device_public_key,omitempty"`
+	Disabled        bool      `json:"disabled,omitempty"`
+	SecurityVersion uint64    `json:"security_version"`
+	CredentialHash  string    `json:"credential_hash"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+type UserView struct {
+	ID          string    `json:"id"`
+	Username    string    `json:"username"`
+	DisplayName string    `json:"display_name"`
+	Online      bool      `json:"online"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+type Friendship struct {
+	First     string    `json:"first"`
+	Second    string    `json:"second"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type FriendRequest struct {
+	ID        string    `json:"id"`
+	FromID    string    `json:"from_id"`
+	ToID      string    `json:"to_id"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type FriendRequestView struct {
+	ID        string    `json:"id"`
+	User      UserView  `json:"user"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type RoomMember struct {
+	UserID        string    `json:"user_id"`
+	Role          string    `json:"role"`
+	AccessVersion uint64    `json:"access_version"`
+	JoinedAt      time.Time `json:"joined_at"`
+}
+
+type Room struct {
+	ID                  string                `json:"id"`
+	Name                string                `json:"name"`
+	OwnerID             string                `json:"owner_id"`
+	InviteCode          string                `json:"invite_code"`
+	Members             map[string]RoomMember `json:"members"`
+	AccessVersions      map[string]uint64     `json:"access_versions"`
+	Messages            []ChatMessage         `json:"messages,omitempty"`
+	ReadSequences       map[string]uint64     `json:"read_sequences,omitempty"`
+	NextMessageSequence uint64                `json:"next_message_sequence,omitempty"`
+	CreatedAt           time.Time             `json:"created_at"`
+}
+
+type ChatMessage struct {
+	ID        string    `json:"id"`
+	RoomID    string    `json:"room_id"`
+	SenderID  string    `json:"sender_id"`
+	ClientID  string    `json:"client_id"`
+	Text      string    `json:"text"`
+	Sequence  uint64    `json:"sequence"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type ChatMessageView struct {
+	ID        string    `json:"id"`
+	RoomID    string    `json:"room_id"`
+	Sender    UserView  `json:"sender"`
+	ClientID  string    `json:"client_id"`
+	Text      string    `json:"text"`
+	Sequence  uint64    `json:"sequence"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type ChatHistory struct {
+	Messages       []ChatMessageView `json:"messages"`
+	LatestSequence uint64            `json:"latest_sequence"`
+	ReadSequence   uint64            `json:"read_sequence"`
+	UnreadCount    int               `json:"unread_count"`
+}
+
+type RoomMemberView struct {
+	User     UserView  `json:"user"`
+	Role     string    `json:"role"`
+	JoinedAt time.Time `json:"joined_at"`
+}
+
+type RoomView struct {
+	ID          string           `json:"id"`
+	Name        string           `json:"name"`
+	OwnerID     string           `json:"owner_id"`
+	InviteCode  string           `json:"invite_code"`
+	Members     []RoomMemberView `json:"members"`
+	UnreadCount int              `json:"unread_count"`
+	CreatedAt   time.Time        `json:"created_at"`
+}
+
+type Snapshot struct {
+	Me       UserView            `json:"me"`
+	Friends  []UserView          `json:"friends"`
+	Incoming []FriendRequestView `json:"incoming"`
+	Outgoing []FriendRequestView `json:"outgoing"`
+	Rooms    []RoomView          `json:"rooms"`
+}
+
+type persistentState struct {
+	Users       map[string]*User          `json:"users"`
+	Usernames   map[string]string         `json:"usernames"`
+	Sessions    map[string]string         `json:"sessions"`
+	Friendships map[string]Friendship     `json:"friendships"`
+	Requests    map[string]*FriendRequest `json:"requests"`
+	Rooms       map[string]*Room          `json:"rooms"`
+	Invites     map[string]string         `json:"invites"`
+}
+
+type Store struct {
+	mu           sync.Mutex
+	path         string
+	state        persistentState
+	lastSeen     map[string]time.Time
+	messageTimes map[string][]time.Time
+	now          func() time.Time
+}
+
+func NewStore(path string) (*Store, error) {
+	s := &Store{path: path, lastSeen: make(map[string]time.Time), messageTimes: make(map[string][]time.Time), now: time.Now}
+	s.state = emptyState()
+	if path == "" {
+		return s, nil
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return s, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read social state: %w", err)
+	}
+	if err := json.Unmarshal(data, &s.state); err != nil {
+		return nil, fmt.Errorf("decode social state: %w", err)
+	}
+	s.normalize()
+	return s, nil
+}
+
+func emptyState() persistentState {
+	return persistentState{
+		Users: make(map[string]*User), Usernames: make(map[string]string),
+		Sessions: make(map[string]string), Friendships: make(map[string]Friendship),
+		Requests: make(map[string]*FriendRequest), Rooms: make(map[string]*Room),
+		Invites: make(map[string]string),
+	}
+}
+
+func (s *Store) normalize() {
+	if s.state.Users == nil {
+		s.state.Users = make(map[string]*User)
+	}
+	if s.state.Usernames == nil {
+		s.state.Usernames = make(map[string]string)
+	}
+	if s.state.Sessions == nil {
+		s.state.Sessions = make(map[string]string)
+	}
+	if s.state.Friendships == nil {
+		s.state.Friendships = make(map[string]Friendship)
+	}
+	if s.state.Requests == nil {
+		s.state.Requests = make(map[string]*FriendRequest)
+	}
+	if s.state.Rooms == nil {
+		s.state.Rooms = make(map[string]*Room)
+	}
+	if s.state.Invites == nil {
+		s.state.Invites = make(map[string]string)
+	}
+	for _, room := range s.state.Rooms {
+		if room.Members == nil {
+			room.Members = make(map[string]RoomMember)
+		}
+		if room.AccessVersions == nil {
+			room.AccessVersions = make(map[string]uint64)
+		}
+		if room.ReadSequences == nil {
+			room.ReadSequences = make(map[string]uint64)
+		}
+		for userID, member := range room.Members {
+			version := member.AccessVersion
+			if version == 0 {
+				version = room.AccessVersions[userID]
+			}
+			if version == 0 {
+				version = 1
+			}
+			member.AccessVersion = version
+			room.Members[userID] = member
+			if room.AccessVersions[userID] < version {
+				room.AccessVersions[userID] = version
+			}
+		}
+		for index := range room.Messages {
+			if room.Messages[index].Sequence == 0 {
+				room.NextMessageSequence++
+				room.Messages[index].Sequence = room.NextMessageSequence
+			}
+			if room.NextMessageSequence < room.Messages[index].Sequence {
+				room.NextMessageSequence = room.Messages[index].Sequence
+			}
+		}
+		if len(room.Messages) > maxRoomMessages {
+			room.Messages = append([]ChatMessage(nil), room.Messages[len(room.Messages)-maxRoomMessages:]...)
+		}
+	}
+	for _, user := range s.state.Users {
+		if user.SecurityVersion == 0 {
+			user.SecurityVersion = 1
+		}
+	}
+}
+
+type RegisterRequest struct {
+	Username        string `json:"username"`
+	DisplayName     string `json:"display_name"`
+	DeviceID        string `json:"device_id"`
+	DevicePublicKey string `json:"device_public_key"`
+	Credential      string `json:"credential"`
+}
+
+type LoginRequest struct {
+	Username        string `json:"username"`
+	Credential      string `json:"credential"`
+	DeviceID        string `json:"device_id"`
+	DevicePublicKey string `json:"device_public_key"`
+}
+
+type Session struct {
+	Token string   `json:"token"`
+	User  UserView `json:"user"`
+}
+
+type DataPlaneGrant struct {
+	AccessVersion  uint64
+	AccountVersion uint64
+}
+
+type AccountStatus struct {
+	UserID          string `json:"user_id"`
+	Username        string `json:"username"`
+	Disabled        bool   `json:"disabled"`
+	RevokedSessions int    `json:"revoked_sessions"`
+	SecurityVersion uint64 `json:"security_version"`
+}
+
+func (s *Store) Register(req RegisterRequest) (Session, error) {
+	username := strings.ToLower(strings.TrimSpace(req.Username))
+	displayName := strings.TrimSpace(req.DisplayName)
+	credentialHash, err := validateRegistration(username, displayName, req.DeviceID, req.DevicePublicKey, req.Credential)
+	if err != nil {
+		return Session{}, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.state.Usernames[username]; exists {
+		return Session{}, ErrUsernameTaken
+	}
+	for _, user := range s.state.Users {
+		if user.DeviceID == req.DeviceID {
+			return Session{}, ErrDeviceRegistered
+		}
+	}
+	now := s.now()
+	userID, err := randomID("usr_", 12)
+	if err != nil {
+		return Session{}, err
+	}
+	user := &User{
+		ID: userID, Username: username, DisplayName: displayName, DeviceID: req.DeviceID,
+		DevicePublicKey: req.DevicePublicKey, SecurityVersion: 1,
+		CredentialHash: credentialHash, CreatedAt: now,
+	}
+	s.state.Users[userID] = user
+	s.state.Usernames[username] = userID
+	token, err := s.issueSessionLocked(userID)
+	if err != nil {
+		return Session{}, err
+	}
+	s.lastSeen[userID] = now
+	if err := s.saveLocked(); err != nil {
+		return Session{}, err
+	}
+	return Session{Token: token, User: s.userViewLocked(userID, now)}, nil
+}
+
+func (s *Store) Login(req LoginRequest) (Session, error) {
+	username := strings.ToLower(strings.TrimSpace(req.Username))
+	credentialHash, err := hashCredential(req.Credential)
+	if err != nil {
+		return Session{}, ErrUnauthorized
+	}
+	if !validDevicePublicKey(req.DevicePublicKey) || req.DeviceID == "" {
+		return Session{}, ErrUnauthorized
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	userID := s.state.Usernames[username]
+	user := s.state.Users[userID]
+	if user == nil || user.DeviceID != req.DeviceID || subtle.ConstantTimeCompare([]byte(user.CredentialHash), []byte(credentialHash)) != 1 {
+		return Session{}, ErrUnauthorized
+	}
+	if user.Disabled {
+		return Session{}, ErrAccountDisabled
+	}
+	if user.DevicePublicKey == "" {
+		// Migrate accounts created before public-key pinning after both the
+		// local credential and registered node ID have been verified.
+		user.DevicePublicKey = req.DevicePublicKey
+	} else if subtle.ConstantTimeCompare([]byte(user.DevicePublicKey), []byte(req.DevicePublicKey)) != 1 {
+		return Session{}, ErrUnauthorized
+	}
+	token, err := s.issueSessionLocked(userID)
+	if err != nil {
+		return Session{}, err
+	}
+	now := s.now()
+	s.lastSeen[userID] = now
+	if err := s.saveLocked(); err != nil {
+		return Session{}, err
+	}
+	return Session{Token: token, User: s.userViewLocked(userID, now)}, nil
+}
+
+func validateRegistration(username, displayName, deviceID, devicePublicKey, credential string) (string, error) {
+	if !usernamePattern.MatchString(username) || len(displayName) < 1 || len(displayName) > 32 || len(deviceID) < 3 || len(deviceID) > 128 || strings.ContainsAny(deviceID, "\x00\r\n") || !validDevicePublicKey(devicePublicKey) {
+		return "", ErrInvalidInput
+	}
+	hash, err := hashCredential(credential)
+	if err != nil {
+		return "", ErrInvalidInput
+	}
+	return hash, nil
+}
+
+func validDevicePublicKey(encoded string) bool {
+	raw, err := base64.RawStdEncoding.DecodeString(encoded)
+	return err == nil && len(raw) == 32
+}
+
+func hashCredential(encoded string) (string, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil || len(raw) < 32 {
+		return "", ErrInvalidInput
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func (s *Store) issueSessionLocked(userID string) (string, error) {
+	token, err := randomToken(32)
+	if err != nil {
+		return "", err
+	}
+	s.state.Sessions[tokenHash(token)] = userID
+	return token, nil
+}
+
+func (s *Store) Authenticate(token string) (string, error) {
+	if token == "" {
+		return "", ErrUnauthorized
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	userID := s.state.Sessions[tokenHash(token)]
+	user := s.state.Users[userID]
+	if user == nil || user.Disabled {
+		return "", ErrUnauthorized
+	}
+	s.lastSeen[userID] = s.now()
+	return userID, nil
+}
+
+func (s *Store) SearchUsers(actorID, query string) []UserView {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	query = strings.ToLower(strings.TrimSpace(query))
+	if query == "" {
+		return []UserView{}
+	}
+	now := s.now()
+	users := make([]UserView, 0)
+	for id, user := range s.state.Users {
+		if id == actorID || user.Disabled {
+			continue
+		}
+		if strings.Contains(user.Username, query) || strings.Contains(strings.ToLower(user.DisplayName), query) {
+			users = append(users, s.userViewLocked(id, now))
+		}
+	}
+	sort.Slice(users, func(i, j int) bool { return users[i].Username < users[j].Username })
+	if len(users) > 20 {
+		users = users[:20]
+	}
+	return users
+}
+
+func (s *Store) RequestFriend(actorID, username string) (FriendRequestView, error) {
+	username = strings.ToLower(strings.TrimSpace(username))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	targetID := s.state.Usernames[username]
+	if targetID == "" || targetID == actorID || s.state.Users[targetID] == nil || s.state.Users[targetID].Disabled {
+		return FriendRequestView{}, ErrUserNotFound
+	}
+	if s.areFriendsLocked(actorID, targetID) {
+		return FriendRequestView{}, ErrAlreadyFriends
+	}
+	for _, request := range s.state.Requests {
+		if (request.FromID == actorID && request.ToID == targetID) || (request.FromID == targetID && request.ToID == actorID) {
+			return FriendRequestView{}, ErrRequestExists
+		}
+	}
+	id, err := randomID("frq_", 10)
+	if err != nil {
+		return FriendRequestView{}, err
+	}
+	now := s.now()
+	request := &FriendRequest{ID: id, FromID: actorID, ToID: targetID, CreatedAt: now}
+	s.state.Requests[id] = request
+	if err := s.saveLocked(); err != nil {
+		return FriendRequestView{}, err
+	}
+	return FriendRequestView{ID: id, User: s.userViewLocked(targetID, now), CreatedAt: now}, nil
+}
+
+func (s *Store) AcceptFriend(actorID, requestID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	request := s.state.Requests[requestID]
+	if request == nil || request.ToID != actorID {
+		return ErrRequestNotFound
+	}
+	now := s.now()
+	first, second := orderedPair(request.FromID, request.ToID)
+	s.state.Friendships[pairKey(first, second)] = Friendship{First: first, Second: second, CreatedAt: now}
+	delete(s.state.Requests, requestID)
+	return s.saveLocked()
+}
+
+func (s *Store) CreateRoom(actorID, name string) (RoomView, error) {
+	name = strings.TrimSpace(name)
+	if len(name) < 1 || len(name) > 40 {
+		return RoomView{}, ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state.Users[actorID] == nil || s.state.Users[actorID].Disabled {
+		return RoomView{}, ErrUnauthorized
+	}
+	id, err := randomID("room_", 12)
+	if err != nil {
+		return RoomView{}, err
+	}
+	inviteCode, err := s.inviteCodeLocked()
+	if err != nil {
+		return RoomView{}, err
+	}
+	now := s.now()
+	room := &Room{
+		ID: id, Name: name, OwnerID: actorID, InviteCode: inviteCode,
+		Members:        map[string]RoomMember{actorID: {UserID: actorID, Role: "owner", AccessVersion: 1, JoinedAt: now}},
+		AccessVersions: map[string]uint64{actorID: 1}, ReadSequences: map[string]uint64{actorID: 0}, CreatedAt: now,
+	}
+	s.state.Rooms[id] = room
+	s.state.Invites[inviteCode] = id
+	if err := s.saveLocked(); err != nil {
+		return RoomView{}, err
+	}
+	return s.roomViewLocked(room, now), nil
+}
+
+func (s *Store) JoinRoom(actorID, inviteCode string) (RoomView, error) {
+	inviteCode = strings.ToUpper(strings.TrimSpace(inviteCode))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	room := s.state.Rooms[s.state.Invites[inviteCode]]
+	if room == nil || s.state.Users[actorID] == nil || s.state.Users[actorID].Disabled {
+		return RoomView{}, ErrRoomNotFound
+	}
+	if _, exists := room.Members[actorID]; exists {
+		return RoomView{}, ErrAlreadyRoomMember
+	}
+	now := s.now()
+	room.Members[actorID] = RoomMember{UserID: actorID, Role: "member", AccessVersion: s.nextAccessVersionLocked(room, actorID), JoinedAt: now}
+	room.ReadSequences[actorID] = room.NextMessageSequence
+	if err := s.saveLocked(); err != nil {
+		return RoomView{}, err
+	}
+	return s.roomViewLocked(room, now), nil
+}
+
+func (s *Store) InviteFriend(actorID, roomID, targetID string) (RoomView, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	room := s.state.Rooms[roomID]
+	if room == nil {
+		return RoomView{}, ErrRoomNotFound
+	}
+	if room.OwnerID != actorID {
+		return RoomView{}, ErrRoomAccessDenied
+	}
+	if s.state.Users[targetID] == nil || s.state.Users[targetID].Disabled {
+		return RoomView{}, ErrUserNotFound
+	}
+	if !s.areFriendsLocked(actorID, targetID) {
+		return RoomView{}, ErrFriendRequired
+	}
+	if _, exists := room.Members[targetID]; exists {
+		return RoomView{}, ErrAlreadyRoomMember
+	}
+	now := s.now()
+	room.Members[targetID] = RoomMember{UserID: targetID, Role: "member", AccessVersion: s.nextAccessVersionLocked(room, targetID), JoinedAt: now}
+	room.ReadSequences[targetID] = room.NextMessageSequence
+	if err := s.saveLocked(); err != nil {
+		return RoomView{}, err
+	}
+	return s.roomViewLocked(room, now), nil
+}
+
+func (s *Store) Snapshot(actorID string) (Snapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state.Users[actorID] == nil || s.state.Users[actorID].Disabled {
+		return Snapshot{}, ErrUnauthorized
+	}
+	now := s.now()
+	s.lastSeen[actorID] = now
+	result := Snapshot{Me: s.userViewLocked(actorID, now), Friends: []UserView{}, Incoming: []FriendRequestView{}, Outgoing: []FriendRequestView{}, Rooms: []RoomView{}}
+	for _, friendship := range s.state.Friendships {
+		friendID := ""
+		if friendship.First == actorID {
+			friendID = friendship.Second
+		}
+		if friendship.Second == actorID {
+			friendID = friendship.First
+		}
+		if friendID != "" {
+			result.Friends = append(result.Friends, s.userViewLocked(friendID, now))
+		}
+	}
+	for _, request := range s.state.Requests {
+		if request.ToID == actorID {
+			result.Incoming = append(result.Incoming, FriendRequestView{ID: request.ID, User: s.userViewLocked(request.FromID, now), CreatedAt: request.CreatedAt})
+		}
+		if request.FromID == actorID {
+			result.Outgoing = append(result.Outgoing, FriendRequestView{ID: request.ID, User: s.userViewLocked(request.ToID, now), CreatedAt: request.CreatedAt})
+		}
+	}
+	for _, room := range s.state.Rooms {
+		if _, member := room.Members[actorID]; member {
+			view := s.roomViewLocked(room, now)
+			view.UnreadCount = s.unreadCountLocked(room, actorID)
+			result.Rooms = append(result.Rooms, view)
+		}
+	}
+	sort.Slice(result.Friends, func(i, j int) bool { return result.Friends[i].Username < result.Friends[j].Username })
+	sort.Slice(result.Incoming, func(i, j int) bool { return result.Incoming[i].CreatedAt.Before(result.Incoming[j].CreatedAt) })
+	sort.Slice(result.Outgoing, func(i, j int) bool { return result.Outgoing[i].CreatedAt.Before(result.Outgoing[j].CreatedAt) })
+	sort.Slice(result.Rooms, func(i, j int) bool { return result.Rooms[i].CreatedAt.Before(result.Rooms[j].CreatedAt) })
+	return result, nil
+}
+
+// RoomDeviceAccess verifies membership and returns the current grant version
+// that must be embedded in newly issued data-plane tickets.
+func (s *Store) RoomDeviceAccess(actorID, roomID, nodeID string) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.roomDeviceAccessLocked(actorID, roomID, nodeID)
+}
+
+// RoomDeviceAccessWithIdentity pins legacy accounts only after checking their
+// device credential, then requires the same public key for every later ticket.
+func (s *Store) RoomDeviceAccessWithIdentity(actorID, roomID, nodeID, publicKey, credential string) (DataPlaneGrant, error) {
+	if !validDevicePublicKey(publicKey) {
+		return DataPlaneGrant{}, ErrRoomAccessDenied
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	version, err := s.roomDeviceAccessLocked(actorID, roomID, nodeID)
+	if err != nil {
+		return DataPlaneGrant{}, err
+	}
+	user := s.state.Users[actorID]
+	if user.DevicePublicKey == "" {
+		credentialHash, hashErr := hashCredential(credential)
+		if hashErr != nil || subtle.ConstantTimeCompare([]byte(user.CredentialHash), []byte(credentialHash)) != 1 {
+			return DataPlaneGrant{}, ErrRoomAccessDenied
+		}
+		user.DevicePublicKey = publicKey
+		if err := s.saveLocked(); err != nil {
+			return DataPlaneGrant{}, err
+		}
+	} else if subtle.ConstantTimeCompare([]byte(user.DevicePublicKey), []byte(publicKey)) != 1 {
+		return DataPlaneGrant{}, ErrRoomAccessDenied
+	}
+	return DataPlaneGrant{AccessVersion: version, AccountVersion: user.SecurityVersion}, nil
+}
+
+func (s *Store) roomDeviceAccessLocked(actorID, roomID, nodeID string) (uint64, error) {
+	user := s.state.Users[actorID]
+	if user == nil || user.Disabled {
+		return 0, ErrUnauthorized
+	}
+	room := s.state.Rooms[roomID]
+	if room == nil {
+		return 0, ErrRoomNotFound
+	}
+	member, exists := room.Members[actorID]
+	if !exists || user.DeviceID != nodeID || member.AccessVersion == 0 {
+		return 0, ErrRoomAccessDenied
+	}
+	return member.AccessVersion, nil
+}
+
+func (s *Store) AuthorizeRoomDevice(actorID, roomID, nodeID string) error {
+	_, err := s.RoomDeviceAccess(actorID, roomID, nodeID)
+	return err
+}
+
+// AuthorizeTicket checks live room membership. It deliberately runs after
+// cryptographic ticket verification so removing a member revokes an otherwise
+// unexpired ticket immediately.
+func (s *Store) AuthorizeTicket(userID, roomID, nodeID string, accessVersion, accountVersion uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.authorizeTicketLocked(userID, roomID, nodeID, accessVersion, accountVersion, "")
+}
+
+// AuthorizeNetworkIdentity additionally pins a heartbeat to the X25519 public
+// key recorded for the account's device.
+func (s *Store) AuthorizeNetworkIdentity(userID, roomID, nodeID string, accessVersion, accountVersion uint64, publicKey string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.authorizeTicketLocked(userID, roomID, nodeID, accessVersion, accountVersion, publicKey)
+}
+
+// SendRoomMessage persists one idempotent room message. The client-generated
+// ID lets a desktop safely retry after losing the HTTP response.
+func (s *Store) SendRoomMessage(actorID, roomID, clientID, text string) (ChatMessageView, bool, []string, error) {
+	text = strings.TrimSpace(text)
+	if !clientIDPattern.MatchString(clientID) || text == "" || len(text) > maxMessageBytes || !utf8.ValidString(text) || strings.ContainsRune(text, 0) {
+		return ChatMessageView{}, false, nil, ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := s.state.Users[actorID]
+	room := s.state.Rooms[roomID]
+	if user == nil || user.Disabled {
+		return ChatMessageView{}, false, nil, ErrUnauthorized
+	}
+	if room == nil {
+		return ChatMessageView{}, false, nil, ErrRoomNotFound
+	}
+	if _, member := room.Members[actorID]; !member {
+		return ChatMessageView{}, false, nil, ErrRoomAccessDenied
+	}
+	for index := len(room.Messages) - 1; index >= 0; index-- {
+		message := room.Messages[index]
+		if message.SenderID == actorID && message.ClientID == clientID {
+			return s.chatMessageViewLocked(message, s.now()), false, nil, nil
+		}
+	}
+	now := s.now()
+	cutoff := now.Add(-10 * time.Second)
+	times := s.messageTimes[actorID]
+	firstLive := 0
+	for firstLive < len(times) && times[firstLive].Before(cutoff) {
+		firstLive++
+	}
+	times = append([]time.Time(nil), times[firstLive:]...)
+	if len(times) >= 20 {
+		s.messageTimes[actorID] = times
+		return ChatMessageView{}, false, nil, ErrMessageRateLimited
+	}
+	messageID, err := randomID("msg_", 12)
+	if err != nil {
+		return ChatMessageView{}, false, nil, err
+	}
+	room.NextMessageSequence++
+	if room.NextMessageSequence == 0 {
+		room.NextMessageSequence = 1
+	}
+	message := ChatMessage{
+		ID: messageID, RoomID: roomID, SenderID: actorID, ClientID: clientID,
+		Text: text, Sequence: room.NextMessageSequence, CreatedAt: now,
+	}
+	room.Messages = append(room.Messages, message)
+	if len(room.Messages) > maxRoomMessages {
+		room.Messages = append([]ChatMessage(nil), room.Messages[len(room.Messages)-maxRoomMessages:]...)
+	}
+	if room.ReadSequences == nil {
+		room.ReadSequences = make(map[string]uint64)
+	}
+	room.ReadSequences[actorID] = message.Sequence
+	s.messageTimes[actorID] = append(times, now)
+	if err := s.saveLocked(); err != nil {
+		return ChatMessageView{}, false, nil, err
+	}
+	recipients := make([]string, 0, len(room.Members))
+	for userID := range room.Members {
+		if memberUser := s.state.Users[userID]; memberUser != nil && !memberUser.Disabled {
+			recipients = append(recipients, userID)
+		}
+	}
+	sort.Strings(recipients)
+	return s.chatMessageViewLocked(message, now), true, recipients, nil
+}
+
+func (s *Store) ListRoomMessages(actorID, roomID string, after uint64, hasAfter bool, limit int) (ChatHistory, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := s.state.Users[actorID]
+	room := s.state.Rooms[roomID]
+	if user == nil || user.Disabled {
+		return ChatHistory{}, ErrUnauthorized
+	}
+	if room == nil {
+		return ChatHistory{}, ErrRoomNotFound
+	}
+	if _, member := room.Members[actorID]; !member {
+		return ChatHistory{}, ErrRoomAccessDenied
+	}
+	start := 0
+	if hasAfter {
+		for start < len(room.Messages) && room.Messages[start].Sequence <= after {
+			start++
+		}
+	} else if len(room.Messages) > limit {
+		start = len(room.Messages) - limit
+	}
+	end := start + limit
+	if end > len(room.Messages) {
+		end = len(room.Messages)
+	}
+	now := s.now()
+	history := ChatHistory{
+		Messages: make([]ChatMessageView, 0, end-start), LatestSequence: room.NextMessageSequence,
+		ReadSequence: room.ReadSequences[actorID], UnreadCount: s.unreadCountLocked(room, actorID),
+	}
+	for _, message := range room.Messages[start:end] {
+		history.Messages = append(history.Messages, s.chatMessageViewLocked(message, now))
+	}
+	return history, nil
+}
+
+func (s *Store) MarkRoomRead(actorID, roomID string, sequence uint64) (ChatHistory, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := s.state.Users[actorID]
+	room := s.state.Rooms[roomID]
+	if user == nil || user.Disabled {
+		return ChatHistory{}, ErrUnauthorized
+	}
+	if room == nil {
+		return ChatHistory{}, ErrRoomNotFound
+	}
+	if _, member := room.Members[actorID]; !member {
+		return ChatHistory{}, ErrRoomAccessDenied
+	}
+	if sequence > room.NextMessageSequence {
+		return ChatHistory{}, ErrInvalidInput
+	}
+	if room.ReadSequences == nil {
+		room.ReadSequences = make(map[string]uint64)
+	}
+	if sequence > room.ReadSequences[actorID] {
+		room.ReadSequences[actorID] = sequence
+		if err := s.saveLocked(); err != nil {
+			return ChatHistory{}, err
+		}
+	}
+	return ChatHistory{
+		Messages: []ChatMessageView{}, LatestSequence: room.NextMessageSequence,
+		ReadSequence: room.ReadSequences[actorID], UnreadCount: s.unreadCountLocked(room, actorID),
+	}, nil
+}
+
+func (s *Store) chatMessageViewLocked(message ChatMessage, now time.Time) ChatMessageView {
+	return ChatMessageView{
+		ID: message.ID, RoomID: message.RoomID, Sender: s.userViewLocked(message.SenderID, now),
+		ClientID: message.ClientID, Text: message.Text, Sequence: message.Sequence, CreatedAt: message.CreatedAt,
+	}
+}
+
+func (s *Store) unreadCountLocked(room *Room, userID string) int {
+	read := room.ReadSequences[userID]
+	if read >= room.NextMessageSequence {
+		return 0
+	}
+	unread := room.NextMessageSequence - read
+	if unread > maxRoomMessages {
+		unread = maxRoomMessages
+	}
+	return int(unread)
+}
+
+func (s *Store) authorizeTicketLocked(userID, roomID, nodeID string, accessVersion, accountVersion uint64, publicKey string) error {
+	user := s.state.Users[userID]
+	room := s.state.Rooms[roomID]
+	if user == nil || user.Disabled || room == nil {
+		return ErrRoomAccessDenied
+	}
+	member, exists := room.Members[userID]
+	if !exists || user.DeviceID != nodeID || member.AccessVersion != accessVersion || user.SecurityVersion != accountVersion {
+		return ErrRoomAccessDenied
+	}
+	if publicKey != "" && (user.DevicePublicKey == "" || subtle.ConstantTimeCompare([]byte(user.DevicePublicKey), []byte(publicKey)) != 1) {
+		return ErrRoomAccessDenied
+	}
+	return nil
+}
+
+// SetUserDisabled changes account availability, revokes every session, and
+// advances the account version so outstanding room tickets stop working.
+func (s *Store) SetUserDisabled(username string, disabled bool) (AccountStatus, error) {
+	username = strings.ToLower(strings.TrimSpace(username))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := s.state.Users[s.state.Usernames[username]]
+	if user == nil {
+		return AccountStatus{}, ErrUserNotFound
+	}
+	revoked := 0
+	if user.Disabled != disabled {
+		user.Disabled = disabled
+		user.SecurityVersion = nextSecurityVersion(user.SecurityVersion)
+		revoked = s.revokeUserSessionsLocked(user.ID)
+		delete(s.lastSeen, user.ID)
+		if err := s.saveLocked(); err != nil {
+			return AccountStatus{}, err
+		}
+	}
+	return AccountStatus{
+		UserID: user.ID, Username: user.Username, Disabled: user.Disabled,
+		RevokedSessions: revoked, SecurityVersion: user.SecurityVersion,
+	}, nil
+}
+
+// RevokeUserSessions invalidates both login sessions and outstanding
+// data-plane tickets without disabling future login.
+func (s *Store) RevokeUserSessions(username string) (AccountStatus, error) {
+	username = strings.ToLower(strings.TrimSpace(username))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := s.state.Users[s.state.Usernames[username]]
+	if user == nil {
+		return AccountStatus{}, ErrUserNotFound
+	}
+	user.SecurityVersion = nextSecurityVersion(user.SecurityVersion)
+	revoked := s.revokeUserSessionsLocked(user.ID)
+	delete(s.lastSeen, user.ID)
+	if err := s.saveLocked(); err != nil {
+		return AccountStatus{}, err
+	}
+	return AccountStatus{
+		UserID: user.ID, Username: user.Username, Disabled: user.Disabled,
+		RevokedSessions: revoked, SecurityVersion: user.SecurityVersion,
+	}, nil
+}
+
+func (s *Store) revokeUserSessionsLocked(userID string) int {
+	revoked := 0
+	for tokenHash, sessionUserID := range s.state.Sessions {
+		if sessionUserID == userID {
+			delete(s.state.Sessions, tokenHash)
+			revoked++
+		}
+	}
+	return revoked
+}
+
+func nextSecurityVersion(current uint64) uint64 {
+	next := current + 1
+	if next == 0 {
+		return 1
+	}
+	return next
+}
+
+// RemoveRoomMember is owner-only and keeps the historical access counter so
+// a later rejoin cannot reactivate tickets from the previous membership.
+func (s *Store) RemoveRoomMember(actorID, roomID, targetID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	room := s.state.Rooms[roomID]
+	if room == nil {
+		return ErrRoomNotFound
+	}
+	if room.OwnerID != actorID || targetID == room.OwnerID {
+		return ErrRoomAccessDenied
+	}
+	if _, exists := room.Members[targetID]; !exists {
+		return ErrRoomMemberMissing
+	}
+	delete(room.Members, targetID)
+	delete(room.ReadSequences, targetID)
+	return s.saveLocked()
+}
+
+func (s *Store) nextAccessVersionLocked(room *Room, userID string) uint64 {
+	if room.AccessVersions == nil {
+		room.AccessVersions = make(map[string]uint64)
+	}
+	version := room.AccessVersions[userID] + 1
+	if version == 0 {
+		version = 1
+	}
+	room.AccessVersions[userID] = version
+	return version
+}
+
+func (s *Store) userViewLocked(userID string, now time.Time) UserView {
+	user := s.state.Users[userID]
+	if user == nil {
+		return UserView{}
+	}
+	seen := s.lastSeen[userID]
+	if user.Disabled {
+		seen = time.Time{}
+	}
+	return UserView{ID: user.ID, Username: user.Username, DisplayName: user.DisplayName, Online: !seen.IsZero() && now.Sub(seen) < 15*time.Second, CreatedAt: user.CreatedAt}
+}
+
+func (s *Store) roomViewLocked(room *Room, now time.Time) RoomView {
+	view := RoomView{ID: room.ID, Name: room.Name, OwnerID: room.OwnerID, InviteCode: room.InviteCode, Members: make([]RoomMemberView, 0, len(room.Members)), CreatedAt: room.CreatedAt}
+	for _, member := range room.Members {
+		view.Members = append(view.Members, RoomMemberView{User: s.userViewLocked(member.UserID, now), Role: member.Role, JoinedAt: member.JoinedAt})
+	}
+	sort.Slice(view.Members, func(i, j int) bool {
+		if view.Members[i].Role != view.Members[j].Role {
+			return view.Members[i].Role == "owner"
+		}
+		return view.Members[i].User.Username < view.Members[j].User.Username
+	})
+	return view
+}
+
+func (s *Store) areFriendsLocked(first, second string) bool {
+	first, second = orderedPair(first, second)
+	_, ok := s.state.Friendships[pairKey(first, second)]
+	return ok
+}
+
+func orderedPair(first, second string) (string, string) {
+	if first > second {
+		return second, first
+	}
+	return first, second
+}
+
+func pairKey(first, second string) string { return first + "\x00" + second }
+
+func (s *Store) inviteCodeLocked() (string, error) {
+	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	for attempt := 0; attempt < 10; attempt++ {
+		raw := make([]byte, 8)
+		if _, err := rand.Read(raw); err != nil {
+			return "", err
+		}
+		for index := range raw {
+			raw[index] = alphabet[int(raw[index])%len(alphabet)]
+		}
+		code := string(raw)
+		if s.state.Invites[code] == "" {
+			return code, nil
+		}
+	}
+	return "", errors.New("failed to allocate room invite code")
+}
+
+func randomID(prefix string, size int) (string, error) {
+	token, err := randomToken(size)
+	if err != nil {
+		return "", err
+	}
+	return prefix + token, nil
+}
+
+func randomToken(size int) (string, error) {
+	raw := make([]byte, size)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+func tokenHash(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Store) saveLocked() error {
+	if s.path == "" {
+		return nil
+	}
+	data, err := json.MarshalIndent(s.state, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode social state: %w", err)
+	}
+	directory := filepath.Dir(s.path)
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return err
+	}
+	temporary, err := os.CreateTemp(directory, ".social-state-*.tmp")
+	if err != nil {
+		return err
+	}
+	temporaryPath := temporary.Name()
+	defer os.Remove(temporaryPath)
+	if err := temporary.Chmod(0o600); err != nil {
+		temporary.Close()
+		return err
+	}
+	if _, err := temporary.Write(data); err != nil {
+		temporary.Close()
+		return err
+	}
+	if err := temporary.Sync(); err != nil {
+		temporary.Close()
+		return err
+	}
+	if err := temporary.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(temporaryPath, s.path); err != nil {
+		return fmt.Errorf("replace social state: %w", err)
+	}
+	return nil
+}

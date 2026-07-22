@@ -1,0 +1,375 @@
+let appState = null;
+let selectedRoomID = localStorage.getItem('selectedRoomID') || '';
+let pollTimer = null;
+let toastTimer = null;
+let eventSocket = null;
+let eventRetryTimer = null;
+const chats = new Map();
+
+const $ = (id) => document.getElementById(id);
+const escapeHTML = (value = '') => String(value).replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
+const initials = (value = '?') => [...value.trim()].slice(0, 1).join('').toUpperCase() || '?';
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {headers: {'Content-Type': 'application/json'}, ...options});
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || `请求失败 (${response.status})`);
+  return data;
+}
+
+function toast(message, error = false) {
+  const element = $('toast');
+  element.textContent = message;
+  element.className = `toast show${error ? ' error' : ''}`;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => element.className = 'toast', 2600);
+}
+
+window.openDialog = (id) => $(id).showModal();
+window.closeDialog = (id) => $(id).close();
+
+async function refresh() {
+  try {
+    appState = await api('/api/bootstrap');
+    if (appState.setup_required) {
+      showSetup(appState.config);
+      return;
+    }
+    showApp();
+    render();
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+function showSetup(config = {}) {
+	closeEvents();
+  $('setupView').classList.remove('hidden');
+  $('appView').classList.add('hidden');
+  const form = $('setupForm');
+  for (const [key, value] of Object.entries(config)) {
+    if (form.elements[key] && value && !form.elements[key].dataset.touched) form.elements[key].value = value;
+  }
+}
+
+function showApp() {
+  $('setupView').classList.add('hidden');
+  $('appView').classList.remove('hidden');
+  connectEvents();
+}
+
+function render() {
+  const snapshot = appState.snapshot;
+  const network = appState.network || {status:'stopped', logs:[]};
+  $('serverStatus').textContent = appState.error ? '连接异常' : '服务正常';
+  document.querySelector('.server-card i').style.background = appState.error ? '#ff6f8e' : '#4de6a8';
+  if (!snapshot) return;
+  $('profileName').textContent = snapshot.me.display_name;
+  $('profileUsername').textContent = `@${snapshot.me.username}`;
+  $('profileAvatar').textContent = initials(snapshot.me.display_name);
+  renderRooms(snapshot.rooms || []);
+  renderFriends(snapshot);
+  renderNetworkBadge(network);
+}
+
+function renderRooms(rooms) {
+  $('roomCount').textContent = rooms.length;
+  if (!selectedRoomID || !rooms.some(room => room.id === selectedRoomID)) selectedRoomID = rooms[0]?.id || '';
+  localStorage.setItem('selectedRoomID', selectedRoomID);
+  $('roomList').innerHTML = rooms.map(room => {
+    const online = room.members.filter(member => member.user.online).length;
+    return `<div class="room-item ${room.id === selectedRoomID ? 'active' : ''}" data-room="${room.id}"><div class="room-icon">⌁</div><div class="room-item-copy"><strong>${escapeHTML(room.name)}</strong><small>${room.members.length} 位成员 · ${online} 在线</small></div>${room.unread_count ? `<em class="room-unread">${room.unread_count > 99 ? '99+' : room.unread_count}</em>` : (online ? '<i class="room-online"></i>' : '')}</div>`;
+  }).join('');
+  document.querySelectorAll('.room-item').forEach(item => item.onclick = () => { selectedRoomID = item.dataset.room; localStorage.setItem('selectedRoomID', selectedRoomID); render(); });
+  const room = rooms.find(item => item.id === selectedRoomID);
+  $('emptyRoom').classList.toggle('hidden', !!room);
+  $('roomView').classList.toggle('hidden', !room);
+  if (room) renderRoom(room);
+}
+
+function renderRoom(room) {
+  const me = appState.snapshot.me;
+  const network = appState.network;
+  const isOwner = room.owner_id === me.id;
+  const networkForRoom = network.room_id === room.id;
+  const connectedHere = networkForRoom && ['starting','connected','stopping','error'].includes(network.status);
+  $('pageTitle').textContent = room.name;
+  $('roomName').textContent = room.name;
+  $('roomRole').textContent = isOwner ? '房主' : '成员';
+  $('memberSummary').textContent = `${room.members.length} 位成员 · ${room.members.filter(member => member.user.online).length} 人在线`;
+  $('inviteCode').textContent = room.invite_code;
+  $('virtualIP').textContent = networkForRoom && network.virtual_ip ? network.virtual_ip : '连接后分配';
+  $('directCount').textContent = `${networkForRoom ? network.direct_peers : 0} 条直连路径`;
+  $('networkLogs').textContent = networkForRoom && network.logs?.length ? network.logs.join('\n') : '等待连接…';
+  const button = $('connectButton');
+  button.className = `connect-button ${connectedHere ? (network.status === 'connected' ? 'connected' : network.status === 'error' ? 'error' : 'starting') : ''}`;
+  button.querySelector('span').textContent = connectedHere ? (network.status === 'connected' ? '断开连接' : network.status === 'stopping' ? '正在断开' : network.status === 'error' ? '停止并重试' : '正在连接') : '连接房间';
+  button.disabled = network.status === 'stopping' || (['starting','connected'].includes(network.status) && network.room_id !== room.id);
+  button.onclick = () => connectedHere ? disconnectNetwork() : connectNetwork(room.id);
+  $('memberGrid').innerHTML = room.members.map(member => `<div class="member-card"><div class="avatar">${escapeHTML(initials(member.user.display_name))}</div><div class="member-card-copy"><strong>${escapeHTML(member.user.display_name)} ${member.user.id === me.id ? '<small style="display:inline">(我)</small>' : ''}</strong><small>@${escapeHTML(member.user.username)}</small></div>${member.role === 'owner' ? '<span class="owner-crown" title="房主">◆</span>' : ''}<span class="status ${member.user.online ? 'online' : ''}">${member.user.online ? '在线' : '离线'}</span>${isOwner && member.user.id !== me.id ? `<button class="remove-member" data-remove-member="${escapeHTML(member.user.id)}" title="移出房间">移除</button>` : ''}</div>`).join('');
+  document.querySelectorAll('[data-remove-member]').forEach(button => button.onclick = () => removeRoomMember(room.id, button.dataset.removeMember, button));
+  $('copyInviteButton').onclick = async () => { await navigator.clipboard.writeText(room.invite_code); toast('邀请码已复制'); };
+  renderChat(room.id);
+  loadChat(room.id);
+}
+
+function chatState(roomID) {
+  if (!chats.has(roomID)) chats.set(roomID, {messages:[], latest:0, read:0, initialized:false, loading:false, marking:false});
+  return chats.get(roomID);
+}
+
+function mergeChatMessage(state, message) {
+  const pendingIndex = state.messages.findIndex(item => item.pending && item.client_id === message.client_id);
+  if (pendingIndex >= 0) state.messages.splice(pendingIndex, 1);
+  const existingIndex = state.messages.findIndex(item => item.id === message.id);
+  if (existingIndex >= 0) state.messages[existingIndex] = {...message, confirmed:true};
+  else state.messages.push({...message, confirmed:true});
+  state.messages.sort((a, b) => (a.sequence || Number.MAX_SAFE_INTEGER) - (b.sequence || Number.MAX_SAFE_INTEGER));
+  if (state.messages.length > 100) state.messages = state.messages.slice(-100);
+  state.latest = Math.max(state.latest, message.sequence || 0);
+}
+
+async function loadChat(roomID) {
+  const state = chatState(roomID);
+  if (state.loading || !appState?.snapshot) return;
+  state.loading = true;
+  try {
+    const after = state.initialized ? `&after=${state.latest}` : '';
+    const history = await api(`/api/rooms/messages?room_id=${encodeURIComponent(roomID)}${after}`);
+    history.messages.forEach(message => mergeChatMessage(state, message));
+    state.latest = Math.max(state.latest, history.latest_sequence || 0);
+    state.read = Math.max(state.read, history.read_sequence || 0);
+    state.initialized = true;
+    if (selectedRoomID === roomID) {
+      renderChat(roomID);
+      markChatRead(roomID);
+    }
+  } catch (error) {
+    if (selectedRoomID === roomID) $('chatConnection').textContent = '消息同步失败';
+  } finally {
+    state.loading = false;
+  }
+}
+
+function renderChat(roomID) {
+  const state = chatState(roomID);
+  const container = $('chatMessages');
+  const me = appState.snapshot.me;
+  const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 55;
+  if (!state.messages.length) {
+    container.innerHTML = '<div class="chat-empty">还没有消息，打个招呼吧</div>';
+    return;
+  }
+  container.innerHTML = state.messages.map(message => {
+    const mine = message.sender?.id === me.id;
+    const sender = message.sender?.display_name || me.display_name;
+    const time = message.created_at ? new Date(message.created_at).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) : '';
+    const status = message.failed ? '<span class="chat-state failed">发送失败</span>' : message.pending ? '<span class="chat-state">发送中…</span>' : mine ? '<span class="chat-state confirmed">✓ 已发送</span>' : '';
+    return `<div class="chat-message ${mine ? 'mine' : ''}"><div class="avatar">${escapeHTML(initials(sender))}</div><div class="chat-bubble"><div class="chat-meta"><span>${escapeHTML(sender)}</span><span>${escapeHTML(time)}</span>${status}</div><div class="chat-text">${escapeHTML(message.text).replace(/\n/g,'<br>')}</div></div></div>`;
+  }).join('');
+  if (nearBottom) container.scrollTop = container.scrollHeight;
+}
+
+async function markChatRead(roomID) {
+  const state = chatState(roomID);
+  if (document.visibilityState !== 'visible' || selectedRoomID !== roomID || state.marking || state.latest <= state.read) return;
+  state.marking = true;
+  try {
+    const result = await api('/api/rooms/read', {method:'POST', body:JSON.stringify({room_id:roomID,sequence:state.latest})});
+    state.read = result.read_sequence;
+    const room = appState.snapshot.rooms.find(item => item.id === roomID);
+    if (room) room.unread_count = result.unread_count;
+  } catch (_) {
+  } finally {
+    state.marking = false;
+  }
+}
+
+function connectEvents() {
+  if (eventSocket && (eventSocket.readyState === WebSocket.OPEN || eventSocket.readyState === WebSocket.CONNECTING)) return;
+  clearTimeout(eventRetryTimer);
+  const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  eventSocket = new WebSocket(`${scheme}//${location.host}/api/events`);
+  eventSocket.onopen = () => { $('chatConnection').textContent = '实时消息已连接'; $('chatConnection').classList.add('connected'); };
+  eventSocket.onmessage = event => {
+    let payload;
+    try { payload = JSON.parse(event.data); } catch (_) { return; }
+    if (payload.type !== 'chat_message' || !payload.room_id || !payload.message) return;
+    const state = chatState(payload.room_id);
+    mergeChatMessage(state, payload.message);
+    if (selectedRoomID === payload.room_id) {
+      renderChat(payload.room_id);
+      markChatRead(payload.room_id);
+    }
+    refresh();
+  };
+  eventSocket.onclose = () => {
+    eventSocket = null;
+    $('chatConnection').textContent = '实时连接已断开，正在重连';
+    $('chatConnection').classList.remove('connected');
+    eventRetryTimer = setTimeout(connectEvents, 1800);
+  };
+  eventSocket.onerror = () => eventSocket?.close();
+}
+
+function closeEvents() {
+  clearTimeout(eventRetryTimer);
+  if (eventSocket) {
+    eventSocket.onclose = null;
+    eventSocket.close();
+    eventSocket = null;
+  }
+}
+
+function renderFriends(snapshot) {
+  $('friendCount').textContent = snapshot.friends.length;
+  $('friendEmpty').classList.toggle('hidden', snapshot.friends.length > 0);
+  $('friendList').innerHTML = snapshot.friends.map(friend => `<div class="friend-item"><div class="avatar">${escapeHTML(initials(friend.display_name))}</div><div class="friend-copy"><strong>${escapeHTML(friend.display_name)}</strong><small>${friend.online ? '在线' : `@${escapeHTML(friend.username)}`}</small></div>${inviteButton(friend)}</div>`).join('');
+  $('incomingSection').classList.toggle('hidden', snapshot.incoming.length === 0);
+  $('incomingCount').textContent = snapshot.incoming.length;
+  $('incomingList').innerHTML = snapshot.incoming.map(request => `<div class="friend-item"><div class="avatar">${escapeHTML(initials(request.user.display_name))}</div><div class="friend-copy"><strong>${escapeHTML(request.user.display_name)}</strong><small>@${escapeHTML(request.user.username)}</small></div><button class="friend-action accept" data-accept="${request.id}">接受</button></div>`).join('');
+  document.querySelectorAll('[data-accept]').forEach(button => button.onclick = () => acceptFriend(button.dataset.accept));
+  document.querySelectorAll('[data-invite]').forEach(button => button.onclick = () => inviteFriend(button.dataset.invite));
+}
+
+function inviteButton(friend) {
+  const room = appState.snapshot.rooms.find(item => item.id === selectedRoomID);
+  if (!room || room.owner_id !== appState.snapshot.me.id || room.members.some(member => member.user.id === friend.id)) return '';
+  return `<button class="friend-action" data-invite="${friend.id}">邀请</button>`;
+}
+
+function renderNetworkBadge(network) {
+  const badge = $('networkBadge');
+  const connected = network.status === 'connected';
+  const failed = network.status === 'error';
+  badge.className = `network-badge ${connected ? 'connected' : failed ? 'error' : network.status === 'starting' || network.status === 'stopping' ? 'starting' : 'offline'}`;
+  badge.querySelector('span').textContent = connected ? `已连接 · ${network.virtual_ip || '获取地址中'}` : failed ? '连接异常' : network.status === 'starting' ? '正在建立隧道' : network.status === 'stopping' ? '正在断开' : '未连接';
+}
+
+async function connectNetwork(roomID) {
+  try { await api('/api/network/connect', {method:'POST', body:JSON.stringify({room_id:roomID})}); toast('正在连接房间'); await refresh(); }
+  catch (error) { toast(error.message, true); }
+}
+
+async function disconnectNetwork() {
+  try { await api('/api/network/disconnect', {method:'POST', body:'{}'}); toast('正在安全断开'); await refresh(); }
+  catch (error) { toast(error.message, true); }
+}
+
+async function acceptFriend(requestID) {
+  try { await api('/api/friends/accept', {method:'POST', body:JSON.stringify({request_id:requestID})}); toast('已成为好友'); await refresh(); }
+  catch (error) { toast(error.message, true); }
+}
+
+async function inviteFriend(userID) {
+  if (!selectedRoomID) return;
+  try { await api('/api/rooms/invite', {method:'POST', body:JSON.stringify({room_id:selectedRoomID,user_id:userID})}); toast('好友已加入房间'); await refresh(); }
+  catch (error) { toast(error.message, true); }
+}
+
+async function removeRoomMember(roomID, userID, button) {
+  if (!window.confirm('确定将这位成员移出房间？其当前联机权限会立即失效。')) return;
+  button.disabled = true;
+  try {
+    await api('/api/rooms/remove-member', {method:'POST', body:JSON.stringify({room_id:roomID,user_id:userID})});
+    toast('成员已移出，旧票据已撤销');
+    await refresh();
+  } catch (error) {
+    button.disabled = false;
+    toast(error.message, true);
+  }
+}
+
+$('setupForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector('button[type=submit]');
+  button.disabled = true; $('setupError').textContent = '';
+  try {
+    const payload = Object.fromEntries(new FormData(event.currentTarget));
+    await api('/api/setup', {method:'POST', body:JSON.stringify(payload)});
+    toast('账号创建成功'); await refresh();
+  } catch (error) { $('setupError').textContent = error.message; }
+  finally { button.disabled = false; }
+});
+
+document.querySelectorAll('#setupForm input').forEach(input => input.addEventListener('input', () => input.dataset.touched = '1'));
+$('createRoomButton').onclick = () => openDialog('createRoomDialog');
+$('joinRoomButton').onclick = () => openDialog('joinRoomDialog');
+$('addFriendButton').onclick = () => openDialog('addFriendDialog');
+
+$('createRoomForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  try { const data = Object.fromEntries(new FormData(event.currentTarget)); const room = await api('/api/rooms', {method:'POST', body:JSON.stringify(data)}); selectedRoomID = room.id; closeDialog('createRoomDialog'); event.currentTarget.reset(); toast('房间创建成功'); await refresh(); }
+  catch (error) { toast(error.message, true); }
+});
+
+$('joinRoomForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  try { const data = Object.fromEntries(new FormData(event.currentTarget)); const room = await api('/api/rooms/join', {method:'POST', body:JSON.stringify(data)}); selectedRoomID = room.id; closeDialog('joinRoomDialog'); event.currentTarget.reset(); toast('已加入房间'); await refresh(); }
+  catch (error) { toast(error.message, true); }
+});
+
+$('chatForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!selectedRoomID || !appState?.snapshot) return;
+  const input = $('chatInput');
+  const text = input.value.trim();
+  if (!text) return;
+  const clientID = crypto.randomUUID ? crypto.randomUUID() : `client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const state = chatState(selectedRoomID);
+  const pending = {
+    id:`pending-${clientID}`, client_id:clientID, room_id:selectedRoomID, text,
+    sender:appState.snapshot.me, created_at:new Date().toISOString(), pending:true,
+  };
+  state.messages.push(pending);
+  input.value = '';
+  $('chatSendButton').disabled = true;
+  renderChat(selectedRoomID);
+  $('chatMessages').scrollTop = $('chatMessages').scrollHeight;
+  try {
+    const confirmation = await api('/api/rooms/message', {method:'POST', body:JSON.stringify({room_id:selectedRoomID,client_id:clientID,text})});
+    mergeChatMessage(state, confirmation.message);
+    renderChat(selectedRoomID);
+  } catch (error) {
+    const failed = state.messages.find(message => message.client_id === clientID);
+    if (failed) { failed.pending = false; failed.failed = true; }
+    renderChat(selectedRoomID);
+    toast(error.message, true);
+  } finally {
+    $('chatSendButton').disabled = false;
+    input.focus();
+  }
+});
+
+$('chatInput').addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    $('chatForm').requestSubmit();
+  }
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && selectedRoomID) markChatRead(selectedRoomID);
+});
+
+async function searchFriends() {
+  const query = $('friendSearchInput').value.trim();
+  if (!query) return;
+  $('searchResults').innerHTML = '<p>正在搜索…</p>';
+  try {
+    const data = await api(`/api/users?q=${encodeURIComponent(query)}`);
+    $('searchResults').innerHTML = data.users.length ? data.users.map(user => `<div class="search-result"><div class="avatar">${escapeHTML(initials(user.display_name))}</div><div><strong>${escapeHTML(user.display_name)}</strong><small>@${escapeHTML(user.username)}</small></div><button class="friend-action" data-request="${escapeHTML(user.username)}">添加</button></div>`).join('') : '<p>没有找到用户</p>';
+    document.querySelectorAll('[data-request]').forEach(button => button.onclick = () => requestFriend(button.dataset.request));
+  } catch (error) { $('searchResults').innerHTML = `<p>${escapeHTML(error.message)}</p>`; }
+}
+
+async function requestFriend(username) {
+  try { await api('/api/friends/request', {method:'POST', body:JSON.stringify({username})}); toast('好友申请已发送'); closeDialog('addFriendDialog'); await refresh(); }
+  catch (error) { toast(error.message, true); }
+}
+
+$('friendSearchButton').onclick = searchFriends;
+$('friendSearchInput').addEventListener('keydown', event => { if (event.key === 'Enter') searchFriends(); });
+
+refresh();
+pollTimer = setInterval(refresh, 2000);

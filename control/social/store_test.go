@@ -1,0 +1,283 @@
+package social
+
+import (
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestSocialLifecyclePersists(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "social.json")
+	store, err := NewStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice, err := store.Register(registerRequest("alice", "Alice", "device-alice", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, err := store.Register(registerRequest("bob_01", "Bob", "device-bob", 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceID, err := store.Authenticate(alice.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobID, err := store.Authenticate(bob.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := store.RequestFriend(aliceID, "bob_01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AcceptFriend(bobID, request.ID); err != nil {
+		t.Fatal(err)
+	}
+	room, err := store.CreateRoom(aliceID, "周末联机")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.InviteFriend(aliceID, room.ID, bobID); err != nil {
+		t.Fatal(err)
+	}
+	accessVersion, err := store.RoomDeviceAccess(aliceID, room.ID, "device-alice")
+	if err != nil {
+		t.Fatalf("authorized room device rejected: %v", err)
+	}
+	if err := store.AuthorizeNetworkIdentity(aliceID, room.ID, "device-alice", accessVersion, 1, registerRequest("alice", "Alice", "device-alice", 1).DevicePublicKey); err != nil {
+		t.Fatalf("pinned network identity rejected: %v", err)
+	}
+	if err := store.AuthorizeRoomDevice(aliceID, room.ID, "device-bob"); !errors.Is(err, ErrRoomAccessDenied) {
+		t.Fatalf("wrong room device error=%v; want access denied", err)
+	}
+	bobSnapshot, err := store.Snapshot(bobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bobSnapshot.Friends) != 1 || len(bobSnapshot.Rooms) != 1 || bobSnapshot.Rooms[0].Name != "周末联机" {
+		t.Fatalf("unexpected Bob snapshot: %#v", bobSnapshot)
+	}
+
+	reloaded, err := NewStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reloaded.Authenticate(alice.Token); err != nil {
+		t.Fatalf("persisted session rejected: %v", err)
+	}
+	reloadedSnapshot, err := reloaded.Snapshot(aliceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloadedSnapshot.Friends) != 1 || len(reloadedSnapshot.Rooms) != 1 {
+		t.Fatalf("social state was not persisted: %#v", reloadedSnapshot)
+	}
+}
+
+func TestRoomChatPersistsIdempotencyUnreadAndReadCursor(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "social.json")
+	store, _ := NewStore(statePath)
+	alice, _ := store.Register(registerRequest("alice_chat", "Alice", "device-alice-chat", 20))
+	bob, _ := store.Register(registerRequest("bob_chat", "Bob", "device-bob-chat", 21))
+	aliceID, _ := store.Authenticate(alice.Token)
+	bobID, _ := store.Authenticate(bob.Token)
+	room, _ := store.CreateRoom(aliceID, "Chat Room")
+	if _, err := store.JoinRoom(bobID, room.InviteCode); err != nil {
+		t.Fatal(err)
+	}
+	message, created, recipients, err := store.SendRoomMessage(aliceID, room.ID, "client-msg-0001", "  hello Bob  ")
+	if err != nil || !created || message.Text != "hello Bob" || message.Sequence != 1 || len(recipients) != 2 {
+		t.Fatalf("send result message=%#v created=%t recipients=%v err=%v", message, created, recipients, err)
+	}
+	duplicate, created, recipients, err := store.SendRoomMessage(aliceID, room.ID, "client-msg-0001", "hello Bob")
+	if err != nil || created || duplicate.ID != message.ID || len(recipients) != 0 {
+		t.Fatalf("idempotent retry message=%#v created=%t recipients=%v err=%v", duplicate, created, recipients, err)
+	}
+	history, err := store.ListRoomMessages(bobID, room.ID, 0, false, 50)
+	if err != nil || len(history.Messages) != 1 || history.UnreadCount != 1 || history.ReadSequence != 0 {
+		t.Fatalf("Bob history=%#v err=%v", history, err)
+	}
+	read, err := store.MarkRoomRead(bobID, room.ID, message.Sequence)
+	if err != nil || read.UnreadCount != 0 || read.ReadSequence != message.Sequence {
+		t.Fatalf("read result=%#v err=%v", read, err)
+	}
+	reloaded, err := NewStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err = reloaded.ListRoomMessages(bobID, room.ID, 0, false, 50)
+	if err != nil || len(history.Messages) != 1 || history.UnreadCount != 0 || history.Messages[0].ID != message.ID {
+		t.Fatalf("persisted history=%#v err=%v", history, err)
+	}
+}
+
+func TestRoomChatValidatesAndRateLimitsMessages(t *testing.T) {
+	store, _ := NewStore("")
+	alice, _ := store.Register(registerRequest("alice_rate", "Alice", "device-alice-rate", 22))
+	aliceID, _ := store.Authenticate(alice.Token)
+	room, _ := store.CreateRoom(aliceID, "Rate Room")
+	if _, _, _, err := store.SendRoomMessage(aliceID, room.ID, "short", "message"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("invalid client ID error=%v", err)
+	}
+	if _, _, _, err := store.SendRoomMessage(aliceID, room.ID, "client-too-long", strings.Repeat("x", maxMessageBytes+1)); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("oversized message error=%v", err)
+	}
+	for index := 0; index < 20; index++ {
+		if _, _, _, err := store.SendRoomMessage(aliceID, room.ID, fmt.Sprintf("client-%08d", index), "message"); err != nil {
+			t.Fatalf("message %d rejected: %v", index, err)
+		}
+	}
+	if _, _, _, err := store.SendRoomMessage(aliceID, room.ID, "client-overlimit", "message"); !errors.Is(err, ErrMessageRateLimited) {
+		t.Fatalf("rate limit error=%v", err)
+	}
+}
+
+func TestRemovingAndReaddingMemberRevokesOldGrant(t *testing.T) {
+	store, _ := NewStore("")
+	alice, _ := store.Register(registerRequest("alice", "Alice", "device-alice", 5))
+	bob, _ := store.Register(registerRequest("bob_03", "Bob", "device-bob", 6))
+	aliceID, _ := store.Authenticate(alice.Token)
+	bobID, _ := store.Authenticate(bob.Token)
+	request, _ := store.RequestFriend(aliceID, "bob_03")
+	_ = store.AcceptFriend(bobID, request.ID)
+	room, _ := store.CreateRoom(aliceID, "Room")
+	_, _ = store.InviteFriend(aliceID, room.ID, bobID)
+	oldVersion, err := store.RoomDeviceAccess(bobID, room.ID, "device-bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RemoveRoomMember(aliceID, room.ID, bobID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AuthorizeTicket(bobID, room.ID, "device-bob", oldVersion, 1); !errors.Is(err, ErrRoomAccessDenied) {
+		t.Fatalf("removed membership authorization error=%v; want access denied", err)
+	}
+	_, _ = store.InviteFriend(aliceID, room.ID, bobID)
+	newVersion, err := store.RoomDeviceAccess(bobID, room.ID, "device-bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newVersion <= oldVersion {
+		t.Fatalf("rejoined access version=%d; want newer than %d", newVersion, oldVersion)
+	}
+	if err := store.AuthorizeTicket(bobID, room.ID, "device-bob", oldVersion, 1); !errors.Is(err, ErrRoomAccessDenied) {
+		t.Fatalf("old grant became valid after rejoin: %v", err)
+	}
+}
+
+func TestLoginPinsLegacyDevicePublicKeyAndRejectsReplacement(t *testing.T) {
+	store, _ := NewStore("")
+	registration := registerRequest("alice", "Alice", "device-alice", 8)
+	session, err := store.Register(registration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID, _ := store.Authenticate(session.Token)
+	store.mu.Lock()
+	store.state.Users[userID].DevicePublicKey = ""
+	store.mu.Unlock()
+	login := LoginRequest{Username: registration.Username, Credential: registration.Credential, DeviceID: registration.DeviceID, DevicePublicKey: registration.DevicePublicKey}
+	if _, err := store.Login(login); err != nil {
+		t.Fatalf("legacy key pinning failed: %v", err)
+	}
+	replacement := make([]byte, 32)
+	for index := range replacement {
+		replacement[index] = 9
+	}
+	login.DevicePublicKey = base64.RawStdEncoding.EncodeToString(replacement)
+	if _, err := store.Login(login); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("replacement public key error=%v; want unauthorized", err)
+	}
+}
+
+func TestAccountSessionRevocationAndDisableInvalidateDataPlane(t *testing.T) {
+	store, _ := NewStore("")
+	registration := registerRequest("alice_sec", "Alice", "device-alice", 10)
+	session, err := store.Register(registration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID, _ := store.Authenticate(session.Token)
+	room, err := store.CreateRoom(userID, "Secure Room")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := store.RoomDeviceAccessWithIdentity(userID, room.ID, registration.DeviceID, registration.DevicePublicKey, registration.Credential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := store.RevokeUserSessions(registration.Username)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.RevokedSessions != 1 || status.SecurityVersion <= grant.AccountVersion {
+		t.Fatalf("unexpected revocation status: %#v grant=%#v", status, grant)
+	}
+	if _, err := store.Authenticate(session.Token); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("revoked session error=%v; want unauthorized", err)
+	}
+	if err := store.AuthorizeTicket(userID, room.ID, registration.DeviceID, grant.AccessVersion, grant.AccountVersion); !errors.Is(err, ErrRoomAccessDenied) {
+		t.Fatalf("old ticket after session revocation error=%v; want access denied", err)
+	}
+	login := LoginRequest{
+		Username: registration.Username, Credential: registration.Credential,
+		DeviceID: registration.DeviceID, DevicePublicKey: registration.DevicePublicKey,
+	}
+	newSession, err := store.Login(login)
+	if err != nil {
+		t.Fatalf("login after session-only revocation failed: %v", err)
+	}
+	newGrant, err := store.RoomDeviceAccessWithIdentity(userID, room.ID, registration.DeviceID, registration.DevicePublicKey, registration.Credential)
+	if err != nil || newGrant.AccountVersion != status.SecurityVersion {
+		t.Fatalf("new account grant=%#v err=%v status=%#v", newGrant, err, status)
+	}
+	disabled, err := store.SetUserDisabled(registration.Username, true)
+	if err != nil || !disabled.Disabled || disabled.RevokedSessions != 1 {
+		t.Fatalf("disable status=%#v err=%v", disabled, err)
+	}
+	if _, err := store.Authenticate(newSession.Token); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("disabled account session error=%v; want unauthorized", err)
+	}
+	if _, err := store.Login(login); !errors.Is(err, ErrAccountDisabled) {
+		t.Fatalf("disabled account login error=%v; want account disabled", err)
+	}
+	if err := store.AuthorizeTicket(userID, room.ID, registration.DeviceID, newGrant.AccessVersion, newGrant.AccountVersion); !errors.Is(err, ErrRoomAccessDenied) {
+		t.Fatalf("disabled account ticket error=%v; want access denied", err)
+	}
+	enabled, err := store.SetUserDisabled(registration.Username, false)
+	if err != nil || enabled.Disabled {
+		t.Fatalf("enable status=%#v err=%v", enabled, err)
+	}
+	if _, err := store.Login(login); err != nil {
+		t.Fatalf("login after enable failed: %v", err)
+	}
+}
+
+func TestRoomInviteRequiresFriendship(t *testing.T) {
+	store, _ := NewStore("")
+	alice, _ := store.Register(registerRequest("alice", "Alice", "device-alice", 3))
+	bob, _ := store.Register(registerRequest("bob_02", "Bob", "device-bob", 4))
+	aliceID, _ := store.Authenticate(alice.Token)
+	bobID, _ := store.Authenticate(bob.Token)
+	room, _ := store.CreateRoom(aliceID, "Room")
+	if _, err := store.InviteFriend(aliceID, room.ID, bobID); !errors.Is(err, ErrFriendRequired) {
+		t.Fatalf("expected friend requirement, got %v", err)
+	}
+}
+
+func registerRequest(username, displayName, deviceID string, fill byte) RegisterRequest {
+	credential := make([]byte, 32)
+	for index := range credential {
+		credential[index] = fill
+	}
+	return RegisterRequest{
+		Username: username, DisplayName: displayName, DeviceID: deviceID,
+		DevicePublicKey: base64.RawStdEncoding.EncodeToString(credential),
+		Credential:      base64.RawURLEncoding.EncodeToString(credential),
+	}
+}

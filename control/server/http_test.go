@@ -1,0 +1,303 @@
+package server
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"virtual-lan/control/audit"
+	"virtual-lan/control/protocol"
+	"virtual-lan/control/social"
+	"virtual-lan/control/ticket"
+)
+
+func TestHeartbeatRejectsControlCharactersInIdentifiers(t *testing.T) {
+	key := base64.RawStdEncoding.EncodeToString(make([]byte, 32))
+	for _, request := range []protocol.HeartbeatRequest{
+		{Room: "bad\x00room", NodeID: "alice", PublicKey: key},
+		{Room: "room", NodeID: "bad\nnode", PublicKey: key},
+	} {
+		body, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recorder := httptest.NewRecorder()
+		httpRequest := httptest.NewRequest(http.MethodPost, "/v1/heartbeat", bytes.NewReader(body))
+		server := &HTTP{Store: NewStore(time.Minute)}
+		server.Handler().ServeHTTP(recorder, httpRequest)
+		if recorder.Code != http.StatusBadRequest {
+			t.Fatalf("request=%#v status=%d; want %d", request, recorder.Code, http.StatusBadRequest)
+		}
+	}
+}
+
+func TestLiveMembershipAndPinnedPublicKeyAuthorizeDataPlane(t *testing.T) {
+	socialStore, err := social.NewStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice := registerServerTestUser(t, socialStore, "alice", "device-alice", 1)
+	bob := registerServerTestUser(t, socialStore, "bob_01", "device-bob", 2)
+	aliceID, _ := socialStore.Authenticate(alice.Token)
+	bobID, _ := socialStore.Authenticate(bob.Token)
+	friendRequest, err := socialStore.RequestFriend(aliceID, "bob_01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := socialStore.AcceptFriend(bobID, friendRequest.ID); err != nil {
+		t.Fatal(err)
+	}
+	room, err := socialStore.CreateRoom(aliceID, "Revocation Room")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := socialStore.InviteFriend(aliceID, room.ID, bobID); err != nil {
+		t.Fatal(err)
+	}
+	version, err := socialStore.RoomDeviceAccess(bobID, room.ID, "device-bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, _ := ticket.New(strings.Repeat("i", 32), 10*time.Minute)
+	signed, err := manager.IssueVersioned(room.ID, "device-bob", bobID, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := &social.API{Store: socialStore, Tickets: manager}
+	handler := (&HTTP{
+		Store: NewStore(time.Minute), Social: api, Tickets: manager,
+		InternalToken: "relay-internal-secret",
+	}).Handler()
+	bobKey := base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{2}, 32))
+	heartbeatBody, _ := json.Marshal(protocol.HeartbeatRequest{Room: room.ID, NodeID: "device-bob", PublicKey: bobKey})
+	heartbeat := func(publicKey string) int {
+		body, _ := json.Marshal(protocol.HeartbeatRequest{Room: room.ID, NodeID: "device-bob", PublicKey: publicKey})
+		request := httptest.NewRequest(http.MethodPost, "/v1/heartbeat", bytes.NewReader(body))
+		request.Header.Set("Authorization", "Bearer "+signed.Token)
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		return recorder.Code
+	}
+	if status := heartbeat(bobKey); status != http.StatusOK {
+		t.Fatalf("pinned heartbeat status=%d; want OK; body=%s", status, heartbeatBody)
+	}
+	wrongKey := base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{3}, 32))
+	if status := heartbeat(wrongKey); status != http.StatusUnauthorized {
+		t.Fatalf("replacement public key status=%d; want unauthorized", status)
+	}
+	introspect := func() int {
+		body, _ := json.Marshal(map[string]string{"room_id": room.ID, "node_id": "device-bob"})
+		request := httptest.NewRequest(http.MethodPost, "/v1/tickets/introspect", bytes.NewReader(body))
+		request.Header.Set("Authorization", "Bearer "+signed.Token)
+		request.Header.Set("X-Virtual-LAN-Internal-Token", "relay-internal-secret")
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		return recorder.Code
+	}
+	if status := introspect(); status != http.StatusNoContent {
+		t.Fatalf("live ticket introspection status=%d; want no content", status)
+	}
+	if err := socialStore.RemoveRoomMember(aliceID, room.ID, bobID); err != nil {
+		t.Fatal(err)
+	}
+	if status := introspect(); status != http.StatusUnauthorized {
+		t.Fatalf("revoked ticket introspection status=%d; want unauthorized", status)
+	}
+	if status := heartbeat(bobKey); status != http.StatusUnauthorized {
+		t.Fatalf("revoked heartbeat status=%d; want unauthorized", status)
+	}
+}
+
+func TestAdminRevocationInvalidatesSessionsAndRoomTickets(t *testing.T) {
+	socialStore, _ := social.NewStore("")
+	session := registerServerTestUser(t, socialStore, "bob_admin", "device-bob-admin", 4)
+	userID, _ := socialStore.Authenticate(session.Token)
+	room, err := socialStore.CreateRoom(userID, "Admin Room")
+	if err != nil {
+		t.Fatal(err)
+	}
+	accessVersion, _ := socialStore.RoomDeviceAccess(userID, room.ID, "device-bob-admin")
+	manager, _ := ticket.New(strings.Repeat("m", 32), 10*time.Minute)
+	signed, _ := manager.IssueAuthorized(room.ID, "device-bob-admin", userID, accessVersion, 1)
+	auditPath := filepath.Join(t.TempDir(), "security.jsonl")
+	auditLogger, err := audit.New(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := (&HTTP{
+		Store: NewStore(time.Minute), Social: &social.API{Store: socialStore}, Tickets: manager,
+		AdminToken: "admin-secret-0123456789-abcdef", Audit: auditLogger,
+	}).Handler()
+	key := base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{4}, 32))
+	heartbeatBody, _ := json.Marshal(protocol.HeartbeatRequest{Room: room.ID, NodeID: "device-bob-admin", PublicKey: key})
+	heartbeatStatus := func() int {
+		request := httptest.NewRequest(http.MethodPost, "/v1/heartbeat", bytes.NewReader(heartbeatBody))
+		request.Header.Set("Authorization", "Bearer "+signed.Token)
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		return recorder.Code
+	}
+	if status := heartbeatStatus(); status != http.StatusOK {
+		t.Fatalf("initial heartbeat status=%d", status)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/v1/admin/users/bob_admin/revoke-sessions", nil)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("admin endpoint without token status=%d", recorder.Code)
+	}
+	request = httptest.NewRequest(http.MethodPost, "/v1/admin/users/bob_admin/revoke-sessions", nil)
+	request.Header.Set("X-Virtual-LAN-Admin-Token", "admin-secret-0123456789-abcdef")
+	recorder = httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("session revocation status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if _, err := socialStore.Authenticate(session.Token); !errors.Is(err, social.ErrUnauthorized) {
+		t.Fatalf("revoked session error=%v; want unauthorized", err)
+	}
+	if status := heartbeatStatus(); status != http.StatusUnauthorized {
+		t.Fatalf("old ticket after session revocation status=%d", status)
+	}
+	request = httptest.NewRequest(http.MethodPost, "/v1/admin/users/bob_admin/disable", nil)
+	request.Header.Set("X-Virtual-LAN-Admin-Token", "admin-secret-0123456789-abcdef")
+	recorder = httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("account disable status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	auditData, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(auditData, []byte(`"action":"account_revoke_sessions"`)) || !bytes.Contains(auditData, []byte(`"action":"account_disable"`)) {
+		t.Fatalf("admin actions missing from audit log: %s", auditData)
+	}
+}
+
+func TestTicketIntrospectionRateLimit(t *testing.T) {
+	socialStore, _ := social.NewStore("")
+	manager, _ := ticket.New(strings.Repeat("l", 32), 10*time.Minute)
+	handler := (&HTTP{
+		Store: NewStore(time.Minute), Social: &social.API{Store: socialStore}, Tickets: manager,
+		InternalToken: "internal-secret", IntrospectionLimiter: NewRateLimiter(1, 1),
+	}).Handler()
+	request := httptest.NewRequest(http.MethodPost, "/v1/tickets/introspect", bytes.NewReader([]byte(`{}`)))
+	request.RemoteAddr = "198.51.100.2:9000"
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("first introspection status=%d; want unauthorized", recorder.Code)
+	}
+	request = httptest.NewRequest(http.MethodPost, "/v1/tickets/introspect", bytes.NewReader([]byte(`{}`)))
+	request.RemoteAddr = "198.51.100.2:9001"
+	recorder = httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusTooManyRequests || recorder.Header().Get("Retry-After") != "1" {
+		t.Fatalf("limited introspection status=%d headers=%v", recorder.Code, recorder.Header())
+	}
+}
+
+func registerServerTestUser(t *testing.T, store *social.Store, username, deviceID string, fill byte) social.Session {
+	t.Helper()
+	credential := bytes.Repeat([]byte{fill}, 32)
+	session, err := store.Register(social.RegisterRequest{
+		Username: username, DisplayName: username, DeviceID: deviceID,
+		DevicePublicKey: base64.RawStdEncoding.EncodeToString(credential),
+		Credential:      base64.RawURLEncoding.EncodeToString(credential),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return session
+}
+
+func TestHeartbeatRejectsUnusableCandidates(t *testing.T) {
+	key := base64.RawStdEncoding.EncodeToString(make([]byte, 32))
+	for _, candidate := range []protocol.Candidate{
+		{Type: "host", Addr: "example.com:1234"},
+		{Type: "unknown", Addr: "192.0.2.1:1234"},
+		{Type: "srflx", Addr: "0.0.0.0:1234"},
+		{Type: "host", Addr: "192.0.2.1:0"},
+	} {
+		body, err := json.Marshal(protocol.HeartbeatRequest{
+			Room: "room", NodeID: "alice", PublicKey: key,
+			Candidates: []protocol.Candidate{candidate},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "/v1/heartbeat", bytes.NewReader(body))
+		(&HTTP{Store: NewStore(time.Minute)}).Handler().ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusBadRequest {
+			t.Fatalf("candidate=%#v status=%d body=%s", candidate, recorder.Code, recorder.Body.String())
+		}
+	}
+}
+
+func TestHeartbeatAcceptsLiteralIPv4AndIPv6Candidates(t *testing.T) {
+	key := base64.RawStdEncoding.EncodeToString(make([]byte, 32))
+	body, err := json.Marshal(protocol.HeartbeatRequest{
+		Room: "room", NodeID: "alice", PublicKey: key,
+		Candidates: []protocol.Candidate{
+			{Type: "host", Addr: "192.0.2.1:1234"},
+			{Type: "srflx", Addr: "[2001:db8::1]:5678"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/heartbeat", bytes.NewReader(body))
+	(&HTTP{Store: NewStore(time.Minute)}).Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestHeartbeatRequiresTicketScopedToRoomAndNode(t *testing.T) {
+	manager, err := ticket.New(strings.Repeat("k", 32), 10*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, err := manager.Issue("room", "alice", "user-alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := base64.RawStdEncoding.EncodeToString(make([]byte, 32))
+	body, _ := json.Marshal(protocol.HeartbeatRequest{Room: "room", NodeID: "alice", PublicKey: key})
+	handler := (&HTTP{Store: NewStore(time.Minute), Tickets: manager}).Handler()
+
+	request := httptest.NewRequest(http.MethodPost, "/v1/heartbeat", bytes.NewReader(body))
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("missing ticket status=%d; want unauthorized", recorder.Code)
+	}
+
+	request = httptest.NewRequest(http.MethodPost, "/v1/heartbeat", bytes.NewReader(body))
+	request.Header.Set("Authorization", "Bearer "+signed.Token)
+	recorder = httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("valid ticket status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+
+	wrongScope, _ := manager.Issue("other-room", "alice", "user-alice")
+	request = httptest.NewRequest(http.MethodPost, "/v1/heartbeat", bytes.NewReader(body))
+	request.Header.Set("Authorization", "Bearer "+wrongScope.Token)
+	recorder = httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong-scope ticket status=%d; want unauthorized", recorder.Code)
+	}
+}

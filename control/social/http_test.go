@@ -1,0 +1,198 @@
+package social
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/net/websocket"
+	"virtual-lan/control/ticket"
+)
+
+func TestSocialAPIRegistrationAndAuthenticatedSnapshot(t *testing.T) {
+	store, _ := NewStore("")
+	api := &API{Store: store, DeploymentToken: "server-secret"}
+	mux := http.NewServeMux()
+	api.Register(mux)
+
+	body, _ := json.Marshal(registerRequest("alice", "Alice", "device-alice", 9))
+	request := httptest.NewRequest(http.MethodPost, "/v1/social/register", bytes.NewReader(body))
+	request.Header.Set("X-Virtual-LAN-Token", "server-secret")
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("register status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var session Session
+	if err := json.NewDecoder(recorder.Body).Decode(&session); err != nil {
+		t.Fatal(err)
+	}
+
+	request = httptest.NewRequest(http.MethodGet, "/v1/social/snapshot", nil)
+	request.Header.Set("Authorization", "Bearer "+session.Token)
+	recorder = httptest.NewRecorder()
+	mux.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("snapshot status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var snapshot Snapshot
+	if err := json.NewDecoder(recorder.Body).Decode(&snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Me.Username != "alice" || snapshot.Rooms == nil || snapshot.Friends == nil {
+		t.Fatalf("unexpected snapshot: %#v", snapshot)
+	}
+}
+
+func TestSocialAPIIssuesTicketOnlyForRegisteredRoomDevice(t *testing.T) {
+	store, _ := NewStore("")
+	registration := registerRequest("alice", "Alice", "device-alice", 7)
+	session, err := store.Register(registration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actorID, _ := store.Authenticate(session.Token)
+	room, err := store.CreateRoom(actorID, "Ticket Room")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tickets, _ := ticket.New(strings.Repeat("t", 32), 10*time.Minute)
+	api := &API{Store: store, Tickets: tickets}
+	mux := http.NewServeMux()
+	api.Register(mux)
+
+	issue := func(nodeID string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{
+			"node_id": nodeID, "public_key": registration.DevicePublicKey, "credential": registration.Credential,
+		})
+		request := httptest.NewRequest(http.MethodPost, "/v1/social/rooms/"+room.ID+"/ticket", bytes.NewReader(body))
+		request.Header.Set("Authorization", "Bearer "+session.Token)
+		recorder := httptest.NewRecorder()
+		mux.ServeHTTP(recorder, request)
+		return recorder
+	}
+	recorder := issue("device-alice")
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("ticket status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var signed ticket.Signed
+	if err := json.NewDecoder(recorder.Body).Decode(&signed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tickets.Verify(signed.Token, room.ID, "device-alice"); err != nil {
+		t.Fatalf("issued ticket failed verification: %v", err)
+	}
+
+	recorder = issue("device-other")
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("wrong device status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestSocialAPIChatConfirmsPublishesAndTracksUnread(t *testing.T) {
+	store, _ := NewStore("")
+	aliceRegistration := registerRequest("alice_api", "Alice", "device-alice-api", 30)
+	bobRegistration := registerRequest("bob_api", "Bob", "device-bob-api", 31)
+	alice, _ := store.Register(aliceRegistration)
+	bob, _ := store.Register(bobRegistration)
+	aliceID, _ := store.Authenticate(alice.Token)
+	bobID, _ := store.Authenticate(bob.Token)
+	room, _ := store.CreateRoom(aliceID, "API Chat")
+	_, _ = store.JoinRoom(bobID, room.InviteCode)
+	hub := NewEventHub()
+	events, cancel := hub.Subscribe(bobID)
+	defer cancel()
+	api := &API{Store: store, Events: hub}
+	mux := http.NewServeMux()
+	api.Register(mux)
+
+	body, _ := json.Marshal(map[string]string{"client_id": "client-api-0001", "text": "hello from API"})
+	request := httptest.NewRequest(http.MethodPost, "/v1/social/rooms/"+room.ID+"/messages", bytes.NewReader(body))
+	request.Header.Set("Authorization", "Bearer "+alice.Token)
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("send status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var confirmation struct {
+		Message   ChatMessageView `json:"message"`
+		Confirmed bool            `json:"confirmed"`
+	}
+	if err := json.NewDecoder(recorder.Body).Decode(&confirmation); err != nil {
+		t.Fatal(err)
+	}
+	if !confirmation.Confirmed || confirmation.Message.Sequence != 1 {
+		t.Fatalf("unexpected confirmation: %#v", confirmation)
+	}
+	select {
+	case event := <-events:
+		if event.Type != "chat_message" || event.Message == nil || event.Message.ID != confirmation.Message.ID {
+			t.Fatalf("unexpected chat event: %#v", event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("chat event was not published")
+	}
+	request = httptest.NewRequest(http.MethodGet, "/v1/social/rooms/"+room.ID+"/messages", nil)
+	request.Header.Set("Authorization", "Bearer "+bob.Token)
+	recorder = httptest.NewRecorder()
+	mux.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("history status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var history ChatHistory
+	if err := json.NewDecoder(recorder.Body).Decode(&history); err != nil {
+		t.Fatal(err)
+	}
+	if len(history.Messages) != 1 || history.UnreadCount != 1 {
+		t.Fatalf("unexpected history: %#v", history)
+	}
+	readBody, _ := json.Marshal(map[string]uint64{"sequence": history.LatestSequence})
+	request = httptest.NewRequest(http.MethodPost, "/v1/social/rooms/"+room.ID+"/read", bytes.NewReader(readBody))
+	request.Header.Set("Authorization", "Bearer "+bob.Token)
+	recorder = httptest.NewRecorder()
+	mux.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("mark read status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestSocialWebSocketStopsBeforeDeliveringAfterSessionRevocation(t *testing.T) {
+	store, _ := NewStore("")
+	registration := registerRequest("alice_ws", "Alice", "device-alice-ws", 32)
+	session, _ := store.Register(registration)
+	userID, _ := store.Authenticate(session.Token)
+	hub := NewEventHub()
+	mux := http.NewServeMux()
+	(&API{Store: store, Events: hub}).Register(mux)
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	config, err := websocket.NewConfig("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/social/events", server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.Header.Set("Authorization", "Bearer "+session.Token)
+	connection, err := websocket.DialConfig(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+	time.Sleep(100 * time.Millisecond)
+	hub.Publish([]string{userID}, Event{ID: "before", Type: "chat_message", CreatedAt: time.Now()})
+	_ = connection.SetReadDeadline(time.Now().Add(time.Second))
+	var event Event
+	if err := websocket.JSON.Receive(connection, &event); err != nil || event.ID != "before" {
+		t.Fatalf("initial websocket event=%#v err=%v", event, err)
+	}
+	if _, err := store.RevokeUserSessions(registration.Username); err != nil {
+		t.Fatal(err)
+	}
+	hub.Publish([]string{userID}, Event{ID: "after", Type: "chat_message", CreatedAt: time.Now()})
+	_ = connection.SetReadDeadline(time.Now().Add(time.Second))
+	if err := websocket.JSON.Receive(connection, &event); err == nil {
+		t.Fatalf("revoked websocket received event: %#v", event)
+	}
+}

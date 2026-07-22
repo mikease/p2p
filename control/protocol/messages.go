@@ -1,0 +1,43 @@
+package protocol
+
+import "time"
+
+const (
+	MaxRoomLength          = 128
+	MaxNodeIDLength        = 128
+	MaxNameLength          = 64
+	MaxCandidates          = 64
+	MaxCandidateAddrLength = 128
+)
+
+// Candidate is an address at which a node might be reachable directly.
+type Candidate struct {
+	Type string `json:"type"`
+	Addr string `json:"addr"`
+}
+
+// Peer is the coordinator's current view of a room member.
+type Peer struct {
+	NodeID     string      `json:"node_id"`
+	Name       string      `json:"name"`
+	PublicKey  string      `json:"public_key"`
+	VirtualIP  string      `json:"virtual_ip"`
+	Candidates []Candidate `json:"candidates"`
+	UpdatedAt  time.Time   `json:"updated_at"`
+}
+
+// HeartbeatRequest joins a room and refreshes a node's endpoint set.
+type HeartbeatRequest struct {
+	Room       string      `json:"room"`
+	NodeID     string      `json:"node_id"`
+	Name       string      `json:"name"`
+	PublicKey  string      `json:"public_key"`
+	Candidates []Candidate `json:"candidates"`
+}
+
+// HeartbeatResponse is a snapshot of the other live room members.
+type HeartbeatResponse struct {
+	VirtualIP string `json:"virtual_ip"`
+	Network   string `json:"network"`
+	Peers     []Peer `json:"peers"`
+}

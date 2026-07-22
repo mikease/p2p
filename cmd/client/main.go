@@ -1,0 +1,758 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"virtual-lan/client/device"
+	"virtual-lan/client/routing"
+	virtualtun "virtual-lan/client/tun"
+	"virtual-lan/control/protocol"
+	"virtual-lan/transport/candidates"
+	"virtual-lan/transport/packet"
+	"virtual-lan/transport/pathmanager"
+	"virtual-lan/transport/stun"
+	"virtual-lan/tunnel/secure"
+	overlaywg "virtual-lan/tunnel/wireguard"
+)
+
+type app struct {
+	room          string
+	nodeID        string
+	name          string
+	token         string
+	coordURL      string
+	conn          *net.UDPConn
+	relay         *net.UDPAddr
+	candidates    []protocol.Candidate
+	paths         *pathmanager.Manager
+	http          *http.Client
+	logger        *log.Logger
+	disableDirect bool
+	publicKey     string
+	identity      *device.Identity
+	crypto        *secure.Manager
+	routes        *routing.Table
+	tunEnabled    bool
+	tunName       string
+	tunDLL        string
+	tunMu         sync.RWMutex
+	wgEngine      *overlaywg.Engine
+	tunStarted    bool
+	tunAddress    netip.Addr
+	tunNetwork    netip.Prefix
+	announcedNet  string
+
+	peersMu sync.RWMutex
+	peers   map[string]protocol.Peer
+
+	credentialMu sync.RWMutex
+	roomTicket   string
+	ticketFile   string
+}
+
+func main() {
+	coordinator := flag.String("coordinator", "http://127.0.0.1:8080", "coordinator base URL")
+	room := flag.String("room", "demo", "room name")
+	name := flag.String("name", hostname(), "display name")
+	nodeID := flag.String("node-id", "", "stable node ID; derived from the device key when empty")
+	statePath := flag.String("state", defaultIdentityPath(), "path to the persistent device identity")
+	listen := flag.String("listen", ":0", "shared UDP listen address")
+	stunServer := flag.String("stun", "", "STUN UDP address, for example host:3478")
+	relayServer := flag.String("relay", "", "relay UDP address, for example host:3479")
+	disableDirect := flag.Bool("disable-direct", false, "disable direct probing to test relay fallback")
+	tunEnabled := flag.Bool("tun", false, "enable the Windows Wintun virtual adapter")
+	tunName := flag.String("tun-name", "VirtualLAN", "virtual adapter name")
+	tunDLL := flag.String("wintun-dll", `third_party\wintun\bin\amd64\wintun.dll`, "path to the official signed wintun.dll")
+	token := flag.String("token", os.Getenv("VIRTUAL_LAN_TOKEN"), "shared coordinator and relay token")
+	ticketFile := flag.String("ticket-file", "", "optional file containing a renewable scoped room ticket")
+	message := flag.String("message", "", "optional message sent periodically to every peer")
+	messageInterval := flag.Duration("message-interval", 3*time.Second, "automatic message interval")
+	runFor := flag.Duration("run-for", 0, "exit after this duration; zero runs until interrupted")
+	stopFile := flag.String("stop-file", "", "optional file whose creation requests a graceful shutdown")
+	flag.Parse()
+
+	identity, err := device.LoadOrCreate(*statePath)
+	if err != nil {
+		log.Fatalf("load device identity: %v", err)
+	}
+	if *nodeID == "" {
+		*nodeID = identity.NodeID()
+	}
+	cryptoManager, err := secure.New(identity.PrivateKey(), *nodeID, *room)
+	if err != nil {
+		log.Fatalf("initialize encryption: %v", err)
+	}
+	roomTicket := ""
+	if *ticketFile != "" {
+		roomTicket, err = readRoomTicket(*ticketFile)
+		if err != nil {
+			log.Fatalf("load room ticket: %v", err)
+		}
+	}
+	listenAddr, err := net.ResolveUDPAddr("udp", *listen)
+	if err != nil {
+		log.Fatal(err)
+	}
+	conn, err := net.ListenUDP("udp", listenAddr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer conn.Close()
+	logger := log.New(os.Stdout, fmt.Sprintf("client[%s]: ", *name), log.LstdFlags|log.Lmicroseconds)
+
+	var relayAddr *net.UDPAddr
+	if *relayServer != "" {
+		relayAddr, err = net.ResolveUDPAddr("udp", *relayServer)
+		if err != nil {
+			logger.Fatal(err)
+		}
+	}
+	localPort := conn.LocalAddr().(*net.UDPAddr).Port
+	localCandidates, err := candidates.Local(localPort)
+	if err != nil {
+		logger.Fatal(err)
+	}
+	if *stunServer != "" {
+		if mapped, err := discoverSTUN(conn, *stunServer); err != nil {
+			logger.Printf("STUN discovery failed: %v", err)
+		} else {
+			localCandidates = append(localCandidates, protocol.Candidate{Type: "srflx", Addr: mapped.String()})
+			logger.Printf("STUN mapped address: %s", mapped)
+		}
+	}
+
+	a := &app{
+		room: *room, nodeID: *nodeID, name: *name, token: *token,
+		coordURL: strings.TrimRight(*coordinator, "/"), conn: conn, relay: relayAddr,
+		candidates: localCandidates, paths: pathmanager.New(15 * time.Second),
+		http: &http.Client{Timeout: 5 * time.Second}, logger: logger, disableDirect: *disableDirect,
+		publicKey: identity.PublicKey(), identity: identity, crypto: cryptoManager,
+		routes: routing.New(), tunEnabled: *tunEnabled, tunName: *tunName, tunDLL: *tunDLL,
+		peers:      make(map[string]protocol.Peer),
+		roomTicket: roomTicket, ticketFile: *ticketFile,
+	}
+	logger.Printf("node=%s UDP=%s room=%s encrypted=true candidates=%v", a.nodeID, conn.LocalAddr(), a.room, a.candidates)
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	if *stopFile != "" {
+		_ = os.Remove(*stopFile)
+		defer os.Remove(*stopFile)
+		go watchStopFile(ctx, cancel, *stopFile)
+	}
+	if *runFor > 0 {
+		var timeoutCancel context.CancelFunc
+		ctx, timeoutCancel = context.WithTimeout(ctx, *runFor)
+		defer timeoutCancel()
+	}
+	go a.readLoop(ctx)
+	go a.controlLoop(ctx)
+	go a.relayRegistrationLoop(ctx)
+	go a.pathMaintenanceLoop(ctx)
+	if a.ticketFile != "" {
+		go a.ticketRefreshLoop(ctx)
+	}
+	go a.interactiveLoop(ctx)
+	if *message != "" {
+		go a.automaticMessageLoop(ctx, *message, *messageInterval)
+	}
+	<-ctx.Done()
+	a.closeTun()
+	logger.Printf("stopping: %v", ctx.Err())
+}
+
+func (a *app) controlLoop(ctx context.Context) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	failures := 0
+	for {
+		if err := a.heartbeat(ctx); err != nil && ctx.Err() == nil {
+			failures++
+			if failures == 1 || failures%5 == 0 {
+				a.logger.Printf("coordinator unavailable: failures=%d error=%v", failures, err)
+			}
+		} else if failures > 0 {
+			a.logger.Printf("coordinator connection restored: failures=%d", failures)
+			failures = 0
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (a *app) heartbeat(ctx context.Context) error {
+	body, err := json.Marshal(protocol.HeartbeatRequest{
+		Room: a.room, NodeID: a.nodeID, Name: a.name,
+		PublicKey: a.publicKey, Candidates: a.candidates,
+	})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.coordURL+"/v1/heartbeat", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if credential := a.authCredential(); credential != "" {
+		req.Header.Set("Authorization", "Bearer "+credential)
+	}
+	resp, err := a.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("coordinator returned %s", resp.Status)
+	}
+	var result protocol.HeartbeatResponse
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return err
+	}
+	next := make(map[string]protocol.Peer, len(result.Peers))
+	live := make(map[string]bool, len(result.Peers))
+	validatedPeers := make([]protocol.Peer, 0, len(result.Peers))
+	for _, peer := range result.Peers {
+		if err := a.crypto.UpdatePeer(peer.NodeID, peer.PublicKey); err != nil {
+			a.logger.Printf("reject peer=%s key: %v", peer.NodeID, err)
+			continue
+		}
+		next[peer.NodeID] = peer
+		live[peer.NodeID] = true
+		validatedPeers = append(validatedPeers, peer)
+	}
+	if err := a.routes.Update(result.VirtualIP, result.Network, validatedPeers); err != nil {
+		return fmt.Errorf("update virtual routes: %w", err)
+	}
+	a.peersMu.Lock()
+	a.peers = next
+	a.peersMu.Unlock()
+	a.crypto.RemoveExcept(live)
+	for _, peerID := range a.paths.RemoveExcept(live) {
+		a.logger.Printf("direct path removed: peer=%s reason=peer_offline", peerID)
+	}
+	if localIP, network, ok := a.routes.Local(); ok {
+		announcement := localIP.String() + "@" + network.String()
+		if announcement != a.announcedNet {
+			a.announcedNet = announcement
+			a.logger.Printf("virtual network assigned: address=%s network=%s", localIP, network)
+		}
+	}
+	if a.tunEnabled {
+		if err := a.ensureTun(ctx); err != nil {
+			a.logger.Printf("start virtual adapter: %v", err)
+		} else {
+			a.tunMu.RLock()
+			engine := a.wgEngine
+			a.tunMu.RUnlock()
+			if engine != nil {
+				if err := engine.ConfigurePeers(next); err != nil {
+					return fmt.Errorf("configure WireGuard peers: %w", err)
+				}
+			}
+		}
+	}
+	for _, peer := range next {
+		a.punch(peer)
+	}
+	return nil
+}
+
+func (a *app) pathMaintenanceLoop(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			for _, peerID := range a.paths.Prune() {
+				fallback := "unavailable"
+				if a.relay != nil {
+					fallback = "relay"
+				}
+				a.logger.Printf("direct path expired: peer=%s fallback=%s", peerID, fallback)
+			}
+		}
+	}
+}
+
+func (a *app) punch(peer protocol.Peer) {
+	if a.disableDirect {
+		return
+	}
+	probe, err := a.crypto.Seal(peer.NodeID, []byte("punch"))
+	if err != nil {
+		return
+	}
+	p, err := packet.Encode(packet.Packet{
+		Type: packet.TypePunch, Room: a.room, Source: a.nodeID, Target: peer.NodeID, Payload: probe,
+	})
+	if err != nil {
+		return
+	}
+	for _, candidate := range peer.Candidates {
+		addr, err := net.ResolveUDPAddr("udp", candidate.Addr)
+		if err == nil {
+			_, _ = a.conn.WriteToUDP(p, addr)
+		}
+	}
+}
+
+func (a *app) readLoop(ctx context.Context) {
+	buf := make([]byte, 64<<10)
+	for {
+		if err := a.conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			return
+		}
+		n, remote, err := a.conn.ReadFromUDP(buf)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				continue
+			}
+			a.logger.Printf("UDP read: %v", err)
+			continue
+		}
+		p, err := packet.Decode(buf[:n])
+		if err != nil || p.Room != a.room || p.Source == a.nodeID || (p.Target != "" && p.Target != a.nodeID) {
+			continue
+		}
+		if p.Type == packet.TypeWireGuard {
+			a.peersMu.RLock()
+			_, knownPeer := a.peers[p.Source]
+			a.peersMu.RUnlock()
+			if !knownPeer {
+				continue
+			}
+			a.tunMu.RLock()
+			engine := a.wgEngine
+			a.tunMu.RUnlock()
+			if engine != nil {
+				if err := engine.Inject(p.Source, p.Payload); err != nil {
+					a.logger.Printf("inject WireGuard packet from peer=%s: %v", p.Source, err)
+				}
+			}
+			continue
+		}
+		plaintext, err := a.crypto.Open(p.Source, p.Payload)
+		if err != nil {
+			continue
+		}
+		viaRelay := sameUDPAddr(remote, a.relay)
+		if !viaRelay && !a.disableDirect {
+			if _, existed := a.paths.Direct(p.Source); !existed {
+				a.logger.Printf("direct path established: peer=%s addr=%s", p.Source, remote)
+			}
+			a.paths.Observe(p.Source, remote, 0)
+		}
+		switch p.Type {
+		case packet.TypePunch:
+			sealedAck, err := a.crypto.Seal(p.Source, []byte("punch_ack"))
+			if err != nil {
+				continue
+			}
+			ack, err := packet.Encode(packet.Packet{
+				Type: packet.TypePunchAck, Room: a.room, Source: a.nodeID, Target: p.Source, Payload: sealedAck,
+			})
+			if err != nil {
+				continue
+			}
+			_, _ = a.conn.WriteToUDP(ack, remote)
+		case packet.TypeData:
+			path := "direct"
+			if viaRelay {
+				path = "relay"
+			}
+			a.logger.Printf("encrypted message via %s from %s: %s", path, p.Source, string(plaintext))
+		case packet.TypeIP:
+			if !a.routes.ValidateSource(p.Source, plaintext) {
+				continue
+			}
+			_, fanout, err := a.routes.FanoutTargets(plaintext)
+			if err != nil || !fanout {
+				continue
+			}
+			a.tunMu.RLock()
+			engine := a.wgEngine
+			a.tunMu.RUnlock()
+			if engine != nil {
+				if err := engine.WritePlaintext(ctx, plaintext); err != nil && ctx.Err() == nil {
+					a.logger.Printf("write inbound broadcast packet: %v", err)
+				}
+			}
+		}
+	}
+}
+
+func (a *app) relayRegistrationLoop(ctx context.Context) {
+	if a.relay == nil {
+		return
+	}
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		p, err := packet.Encode(packet.Packet{Type: packet.TypeRelayRegister, Room: a.room, Source: a.nodeID, Token: a.authCredential()})
+		if err != nil {
+			a.logger.Printf("encode relay registration: %v", err)
+			return
+		}
+		_, _ = a.conn.WriteToUDP(p, a.relay)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (a *app) sendToPeer(peerID string, payload []byte) {
+	if err := a.sendPayload(peerID, packet.TypeData, payload); err != nil {
+		a.logger.Printf("send to peer=%s: %v", peerID, err)
+	}
+}
+
+func (a *app) sendPayload(peerID, packetType string, payload []byte) error {
+	sealed, err := a.crypto.Seal(peerID, payload)
+	if err != nil {
+		return fmt.Errorf("encrypt: %w", err)
+	}
+	return a.sendTransportPacket(peerID, packetType, sealed)
+}
+
+func (a *app) sendWireGuard(peerID string, datagram []byte) error {
+	return a.sendTransportPacket(peerID, packet.TypeWireGuard, datagram)
+}
+
+func (a *app) sendTransportPacket(peerID, packetType string, payload []byte) error {
+	inner, err := packet.Encode(packet.Packet{
+		Type: packetType, Room: a.room, Source: a.nodeID, Target: peerID, Payload: payload,
+	})
+	if err != nil {
+		return err
+	}
+	if direct, ok := a.paths.Direct(peerID); ok {
+		_, err := a.conn.WriteToUDP(inner, direct)
+		return err
+	}
+	if a.relay != nil {
+		outer, err := packet.Encode(packet.Packet{
+			Type: packet.TypeRelayData, Room: a.room, Source: a.nodeID, Target: peerID, Payload: inner,
+		})
+		if err != nil {
+			return err
+		}
+		_, err = a.conn.WriteToUDP(outer, a.relay)
+		return err
+	}
+	a.logger.Printf("no validated path to peer=%s", peerID)
+	return nil
+}
+
+func (a *app) broadcast(payload []byte) {
+	a.peersMu.RLock()
+	ids := make([]string, 0, len(a.peers))
+	for id := range a.peers {
+		ids = append(ids, id)
+	}
+	a.peersMu.RUnlock()
+	for _, id := range ids {
+		a.sendToPeer(id, payload)
+	}
+}
+
+func (a *app) interactiveLoop(ctx context.Context) {
+	scanner := bufio.NewScanner(os.Stdin)
+	for scanner.Scan() {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+			a.broadcast([]byte(scanner.Text()))
+		}
+	}
+}
+
+func (a *app) automaticMessageLoop(ctx context.Context, message string, interval time.Duration) {
+	if interval <= 0 {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.broadcast([]byte(message))
+		}
+	}
+}
+
+func discoverSTUN(conn *net.UDPConn, server string) (*net.UDPAddr, error) {
+	addr, err := net.ResolveUDPAddr("udp", server)
+	if err != nil {
+		return nil, err
+	}
+	req, tx, err := stun.NewBindingRequest()
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		return nil, err
+	}
+	defer conn.SetDeadline(time.Time{})
+	if _, err := conn.WriteToUDP(req, addr); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 1500)
+	n, _, err := conn.ReadFromUDP(buf)
+	if err != nil {
+		return nil, err
+	}
+	mapped, err := stun.ParseBindingResponse(buf[:n], tx)
+	if err != nil {
+		return nil, err
+	}
+	return net.UDPAddrFromAddrPort(mapped), nil
+}
+
+func hostname() string {
+	name, err := os.Hostname()
+	if err != nil || name == "" {
+		return "virtual-lan-node"
+	}
+	return name
+}
+
+func defaultIdentityPath() string {
+	configDir, err := os.UserConfigDir()
+	if err != nil || configDir == "" {
+		return filepath.Join(".virtual-lan", "identity.json")
+	}
+	return filepath.Join(configDir, "virtual-lan", "identity.json")
+}
+
+func (a *app) startTun(ctx context.Context) error {
+	a.tunMu.Lock()
+	if a.tunStarted {
+		a.tunMu.Unlock()
+		return nil
+	}
+	a.tunStarted = true
+	a.tunMu.Unlock()
+	failed := func(err error) error {
+		a.tunMu.Lock()
+		a.tunStarted = false
+		a.tunMu.Unlock()
+		return err
+	}
+
+	address, network, ok := a.routes.Local()
+	if !ok {
+		return failed(errors.New("virtual address has not been assigned"))
+	}
+	mtu, err := a.wireGuardMTU()
+	if err != nil {
+		return failed(err)
+	}
+	packetDevice, err := virtualtun.OpenWintun(a.tunDLL, a.tunName)
+	if err != nil {
+		return failed(fmt.Errorf("open Wintun: %w", err))
+	}
+	if err := virtualtun.ConfigureIPv4(ctx, a.tunName, address, network, mtu); err != nil {
+		_ = packetDevice.Close()
+		return failed(fmt.Errorf("configure Wintun: %w", err))
+	}
+	intercept := func(ipPacket []byte) (bool, error) {
+		targets, fanout, err := a.routes.FanoutTargets(ipPacket)
+		if err != nil || !fanout {
+			return false, err
+		}
+		for _, peerID := range targets {
+			if err := a.sendPayload(peerID, packet.TypeIP, ipPacket); err != nil {
+				a.logger.Printf("send broadcast packet to peer=%s: %v", peerID, err)
+			}
+		}
+		return true, nil
+	}
+	engine, err := overlaywg.NewEngine(
+		a.identity.PrivateKey(), packetDevice, a.tunName, mtu,
+		a.sendWireGuard, intercept, a.logger.Printf,
+	)
+	if err != nil {
+		return failed(fmt.Errorf("initialize WireGuard: %w", err))
+	}
+	a.tunMu.Lock()
+	a.wgEngine = engine
+	a.tunAddress = address
+	a.tunNetwork = network
+	a.tunMu.Unlock()
+	a.logger.Printf("WireGuard ready: adapter=%s address=%s network=%s mtu=%d", a.tunName, address, network, mtu)
+	return nil
+}
+
+func (a *app) ensureTun(ctx context.Context) error {
+	address, network, ok := a.routes.Local()
+	if !ok {
+		return errors.New("virtual address has not been assigned")
+	}
+	a.tunMu.RLock()
+	started := a.tunStarted
+	currentAddress := a.tunAddress
+	currentNetwork := a.tunNetwork
+	a.tunMu.RUnlock()
+	if started && currentAddress == address && currentNetwork == network {
+		return nil
+	}
+	if started {
+		a.logger.Printf(
+			"virtual network changed: old_address=%s old_network=%s new_address=%s new_network=%s; restarting adapter",
+			currentAddress, currentNetwork, address, network,
+		)
+		a.closeTun()
+	}
+	return a.startTun(ctx)
+}
+
+func (a *app) wireGuardMTU() (int, error) {
+	const (
+		maxMTU                = 1280
+		minimumMTU            = 576
+		udpPayloadBudget      = 1200
+		wireGuardDataOverhead = 32
+	)
+	// Size the carrier for a future maximum-length peer so joining peers cannot
+	// silently exceed MTU.
+	longestPeerID := strings.Repeat("x", protocol.MaxNodeIDLength)
+	inner, err := packet.Encode(packet.Packet{
+		Type: packet.TypeWireGuard, Room: a.room, Source: a.nodeID, Target: longestPeerID,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("calculate WireGuard carrier size: %w", err)
+	}
+	carrierOverhead := len(inner)
+	if a.relay != nil {
+		outer, err := packet.Encode(packet.Packet{
+			Type: packet.TypeRelayData, Room: a.room, Source: a.nodeID,
+			Target: longestPeerID, Payload: inner,
+		})
+		if err != nil {
+			return 0, fmt.Errorf("calculate relay carrier size: %w", err)
+		}
+		carrierOverhead = len(outer)
+	}
+	mtu := udpPayloadBudget - carrierOverhead - wireGuardDataOverhead
+	if mtu > maxMTU {
+		mtu = maxMTU
+	}
+	if mtu < minimumMTU {
+		return 0, fmt.Errorf("transport metadata leaves no safe WireGuard MTU: calculated %d", mtu)
+	}
+	return mtu, nil
+}
+
+func (a *app) authCredential() string {
+	a.credentialMu.RLock()
+	roomTicket := a.roomTicket
+	a.credentialMu.RUnlock()
+	if roomTicket != "" {
+		return roomTicket
+	}
+	return a.token
+}
+
+func (a *app) ticketRefreshLoop(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	hadReadError := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			value, err := readRoomTicket(a.ticketFile)
+			if err != nil {
+				if !hadReadError {
+					a.logger.Printf("reload room ticket: %v", err)
+					hadReadError = true
+				}
+				continue
+			}
+			hadReadError = false
+			a.credentialMu.Lock()
+			changed := value != a.roomTicket
+			a.roomTicket = value
+			a.credentialMu.Unlock()
+			if changed {
+				a.logger.Printf("room ticket reloaded")
+			}
+		}
+	}
+}
+
+func readRoomTicket(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	value := strings.TrimSpace(string(data))
+	if value == "" || len(value) > 2048 || strings.ContainsAny(value, "\x00\r\n") {
+		return "", errors.New("room ticket file is invalid")
+	}
+	return value, nil
+}
+
+func (a *app) closeTun() {
+	a.tunMu.Lock()
+	engine := a.wgEngine
+	a.wgEngine = nil
+	a.tunStarted = false
+	a.tunAddress = netip.Addr{}
+	a.tunNetwork = netip.Prefix{}
+	a.tunMu.Unlock()
+	if engine != nil {
+		_ = engine.Close()
+	}
+}
+
+func sameUDPAddr(a, b *net.UDPAddr) bool {
+	return a != nil && b != nil && a.Port == b.Port && a.IP.Equal(b.IP)
+}
+
+func watchStopFile(ctx context.Context, cancel context.CancelFunc, path string) {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, err := os.Stat(path); err == nil {
+				cancel()
+				return
+			}
+		}
+	}
+}

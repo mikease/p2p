@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Virtual LAN · 联机大厅</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="ambient ambient-a"></div>
+  <div class="ambient ambient-b"></div>
+
+  <section id="setupView" class="setup-view hidden">
+    <div class="setup-card glass">
+      <div class="brand-mark large"><span></span><span></span><span></span></div>
+      <p class="eyebrow">WELCOME TO VIRTUAL LAN</p>
+      <h1>和朋友，一键进入同一局域网</h1>
+      <p class="setup-copy">创建你的本机账号。网络参数只需配置一次，以后打开软件即可进入房间。</p>
+      <form id="setupForm" class="setup-form">
+        <div class="field-row">
+          <label>用户名<input name="username" autocomplete="username" placeholder="例如 player_one" pattern="[a-zA-Z0-9_]{3,24}" required></label>
+          <label>显示昵称<input name="display_name" placeholder="朋友看到的名字" maxlength="32" required></label>
+        </div>
+        <label>协调服务器<input name="coordinator_url" value="http://127.0.0.1:8080" required></label>
+        <div class="field-row">
+          <label>STUN 地址<input name="stun" value="127.0.0.1:3478"></label>
+          <label>中继地址<input name="relay" value="127.0.0.1:3479"></label>
+        </div>
+        <div class="field-row">
+          <label>服务器口令<input name="deployment_token" type="password" placeholder="与服务器一致"></label>
+          <label>网卡名称<input name="tun_name" value="VirtualLAN"></label>
+        </div>
+        <button class="primary-button wide" type="submit"><span>创建账号并进入</span><b>→</b></button>
+      </form>
+      <p id="setupError" class="form-error"></p>
+    </div>
+  </section>
+
+  <div id="appView" class="app-shell hidden">
+    <aside class="sidebar glass">
+      <div class="brand-row">
+        <div class="brand-mark"><span></span><span></span><span></span></div>
+        <div><strong>Virtual LAN</strong><small>联机大厅</small></div>
+      </div>
+      <div class="section-title"><span>我的房间</span><em id="roomCount">0</em></div>
+      <div id="roomList" class="room-list"></div>
+      <div class="sidebar-actions">
+        <button id="createRoomButton" class="soft-button"><b>＋</b> 创建房间</button>
+        <button id="joinRoomButton" class="soft-button"><b>⌁</b> 加入房间</button>
+      </div>
+      <div class="profile-card">
+        <div id="profileAvatar" class="avatar avatar-large">V</div>
+        <div class="profile-copy"><strong id="profileName">玩家</strong><small id="profileUsername">@player</small></div>
+        <span class="online-dot" title="在线"></span>
+      </div>
+    </aside>
+
+    <main class="main-panel glass">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">PRIVATE GAMING NETWORK</p>
+          <h2 id="pageTitle">选择一个房间</h2>
+        </div>
+        <div id="networkBadge" class="network-badge offline"><i></i><span>未连接</span></div>
+      </header>
+
+      <section id="emptyRoom" class="empty-room">
+        <div class="orbital">
+          <div class="orbit orbit-one"><i></i></div>
+          <div class="orbit orbit-two"><i></i></div>
+          <div class="planet">⌁</div>
+        </div>
+        <h3>创建或加入一个联机房间</h3>
+        <p>房间成员会获得同一虚拟网段地址，可以像在同一个路由器下一样联机。</p>
+        <button class="primary-button" onclick="openDialog('createRoomDialog')">创建第一个房间</button>
+      </section>
+
+      <section id="roomView" class="room-view hidden">
+        <div class="hero-card">
+          <div class="hero-grid"></div>
+          <div class="hero-content">
+            <div class="room-symbol">⌁</div>
+            <div class="hero-copy">
+              <span id="roomRole" class="role-chip">房主</span>
+              <h1 id="roomName">房间名称</h1>
+              <p><span id="memberSummary">1 位成员</span><span class="divider">·</span>端到端加密</p>
+            </div>
+            <button id="connectButton" class="connect-button"><i></i><span>连接房间</span></button>
+          </div>
+        </div>
+
+        <div class="room-toolbar">
+          <div class="invite-box">
+            <span>房间邀请码</span>
+            <strong id="inviteCode">--------</strong>
+            <button id="copyInviteButton" title="复制邀请码">复制</button>
+          </div>
+          <div class="ip-box"><span>我的虚拟 IP</span><strong id="virtualIP">连接后分配</strong></div>
+        </div>
+
+        <div class="content-header"><div><h3>房间成员</h3><p>在线成员将自动建立 P2P 连接</p></div><span id="directCount">0 条直连路径</span></div>
+        <div id="memberGrid" class="member-grid"></div>
+
+        <section class="chat-panel">
+          <div class="chat-header"><div><h3>房间聊天</h3><p>消息由服务器确认后保存，断线重连不会丢失</p></div><span id="chatConnection">正在连接实时事件…</span></div>
+          <div id="chatMessages" class="chat-messages"><div class="chat-empty">还没有消息，打个招呼吧</div></div>
+          <form id="chatForm" class="chat-form">
+            <textarea id="chatInput" maxlength="2000" rows="2" placeholder="发送房间消息，Enter 发送，Shift+Enter 换行"></textarea>
+            <button id="chatSendButton" type="submit">发送</button>
+          </form>
+        </section>
+
+        <details class="network-log">
+          <summary>网络运行日志 <span>仅用于连接诊断</span></summary>
+          <pre id="networkLogs">等待连接…</pre>
+        </details>
+      </section>
+    </main>
+
+    <aside class="friends-panel glass">
+      <div class="friends-header"><div><p class="eyebrow">SOCIAL</p><h3>好友</h3></div><button id="addFriendButton" class="icon-button" title="添加好友">＋</button></div>
+      <div id="incomingSection" class="friend-section hidden"><div class="section-title"><span>好友申请</span><em id="incomingCount">0</em></div><div id="incomingList"></div></div>
+      <div class="section-title"><span>全部好友</span><em id="friendCount">0</em></div>
+      <div id="friendList" class="friend-list"></div>
+      <div id="friendEmpty" class="friend-empty"><div>☺</div><strong>还没有好友</strong><p>添加朋友后，可以直接邀请进入房间。</p></div>
+      <div class="server-card"><i></i><div><span>协调服务</span><strong id="serverStatus">正在检查…</strong></div></div>
+    </aside>
+  </div>
+
+  <dialog id="createRoomDialog" class="modal">
+    <form id="createRoomForm" method="dialog"><button type="button" class="modal-close" onclick="closeDialog('createRoomDialog')">×</button><p class="eyebrow">NEW ROOM</p><h2>创建联机房间</h2><p>创建后可以复制邀请码，或直接邀请好友。</p><label>房间名称<input name="name" placeholder="例如：周末生存档" maxlength="40" autofocus required></label><button class="primary-button wide" type="submit">立即创建</button></form>
+  </dialog>
+
+  <dialog id="joinRoomDialog" class="modal">
+    <form id="joinRoomForm" method="dialog"><button type="button" class="modal-close" onclick="closeDialog('joinRoomDialog')">×</button><p class="eyebrow">JOIN ROOM</p><h2>通过邀请码加入</h2><p>向房主索取八位房间邀请码。</p><label>邀请码<input name="invite_code" class="code-input" placeholder="ABCD2345" maxlength="8" required></label><button class="primary-button wide" type="submit">加入房间</button></form>
+  </dialog>
+
+  <dialog id="addFriendDialog" class="modal friend-modal">
+    <div><button type="button" class="modal-close" onclick="closeDialog('addFriendDialog')">×</button><p class="eyebrow">FIND PEOPLE</p><h2>添加好友</h2><div class="search-box"><input id="friendSearchInput" placeholder="输入用户名或昵称"><button id="friendSearchButton">搜索</button></div><div id="searchResults" class="search-results"><p>输入用户名查找朋友</p></div></div>
+  </dialog>
+
+  <div id="toast" class="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

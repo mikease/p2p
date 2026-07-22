@@ -1,0 +1,76 @@
+package server
+
+import (
+	"errors"
+	"net/netip"
+	"testing"
+	"time"
+
+	"virtual-lan/control/protocol"
+)
+
+func TestHeartbeatReturnsOtherPeers(t *testing.T) {
+	s := NewStore(time.Minute)
+	_, err := s.Heartbeat(protocol.HeartbeatRequest{Room: "r", NodeID: "a", Name: "Alice", PublicKey: "key-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Heartbeat(protocol.HeartbeatRequest{Room: "r", NodeID: "b", Name: "Bob", PublicKey: "key-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Peers) != 1 || got.Peers[0].NodeID != "a" {
+		t.Fatalf("unexpected peers: %#v", got.Peers)
+	}
+	if got.VirtualIP == "" || got.Peers[0].VirtualIP == "" || got.VirtualIP == got.Peers[0].VirtualIP {
+		t.Fatalf("invalid virtual IP assignment: self=%q peers=%#v", got.VirtualIP, got.Peers)
+	}
+}
+
+func TestVirtualIPLeaseIsStableAndPoolExhausts(t *testing.T) {
+	s, err := NewStoreWithPrefix(time.Minute, netip.MustParsePrefix("10.99.0.0/30"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.Heartbeat(protocol.HeartbeatRequest{Room: "r", NodeID: "a", PublicKey: "key-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := s.Heartbeat(protocol.HeartbeatRequest{Room: "r", NodeID: "a", PublicKey: "key-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.VirtualIP != "10.99.0.1" || again.VirtualIP != first.VirtualIP {
+		t.Fatalf("unstable lease: first=%q again=%q", first.VirtualIP, again.VirtualIP)
+	}
+	second, err := s.Heartbeat(protocol.HeartbeatRequest{Room: "r", NodeID: "b", PublicKey: "key-b"})
+	if err != nil || second.VirtualIP != "10.99.0.2" {
+		t.Fatalf("second lease: response=%#v err=%v", second, err)
+	}
+	if _, err := s.Heartbeat(protocol.HeartbeatRequest{Room: "r", NodeID: "c", PublicKey: "key-c"}); !errors.Is(err, ErrAddressPoolExhausted) {
+		t.Fatalf("expected pool exhaustion, got %v", err)
+	}
+}
+
+func TestHeartbeatRemovesExpiredPeers(t *testing.T) {
+	s := NewStore(time.Second)
+	now := time.Unix(100, 0)
+	s.now = func() time.Time { return now }
+	_, _ = s.Heartbeat(protocol.HeartbeatRequest{Room: "r", NodeID: "a", PublicKey: "key-a"})
+	now = now.Add(2 * time.Second)
+	got, err := s.Heartbeat(protocol.HeartbeatRequest{Room: "r", NodeID: "b", PublicKey: "key-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Peers) != 0 {
+		t.Fatalf("expired peer returned: %#v", got.Peers)
+	}
+}
+
+func TestHeartbeatRejectsLiveNodeKeyChange(t *testing.T) {
+	s := NewStore(time.Minute)
+	_, _ = s.Heartbeat(protocol.HeartbeatRequest{Room: "r", NodeID: "a", PublicKey: "key-a"})
+	if _, err := s.Heartbeat(protocol.HeartbeatRequest{Room: "r", NodeID: "a", PublicKey: "key-b"}); !errors.Is(err, ErrPublicKeyConflict) {
+		t.Fatalf("expected key conflict, got %v", err)
+	}
+}

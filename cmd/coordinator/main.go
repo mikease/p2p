@@ -1,0 +1,92 @@
+package main
+
+import (
+	"flag"
+	"log"
+	"net/http"
+	"net/netip"
+	"os"
+	"time"
+
+	"virtual-lan/control/audit"
+	controlserver "virtual-lan/control/server"
+	"virtual-lan/control/social"
+	"virtual-lan/control/ticket"
+)
+
+func main() {
+	defaultSocialState := os.Getenv("VIRTUAL_LAN_SOCIAL_STATE")
+	if defaultSocialState == "" {
+		defaultSocialState = "bin/coordinator-social.json"
+	}
+	defaultAuditLog := os.Getenv("VIRTUAL_LAN_AUDIT_LOG")
+	if defaultAuditLog == "" {
+		defaultAuditLog = "bin/coordinator-audit.jsonl"
+	}
+	listen := flag.String("listen", ":8080", "HTTP listen address")
+	token := flag.String("token", os.Getenv("VIRTUAL_LAN_TOKEN"), "shared API token")
+	peerTTL := flag.Duration("peer-ttl", 15*time.Second, "time before an offline peer is removed")
+	ipPool := flag.String("ip-pool", "10.231.0.0/16", "virtual IPv4 allocation pool")
+	socialState := flag.String("social-state", defaultSocialState, "persistent user, friend, and room state")
+	auditLog := flag.String("audit-log", defaultAuditLog, "append-only security audit JSONL path")
+	ticketSecret := flag.String("ticket-secret", os.Getenv("VIRTUAL_LAN_TICKET_SECRET"), "server-only room ticket signing secret (32+ characters)")
+	internalToken := flag.String("internal-token", os.Getenv("VIRTUAL_LAN_INTERNAL_TOKEN"), "server-only relay introspection token (defaults to ticket secret)")
+	adminToken := flag.String("admin-token", os.Getenv("VIRTUAL_LAN_ADMIN_TOKEN"), "server-only account administration token (32+ characters enables admin API)")
+	introspectionRate := flag.Int("introspection-rate", 200, "ticket introspection requests per second per source")
+	introspectionBurst := flag.Int("introspection-burst", 400, "ticket introspection burst per source")
+	ticketTTL := flag.Duration("ticket-ttl", 10*time.Minute, "short-lived room ticket duration")
+	flag.Parse()
+
+	logger := log.New(os.Stdout, "coordinator: ", log.LstdFlags|log.Lmicroseconds)
+	prefix, err := netip.ParsePrefix(*ipPool)
+	if err != nil {
+		logger.Fatalf("invalid IP pool: %v", err)
+	}
+	store, err := controlserver.NewStoreWithPrefix(*peerTTL, prefix)
+	if err != nil {
+		logger.Fatal(err)
+	}
+	socialStore, err := social.NewStore(*socialState)
+	if err != nil {
+		logger.Fatalf("load social state: %v", err)
+	}
+	var ticketManager *ticket.Manager
+	if *ticketSecret != "" {
+		ticketManager, err = ticket.New(*ticketSecret, *ticketTTL)
+		if err != nil {
+			logger.Fatalf("configure room tickets: %v", err)
+		}
+	}
+	if ticketManager != nil && *internalToken == "" {
+		*internalToken = *ticketSecret
+	}
+	if ticketManager != nil && len(*internalToken) < 32 {
+		logger.Fatal("internal token must contain at least 32 characters when room tickets are enabled")
+	}
+	if *adminToken != "" && len(*adminToken) < 32 {
+		logger.Fatal("admin token must contain at least 32 characters")
+	}
+	auditLogger, err := audit.New(*auditLog)
+	if err != nil {
+		logger.Fatalf("configure security audit: %v", err)
+	}
+	socialAPI := &social.API{
+		Store: socialStore, DeploymentToken: *token, Logger: logger,
+		Audit: auditLogger, Tickets: ticketManager, Events: social.NewEventHub(),
+	}
+	api := &controlserver.HTTP{
+		Store: store, Token: *token, InternalToken: *internalToken, AdminToken: *adminToken,
+		Logger: logger, Audit: auditLogger, Social: socialAPI, Tickets: ticketManager,
+		IntrospectionLimiter: controlserver.NewRateLimiter(*introspectionRate, *introspectionBurst),
+	}
+	server := &http.Server{
+		Addr:              *listen,
+		Handler:           api.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	logger.Printf("listening on %s virtual-ip-pool=%s room-ticket-enforcement=%t admin-api=%t audit=%s", *listen, prefix.Masked(), ticketManager != nil, *adminToken != "", *auditLog)
+	logger.Fatal(server.ListenAndServe())
+}

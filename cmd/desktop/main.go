@@ -1,0 +1,1051 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"embed"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/net/websocket"
+	"virtual-lan/client/device"
+	"virtual-lan/control/social"
+	"virtual-lan/control/ticket"
+)
+
+//go:embed web/*
+var webAssets embed.FS
+
+var (
+	virtualIPPattern      = regexp.MustCompile(`address=([0-9.]+)`)
+	directPathUpPattern   = regexp.MustCompile(`direct path established: peer=([^\s]+)`)
+	directPathDownPattern = regexp.MustCompile(`direct path (?:expired|removed): peer=([^\s]+)`)
+)
+
+type Config struct {
+	CoordinatorURL  string `json:"coordinator_url"`
+	STUN            string `json:"stun"`
+	Relay           string `json:"relay"`
+	DeploymentToken string `json:"deployment_token"`
+	SessionToken    string `json:"session_token"`
+	Credential      string `json:"credential"`
+	Username        string `json:"username"`
+	DisplayName     string `json:"display_name"`
+	TunName         string `json:"tun_name"`
+	ClientPath      string `json:"client_path,omitempty"`
+	WintunDLL       string `json:"wintun_dll,omitempty"`
+}
+
+type PublicConfig struct {
+	CoordinatorURL string `json:"coordinator_url"`
+	STUN           string `json:"stun"`
+	Relay          string `json:"relay"`
+	Username       string `json:"username"`
+	DisplayName    string `json:"display_name"`
+	TunName        string `json:"tun_name"`
+}
+
+type NetworkState struct {
+	Status      string    `json:"status"`
+	RoomID      string    `json:"room_id,omitempty"`
+	RoomName    string    `json:"room_name,omitempty"`
+	VirtualIP   string    `json:"virtual_ip,omitempty"`
+	DirectPeers int       `json:"direct_peers"`
+	StartedAt   time.Time `json:"started_at,omitempty"`
+	LastError   string    `json:"last_error,omitempty"`
+	AccessMode  string    `json:"access_mode,omitempty"`
+	Logs        []string  `json:"logs"`
+}
+
+type Desktop struct {
+	mu          sync.Mutex
+	launchMu    sync.Mutex
+	configPath  string
+	configDir   string
+	config      Config
+	network     NetworkState
+	command     *exec.Cmd
+	stopFile    string
+	ticketFile  string
+	directPeers map[string]struct{}
+	logger      *log.Logger
+	http        *http.Client
+}
+
+type bootstrapResponse struct {
+	SetupRequired bool             `json:"setup_required"`
+	Config        PublicConfig     `json:"config"`
+	Snapshot      *social.Snapshot `json:"snapshot,omitempty"`
+	Network       NetworkState     `json:"network"`
+	Error         string           `json:"error,omitempty"`
+}
+
+func main() {
+	listenAddress := flag.String("listen", "127.0.0.1:8188", "local desktop UI address")
+	configDirectory := flag.String("config-dir", "", "override the desktop configuration directory")
+	noBrowser := flag.Bool("no-browser", false, "do not open the browser automatically")
+	noElevate := flag.Bool("no-elevate", false, "do not request Windows administrator privileges")
+	flag.Parse()
+
+	if !*noElevate {
+		relaunched, err := elevateIfNeeded()
+		if err != nil {
+			log.Fatalf("request administrator privileges: %v", err)
+		}
+		if relaunched {
+			return
+		}
+	}
+
+	configDir := strings.TrimSpace(*configDirectory)
+	if configDir == "" {
+		var err error
+		configDir, err = applicationConfigDir()
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		log.Fatal(err)
+	}
+	logFile, _ := os.OpenFile(filepath.Join(configDir, "desktop.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	writer := io.Writer(os.Stdout)
+	if logFile != nil {
+		defer logFile.Close()
+		writer = io.MultiWriter(os.Stdout, logFile)
+	}
+	logger := log.New(writer, "desktop: ", log.LstdFlags|log.Lmicroseconds)
+	desktop, err := newDesktop(configDir, logger)
+	if err != nil {
+		logger.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	desktop.registerAPI(mux)
+	staticFS, err := fs.Sub(webAssets, "web")
+	if err != nil {
+		logger.Fatal(err)
+	}
+	mux.Handle("/", http.FileServer(http.FS(staticFS)))
+	listener, err := net.Listen("tcp", *listenAddress)
+	if err != nil {
+		logger.Fatalf("listen on %s: %v", *listenAddress, err)
+	}
+	server := &http.Server{Handler: desktop.localOnly(mux), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
+	appURL := "http://" + listener.Addr().String()
+	logger.Printf("UI ready: %s", appURL)
+	if !*noBrowser {
+		if err := openBrowser(appURL); err != nil {
+			logger.Printf("open browser: %v", err)
+		}
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		desktop.stopNetwork()
+		_ = server.Shutdown(shutdownCtx)
+	}()
+	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Fatal(err)
+	}
+}
+
+func newDesktop(configDir string, logger *log.Logger) (*Desktop, error) {
+	d := &Desktop{
+		configDir: configDir, configPath: filepath.Join(configDir, "desktop.json"),
+		logger: logger, http: &http.Client{Timeout: 8 * time.Second},
+		network:     NetworkState{Status: "stopped", Logs: []string{}},
+		directPeers: make(map[string]struct{}),
+	}
+	data, err := os.ReadFile(d.configPath)
+	if err == nil {
+		if err := json.Unmarshal(data, &d.config); err != nil {
+			return nil, fmt.Errorf("decode desktop config: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if d.config.CoordinatorURL == "" {
+		d.config.CoordinatorURL = "http://127.0.0.1:8080"
+	}
+	if d.config.STUN == "" {
+		d.config.STUN = "127.0.0.1:3478"
+	}
+	if d.config.Relay == "" {
+		d.config.Relay = "127.0.0.1:3479"
+	}
+	if d.config.TunName == "" {
+		d.config.TunName = "VirtualLAN"
+	}
+	return d, nil
+}
+
+func (d *Desktop) registerAPI(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/bootstrap", d.bootstrap)
+	mux.HandleFunc("POST /api/setup", d.setup)
+	mux.HandleFunc("GET /api/users", d.searchUsers)
+	mux.HandleFunc("POST /api/friends/request", d.friendRequest)
+	mux.HandleFunc("POST /api/friends/accept", d.friendAccept)
+	mux.HandleFunc("POST /api/rooms", d.createRoom)
+	mux.HandleFunc("POST /api/rooms/join", d.joinRoom)
+	mux.HandleFunc("POST /api/rooms/invite", d.inviteFriend)
+	mux.HandleFunc("POST /api/rooms/remove-member", d.removeRoomMember)
+	mux.HandleFunc("GET /api/rooms/messages", d.listRoomMessages)
+	mux.HandleFunc("POST /api/rooms/message", d.sendRoomMessage)
+	mux.HandleFunc("POST /api/rooms/read", d.markRoomRead)
+	mux.Handle("GET /api/events", websocket.Handler(d.events))
+	mux.HandleFunc("POST /api/network/connect", d.connectNetwork)
+	mux.HandleFunc("POST /api/network/disconnect", d.disconnectNetwork)
+}
+
+func (d *Desktop) localOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, _ := net.SplitHostPort(r.RemoteAddr)
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			http.Error(w, "local access only", http.StatusForbidden)
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" {
+			parsed, err := url.Parse(origin)
+			originIP := net.ParseIP(parsed.Hostname())
+			if err != nil || originIP == nil || !originIP.IsLoopback() {
+				http.Error(w, "invalid origin", http.StatusForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (d *Desktop) bootstrap(w http.ResponseWriter, r *http.Request) {
+	config, network := d.stateSnapshot()
+	response := bootstrapResponse{SetupRequired: config.SessionToken == "", Config: publicConfig(config), Network: network}
+	if !response.SetupRequired {
+		var snapshot social.Snapshot
+		if err := d.socialJSON(r.Context(), http.MethodGet, "/v1/social/snapshot", nil, &snapshot); err != nil {
+			response.Error = err.Error()
+			var remoteErr *remoteAPIError
+			if errors.As(err, &remoteErr) && (remoteErr.StatusCode == http.StatusUnauthorized || remoteErr.StatusCode == http.StatusForbidden) {
+				d.invalidateSession("登录会话已失效，正在断开网络")
+				d.stopNetwork()
+				response.SetupRequired = true
+				_, response.Network = d.stateSnapshot()
+			}
+		} else {
+			response.Snapshot = &snapshot
+			if network.RoomID != "" && network.Status != "stopped" && !snapshotHasRoom(snapshot, network.RoomID) {
+				d.appendRevocationLog(network.RoomID)
+				d.stopNetwork()
+				_, response.Network = d.stateSnapshot()
+			}
+		}
+	}
+	writeLocalJSON(w, http.StatusOK, response)
+}
+
+func (d *Desktop) invalidateSession(message string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.config.SessionToken == "" {
+		return
+	}
+	d.config.SessionToken = ""
+	d.network.Logs = append(d.network.Logs, message)
+	if err := d.saveConfigLocked(); err != nil && d.logger != nil {
+		d.logger.Printf("clear revoked session: %v", err)
+	}
+}
+
+func snapshotHasRoom(snapshot social.Snapshot, roomID string) bool {
+	for _, room := range snapshot.Rooms {
+		if room.ID == roomID {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Desktop) appendRevocationLog(roomID string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.network.RoomID == roomID {
+		d.network.Logs = append(d.network.Logs, "房间访问已被撤销，正在断开网络")
+	}
+}
+
+type setupRequest struct {
+	CoordinatorURL  string `json:"coordinator_url"`
+	STUN            string `json:"stun"`
+	Relay           string `json:"relay"`
+	DeploymentToken string `json:"deployment_token"`
+	Username        string `json:"username"`
+	DisplayName     string `json:"display_name"`
+	TunName         string `json:"tun_name"`
+}
+
+func (d *Desktop) setup(w http.ResponseWriter, r *http.Request) {
+	var request setupRequest
+	if !decodeLocalJSON(w, r, &request) {
+		return
+	}
+	request.CoordinatorURL = strings.TrimRight(strings.TrimSpace(request.CoordinatorURL), "/")
+	coordinatorURL, urlErr := url.ParseRequestURI(request.CoordinatorURL)
+	if urlErr != nil || coordinatorURL.Host == "" || (coordinatorURL.Scheme != "http" && coordinatorURL.Scheme != "https") || request.Username == "" || request.DisplayName == "" {
+		writeLocalError(w, http.StatusBadRequest, "请填写有效的服务器、用户名和昵称")
+		return
+	}
+	d.mu.Lock()
+	credential := d.config.Credential
+	if d.config.Username != strings.ToLower(strings.TrimSpace(request.Username)) {
+		credential = ""
+	}
+	d.mu.Unlock()
+	if credential == "" {
+		var err error
+		credential, err = newCredential()
+		if err != nil {
+			writeLocalError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	identity, err := device.LoadOrCreate(filepath.Join(d.configDir, "identity.json"))
+	if err != nil {
+		writeLocalError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	temporary := Config{
+		CoordinatorURL: request.CoordinatorURL, STUN: strings.TrimSpace(request.STUN), Relay: strings.TrimSpace(request.Relay),
+		DeploymentToken: request.DeploymentToken, Credential: credential,
+		Username: strings.ToLower(strings.TrimSpace(request.Username)), DisplayName: strings.TrimSpace(request.DisplayName),
+		TunName: strings.TrimSpace(request.TunName),
+	}
+	if temporary.TunName == "" {
+		temporary.TunName = "VirtualLAN"
+	}
+	var session social.Session
+	loginBody := social.LoginRequest{
+		Username: temporary.Username, Credential: credential,
+		DeviceID: identity.NodeID(), DevicePublicKey: identity.PublicKey(),
+	}
+	if err := d.remoteJSONWithConfig(r.Context(), temporary, http.MethodPost, "/v1/social/login", loginBody, &session, false); err != nil {
+		var remoteErr *remoteAPIError
+		if !errors.As(err, &remoteErr) || remoteErr.StatusCode != http.StatusUnauthorized {
+			writeLocalError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		registerBody := social.RegisterRequest{
+			Username: temporary.Username, DisplayName: temporary.DisplayName,
+			DeviceID: identity.NodeID(), DevicePublicKey: identity.PublicKey(), Credential: credential,
+		}
+		if err := d.remoteJSONWithConfig(r.Context(), temporary, http.MethodPost, "/v1/social/register", registerBody, &session, false); err != nil {
+			writeLocalError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+	}
+	temporary.SessionToken = session.Token
+	d.mu.Lock()
+	temporary.ClientPath = d.config.ClientPath
+	temporary.WintunDLL = d.config.WintunDLL
+	d.config = temporary
+	err = d.saveConfigLocked()
+	d.mu.Unlock()
+	if err != nil {
+		writeLocalError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeLocalJSON(w, http.StatusOK, map[string]any{"configured": true, "user": session.User})
+}
+
+func (d *Desktop) searchUsers(w http.ResponseWriter, r *http.Request) {
+	var result any
+	if err := d.socialJSON(r.Context(), http.MethodGet, "/v1/social/users?q="+url.QueryEscape(r.URL.Query().Get("q")), nil, &result); err != nil {
+		writeLocalError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeLocalJSON(w, http.StatusOK, result)
+}
+
+func (d *Desktop) friendRequest(w http.ResponseWriter, r *http.Request) {
+	d.proxyAction(w, r, http.MethodPost, "/v1/social/friend-requests")
+}
+
+func (d *Desktop) friendAccept(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		RequestID string `json:"request_id"`
+	}
+	if !decodeLocalJSON(w, r, &request) || request.RequestID == "" {
+		return
+	}
+	d.proxyJSON(w, r, http.MethodPost, "/v1/social/friend-requests/"+url.PathEscape(request.RequestID)+"/accept", map[string]any{})
+}
+
+func (d *Desktop) createRoom(w http.ResponseWriter, r *http.Request) {
+	d.proxyAction(w, r, http.MethodPost, "/v1/social/rooms")
+}
+
+func (d *Desktop) joinRoom(w http.ResponseWriter, r *http.Request) {
+	d.proxyAction(w, r, http.MethodPost, "/v1/social/rooms/join")
+}
+
+func (d *Desktop) inviteFriend(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		RoomID string `json:"room_id"`
+		UserID string `json:"user_id"`
+	}
+	if !decodeLocalJSON(w, r, &request) || request.RoomID == "" || request.UserID == "" {
+		return
+	}
+	d.proxyJSON(w, r, http.MethodPost, "/v1/social/rooms/"+url.PathEscape(request.RoomID)+"/invite", map[string]string{"user_id": request.UserID})
+}
+
+func (d *Desktop) removeRoomMember(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		RoomID string `json:"room_id"`
+		UserID string `json:"user_id"`
+	}
+	if !decodeLocalJSON(w, r, &request) || request.RoomID == "" || request.UserID == "" {
+		return
+	}
+	d.proxyJSON(w, r, http.MethodDelete, "/v1/social/rooms/"+url.PathEscape(request.RoomID)+"/members/"+url.PathEscape(request.UserID), nil)
+}
+
+func (d *Desktop) listRoomMessages(w http.ResponseWriter, r *http.Request) {
+	roomID := strings.TrimSpace(r.URL.Query().Get("room_id"))
+	if roomID == "" {
+		writeLocalError(w, http.StatusBadRequest, "缺少房间 ID")
+		return
+	}
+	path := "/v1/social/rooms/" + url.PathEscape(roomID) + "/messages"
+	query := url.Values{}
+	if after := r.URL.Query().Get("after"); after != "" {
+		query.Set("after", after)
+	}
+	if limit := r.URL.Query().Get("limit"); limit != "" {
+		query.Set("limit", limit)
+	}
+	if encoded := query.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var history social.ChatHistory
+	if err := d.socialJSON(r.Context(), http.MethodGet, path, nil, &history); err != nil {
+		writeLocalError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeLocalJSON(w, http.StatusOK, history)
+}
+
+func (d *Desktop) sendRoomMessage(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		RoomID   string `json:"room_id"`
+		ClientID string `json:"client_id"`
+		Text     string `json:"text"`
+	}
+	if !decodeLocalJSON(w, r, &request) || request.RoomID == "" || request.ClientID == "" || strings.TrimSpace(request.Text) == "" {
+		return
+	}
+	d.proxyJSON(w, r, http.MethodPost, "/v1/social/rooms/"+url.PathEscape(request.RoomID)+"/messages", map[string]string{
+		"client_id": request.ClientID, "text": request.Text,
+	})
+}
+
+func (d *Desktop) markRoomRead(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		RoomID   string `json:"room_id"`
+		Sequence uint64 `json:"sequence"`
+	}
+	if !decodeLocalJSON(w, r, &request) || request.RoomID == "" {
+		return
+	}
+	d.proxyJSON(w, r, http.MethodPost, "/v1/social/rooms/"+url.PathEscape(request.RoomID)+"/read", map[string]uint64{"sequence": request.Sequence})
+}
+
+func (d *Desktop) events(local *websocket.Conn) {
+	d.mu.Lock()
+	config := d.config
+	d.mu.Unlock()
+	if config.SessionToken == "" {
+		_ = local.Close()
+		return
+	}
+	coordinator, err := url.Parse(config.CoordinatorURL)
+	if err != nil {
+		_ = local.Close()
+		return
+	}
+	if coordinator.Scheme == "https" {
+		coordinator.Scheme = "wss"
+	} else {
+		coordinator.Scheme = "ws"
+	}
+	coordinator.Path = "/v1/social/events"
+	coordinator.RawQuery = ""
+	upstreamConfig, err := websocket.NewConfig(coordinator.String(), strings.TrimRight(config.CoordinatorURL, "/"))
+	if err != nil {
+		_ = local.Close()
+		return
+	}
+	upstreamConfig.Header.Set("Authorization", "Bearer "+config.SessionToken)
+	upstream, err := websocket.DialConfig(upstreamConfig)
+	if err != nil {
+		_ = local.Close()
+		return
+	}
+	defer upstream.Close()
+	local.PayloadType = websocket.TextFrame
+	for {
+		var event social.Event
+		if err := websocket.JSON.Receive(upstream, &event); err != nil {
+			return
+		}
+		_ = local.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		if err := websocket.JSON.Send(local, event); err != nil {
+			return
+		}
+	}
+}
+
+func (d *Desktop) proxyAction(w http.ResponseWriter, r *http.Request, method, path string) {
+	var payload any
+	if !decodeLocalJSON(w, r, &payload) {
+		return
+	}
+	d.proxyJSON(w, r, method, path, payload)
+}
+
+func (d *Desktop) proxyJSON(w http.ResponseWriter, r *http.Request, method, path string, payload any) {
+	var result any
+	if err := d.socialJSON(r.Context(), method, path, payload, &result); err != nil {
+		writeLocalError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeLocalJSON(w, http.StatusOK, result)
+}
+
+func (d *Desktop) connectNetwork(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		RoomID string `json:"room_id"`
+	}
+	if !decodeLocalJSON(w, r, &request) || request.RoomID == "" {
+		return
+	}
+	var snapshot social.Snapshot
+	if err := d.socialJSON(r.Context(), http.MethodGet, "/v1/social/snapshot", nil, &snapshot); err != nil {
+		writeLocalError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	var selected *social.RoomView
+	for index := range snapshot.Rooms {
+		if snapshot.Rooms[index].ID == request.RoomID {
+			selected = &snapshot.Rooms[index]
+			break
+		}
+	}
+	if selected == nil {
+		writeLocalError(w, http.StatusForbidden, "你不是该房间成员")
+		return
+	}
+	if err := d.startNetwork(r.Context(), *selected); err != nil {
+		writeLocalError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeLocalJSON(w, http.StatusAccepted, map[string]bool{"started": true})
+}
+
+func (d *Desktop) disconnectNetwork(w http.ResponseWriter, _ *http.Request) {
+	d.stopNetwork()
+	writeLocalJSON(w, http.StatusOK, map[string]bool{"stopped": true})
+}
+
+func (d *Desktop) startNetwork(ctx context.Context, room social.RoomView) error {
+	d.launchMu.Lock()
+	defer d.launchMu.Unlock()
+	d.mu.Lock()
+	if d.command != nil {
+		d.mu.Unlock()
+		return errors.New("已有房间正在连接，请先断开")
+	}
+	d.mu.Unlock()
+	identity, err := device.LoadOrCreate(filepath.Join(d.configDir, "identity.json"))
+	if err != nil {
+		return fmt.Errorf("读取设备身份失败: %w", err)
+	}
+	signedTicket, ticketSupported, err := d.issueRoomTicket(ctx, room.ID, identity.NodeID(), identity.PublicKey())
+	if err != nil {
+		return err
+	}
+	ticketFile := filepath.Join(d.configDir, "room-ticket.txt")
+	_ = os.Remove(ticketFile)
+	if ticketSupported {
+		if err := writeRoomTicket(ticketFile, signedTicket.Token); err != nil {
+			return fmt.Errorf("保存房间票据失败: %w", err)
+		}
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.command != nil {
+		return errors.New("已有房间正在连接，请先断开")
+	}
+	clientPath, wintunDLL, err := d.resolveRuntimeLocked()
+	if err != nil {
+		return err
+	}
+	d.stopFile = filepath.Join(d.configDir, "client.stop")
+	_ = os.Remove(d.stopFile)
+	args := []string{
+		"-coordinator", d.config.CoordinatorURL, "-room", room.ID,
+		"-name", d.config.DisplayName, "-state", filepath.Join(d.configDir, "identity.json"),
+		"-tun", "-tun-name", d.config.TunName,
+		"-wintun-dll", wintunDLL, "-stop-file", d.stopFile,
+	}
+	accessMode := "legacy-token"
+	if ticketSupported {
+		args = append(args, "-ticket-file", ticketFile)
+		accessMode = "scoped-ticket"
+	} else {
+		args = append(args, "-token", d.config.DeploymentToken)
+	}
+	if d.config.STUN != "" {
+		args = append(args, "-stun", d.config.STUN)
+	}
+	if d.config.Relay != "" {
+		args = append(args, "-relay", d.config.Relay)
+	}
+	command := exec.Command(clientPath, args...)
+	configureChildProcess(command)
+	stdout, err := command.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	stderr, err := command.StderrPipe()
+	if err != nil {
+		return err
+	}
+	if err := command.Start(); err != nil {
+		return fmt.Errorf("启动网络核心失败: %w", err)
+	}
+	d.command = command
+	d.ticketFile = ticketFile
+	d.directPeers = make(map[string]struct{})
+	logs := []string{"正在启动加密网络…"}
+	if ticketSupported {
+		logs = append(logs, "已启用短期签名房间票据")
+	} else {
+		logs = append(logs, "服务器未启用房间票据，使用兼容口令模式")
+	}
+	d.network = NetworkState{Status: "starting", RoomID: room.ID, RoomName: room.Name, StartedAt: time.Now(), AccessMode: accessMode, Logs: logs}
+	go d.scanClient(stdout)
+	go d.scanClient(stderr)
+	go d.waitClient(command)
+	if ticketSupported {
+		go d.refreshRoomTicket(command, room.ID, identity.NodeID(), identity.PublicKey(), signedTicket.ExpiresAt)
+	}
+	return nil
+}
+
+func (d *Desktop) scanClient(reader io.Reader) {
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 4096), 256<<10)
+	for scanner.Scan() {
+		line := scanner.Text()
+		d.mu.Lock()
+		d.network.Logs = append(d.network.Logs, line)
+		if len(d.network.Logs) > 120 {
+			d.network.Logs = append([]string(nil), d.network.Logs[len(d.network.Logs)-120:]...)
+		}
+		if strings.Contains(line, "WireGuard ready:") {
+			d.network.Status = "connected"
+			d.network.LastError = ""
+		}
+		if strings.Contains(line, "start virtual adapter:") {
+			d.network.Status = "error"
+			d.network.LastError = line
+		}
+		if match := virtualIPPattern.FindStringSubmatch(line); len(match) == 2 {
+			d.network.VirtualIP = match[1]
+		}
+		if match := directPathUpPattern.FindStringSubmatch(line); len(match) == 2 {
+			d.directPeers[match[1]] = struct{}{}
+			d.network.DirectPeers = len(d.directPeers)
+		}
+		if match := directPathDownPattern.FindStringSubmatch(line); len(match) == 2 {
+			delete(d.directPeers, match[1])
+			d.network.DirectPeers = len(d.directPeers)
+		}
+		d.mu.Unlock()
+	}
+}
+
+func (d *Desktop) waitClient(command *exec.Cmd) {
+	err := command.Wait()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.command != command {
+		return
+	}
+	d.command = nil
+	ticketFile := d.ticketFile
+	d.ticketFile = ""
+	d.directPeers = make(map[string]struct{})
+	d.network.DirectPeers = 0
+	unexpected := err != nil && d.network.Status != "stopping"
+	if unexpected {
+		d.network.LastError = err.Error()
+		d.network.Status = "error"
+		d.network.Logs = append(d.network.Logs, "网络核心异常退出: "+err.Error())
+	} else {
+		d.network.Status = "stopped"
+		d.network.Logs = append(d.network.Logs, "网络连接已停止")
+	}
+	_ = os.Remove(d.stopFile)
+	_ = os.Remove(ticketFile)
+}
+
+func (d *Desktop) stopNetwork() {
+	d.mu.Lock()
+	command := d.command
+	stopFile := d.stopFile
+	if command == nil {
+		d.mu.Unlock()
+		return
+	}
+	d.network.Status = "stopping"
+	d.network.Logs = append(d.network.Logs, "正在安全断开…")
+	d.mu.Unlock()
+	_ = os.WriteFile(stopFile, []byte("stop"), 0o600)
+	go func() {
+		timer := time.NewTimer(4 * time.Second)
+		defer timer.Stop()
+		<-timer.C
+		d.mu.Lock()
+		stillRunning := d.command == command
+		d.mu.Unlock()
+		if stillRunning && command.Process != nil {
+			_ = command.Process.Kill()
+		}
+	}()
+}
+
+func (d *Desktop) resolveRuntimeLocked() (string, string, error) {
+	executable, err := os.Executable()
+	if err != nil {
+		return "", "", err
+	}
+	executableDir := filepath.Dir(executable)
+	clientCandidates := []string{d.config.ClientPath, filepath.Join(executableDir, "client.exe"), filepath.Join(executableDir, "client")}
+	dllCandidates := []string{
+		d.config.WintunDLL, filepath.Join(executableDir, "wintun.dll"),
+		filepath.Clean(filepath.Join(executableDir, "..", "third_party", "wintun", "wintun.dll")),
+		filepath.Clean(filepath.Join(executableDir, "..", "third_party", "wintun", "bin", "amd64", "wintun.dll")),
+	}
+	clientPath := firstFile(clientCandidates)
+	wintunDLL := firstFile(dllCandidates)
+	if clientPath == "" {
+		return "", "", errors.New("找不到 client.exe，请重新构建或在设置中指定")
+	}
+	if wintunDLL == "" {
+		return "", "", errors.New("找不到有效的 wintun.dll")
+	}
+	return clientPath, wintunDLL, nil
+}
+
+func firstFile(candidates []string) string {
+	for _, candidate := range candidates {
+		if candidate == "" {
+			continue
+		}
+		absolute, err := filepath.Abs(candidate)
+		if err != nil {
+			continue
+		}
+		info, err := os.Stat(absolute)
+		if err == nil && !info.IsDir() {
+			return absolute
+		}
+	}
+	return ""
+}
+
+func (d *Desktop) issueRoomTicket(ctx context.Context, roomID, nodeID, publicKey string) (ticket.Signed, bool, error) {
+	d.mu.Lock()
+	credential := d.config.Credential
+	d.mu.Unlock()
+	var signed ticket.Signed
+	err := d.socialJSON(ctx, http.MethodPost, "/v1/social/rooms/"+url.PathEscape(roomID)+"/ticket", map[string]string{
+		"node_id": nodeID, "public_key": publicKey, "credential": credential,
+	}, &signed)
+	if err == nil {
+		if signed.Token == "" || signed.ExpiresAt.IsZero() {
+			return ticket.Signed{}, false, errors.New("服务器返回了无效的房间票据")
+		}
+		return signed, true, nil
+	}
+	var remoteErr *remoteAPIError
+	if errors.As(err, &remoteErr) && (remoteErr.StatusCode == http.StatusNotFound || remoteErr.StatusCode == http.StatusNotImplemented) {
+		return ticket.Signed{}, false, nil
+	}
+	return ticket.Signed{}, false, fmt.Errorf("申请房间访问票据失败: %w", err)
+}
+
+func (d *Desktop) refreshRoomTicket(command *exec.Cmd, roomID, nodeID, publicKey string, expiresAt time.Time) {
+	renewAt := roomTicketRenewalTime(expiresAt)
+	for {
+		d.mu.Lock()
+		running := d.command == command
+		d.mu.Unlock()
+		if !running {
+			return
+		}
+		delay := 15 * time.Second
+		untilRenewal := time.Until(renewAt)
+		if untilRenewal > 0 && untilRenewal < delay {
+			delay = untilRenewal
+		}
+		if untilRenewal <= 0 {
+			delay = 0
+		}
+		timer := time.NewTimer(delay)
+		<-timer.C
+		timer.Stop()
+
+		if time.Now().Before(renewAt) {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		signed, supported, err := d.issueRoomTicket(ctx, roomID, nodeID, publicKey)
+		cancel()
+		if err != nil || !supported {
+			message := "房间票据续期失败"
+			if err != nil {
+				message += ": " + err.Error()
+			}
+			d.appendCommandLog(command, message)
+			renewAt = time.Now().Add(15 * time.Second)
+			continue
+		}
+		d.mu.Lock()
+		if d.command != command {
+			d.mu.Unlock()
+			return
+		}
+		err = writeRoomTicket(d.ticketFile, signed.Token)
+		if err == nil {
+			d.network.Logs = append(d.network.Logs, "房间票据已自动续期")
+			if len(d.network.Logs) > 120 {
+				d.network.Logs = append([]string(nil), d.network.Logs[len(d.network.Logs)-120:]...)
+			}
+		}
+		d.mu.Unlock()
+		if err != nil {
+			d.appendCommandLog(command, "写入续期房间票据失败: "+err.Error())
+			renewAt = time.Now().Add(15 * time.Second)
+			continue
+		}
+		expiresAt = signed.ExpiresAt
+		renewAt = roomTicketRenewalTime(expiresAt)
+	}
+}
+
+func roomTicketRenewalTime(expiresAt time.Time) time.Time {
+	remaining := time.Until(expiresAt)
+	if remaining <= 0 {
+		return time.Now()
+	}
+	margin := 2 * time.Minute
+	if third := remaining / 3; third < margin {
+		margin = third
+	}
+	return expiresAt.Add(-margin)
+}
+
+func (d *Desktop) appendCommandLog(command *exec.Cmd, message string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.command != command {
+		return
+	}
+	d.network.Logs = append(d.network.Logs, message)
+	if len(d.network.Logs) > 120 {
+		d.network.Logs = append([]string(nil), d.network.Logs[len(d.network.Logs)-120:]...)
+	}
+}
+
+func writeRoomTicket(path, value string) error {
+	if path == "" || value == "" {
+		return errors.New("room ticket path and value are required")
+	}
+	directory := filepath.Dir(path)
+	temporary, err := os.CreateTemp(directory, ".room-ticket-*.tmp")
+	if err != nil {
+		return err
+	}
+	temporaryPath := temporary.Name()
+	defer os.Remove(temporaryPath)
+	if err := temporary.Chmod(0o600); err != nil {
+		temporary.Close()
+		return err
+	}
+	if _, err := temporary.WriteString(value); err != nil {
+		temporary.Close()
+		return err
+	}
+	if err := temporary.Sync(); err != nil {
+		temporary.Close()
+		return err
+	}
+	if err := temporary.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(temporaryPath, path); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (d *Desktop) socialJSON(ctx context.Context, method, path string, body, result any) error {
+	d.mu.Lock()
+	config := d.config
+	d.mu.Unlock()
+	return d.remoteJSONWithConfig(ctx, config, method, path, body, result, true)
+}
+
+func (d *Desktop) remoteJSONWithConfig(ctx context.Context, config Config, method, path string, body, result any, authenticated bool) error {
+	var reader io.Reader
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		reader = bytes.NewReader(encoded)
+	}
+	request, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(config.CoordinatorURL, "/")+path, reader)
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-Virtual-LAN-Token", config.DeploymentToken)
+	if authenticated {
+		if config.SessionToken == "" {
+			return errors.New("尚未登录")
+		}
+		request.Header.Set("Authorization", "Bearer "+config.SessionToken)
+	}
+	response, err := d.http.Do(request)
+	if err != nil {
+		return fmt.Errorf("无法连接协调服务器: %w", err)
+	}
+	defer response.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		var apiError struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(data, &apiError)
+		if apiError.Error == "" {
+			apiError.Error = strings.TrimSpace(string(data))
+		}
+		return &remoteAPIError{StatusCode: response.StatusCode, Status: response.Status, Message: apiError.Error}
+	}
+	if result != nil && len(data) > 0 {
+		if err := json.Unmarshal(data, result); err != nil {
+			return fmt.Errorf("解析服务器响应: %w", err)
+		}
+	}
+	return nil
+}
+
+type remoteAPIError struct {
+	StatusCode int
+	Status     string
+	Message    string
+}
+
+func (e *remoteAPIError) Error() string {
+	return fmt.Sprintf("服务器返回 %s: %s", e.Status, e.Message)
+}
+
+func (d *Desktop) stateSnapshot() (Config, NetworkState) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	network := d.network
+	network.Logs = append([]string(nil), d.network.Logs...)
+	return d.config, network
+}
+
+func publicConfig(config Config) PublicConfig {
+	return PublicConfig{CoordinatorURL: config.CoordinatorURL, STUN: config.STUN, Relay: config.Relay, Username: config.Username, DisplayName: config.DisplayName, TunName: config.TunName}
+}
+
+func (d *Desktop) saveConfigLocked() error {
+	data, err := json.MarshalIndent(d.config, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(d.configPath, data, 0o600)
+}
+
+func applicationConfigDir() (string, error) {
+	directory, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(directory, "virtual-lan"), nil
+}
+
+func newCredential() (string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+func decodeLocalJSON(w http.ResponseWriter, r *http.Request, target any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	defer r.Body.Close()
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		writeLocalError(w, http.StatusBadRequest, "请求格式错误")
+		return false
+	}
+	return true
+}
+
+func writeLocalJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func writeLocalError(w http.ResponseWriter, status int, message string) {
+	writeLocalJSON(w, status, map[string]string{"error": message})
+}
