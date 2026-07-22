@@ -24,6 +24,8 @@ func main() {
 	ticketTTL := flag.Duration("ticket-ttl", 10*time.Minute, "maximum accepted room ticket duration")
 	introspectionURL := flag.String("ticket-introspection-url", defaultIntrospectionURL, "coordinator room ticket introspection endpoint")
 	internalToken := flag.String("internal-token", os.Getenv("VIRTUAL_LAN_INTERNAL_TOKEN"), "server-only introspection token (defaults to ticket secret)")
+	bandwidthRate := flag.Int64("bandwidth-rate", 32<<20, "per-node relayed payload bytes per second; 0 disables")
+	bandwidthBurst := flag.Int64("bandwidth-burst", 4<<20, "per-node relay burst bytes (minimum 65536)")
 	flag.Parse()
 	logger := log.New(os.Stdout, "relay: ", log.LstdFlags|log.Lmicroseconds)
 	addr, err := net.ResolveUDPAddr("udp", *listen)
@@ -59,6 +61,11 @@ func main() {
 	} else {
 		registry = relay.NewRegistry(*token, 30*time.Second)
 	}
+	if *bandwidthRate < 0 || *bandwidthBurst < 0 {
+		logger.Fatal("relay bandwidth values must not be negative")
+	}
+	registry.SetBandwidthLimit(*bandwidthRate, *bandwidthBurst)
+	logger.Printf("per-node bandwidth rate=%dB/s burst=%dB", *bandwidthRate, *bandwidthBurst)
 	go func() {
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()

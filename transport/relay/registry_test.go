@@ -97,6 +97,44 @@ func TestRejectedReregistrationRevokesExistingRelayEndpoint(t *testing.T) {
 	}
 }
 
+func TestRelayBandwidthLimitIsPerNodeAndRegistrationDoesNotResetBurst(t *testing.T) {
+	registry := NewRegistry("secret", 30*time.Second)
+	now := time.Date(2026, 7, 22, 0, 0, 0, 0, time.UTC)
+	registry.now = func() time.Time { return now }
+	registry.SetBandwidthLimit(100, 64<<10)
+	// Override the enforced production minimum to make this deterministic and
+	// exercise the bucket arithmetic with small test datagrams.
+	registry.burstBytes = 100
+	alice := &net.UDPAddr{IP: net.ParseIP("192.0.2.10"), Port: 1000}
+	bob := &net.UDPAddr{IP: net.ParseIP("192.0.2.11"), Port: 2000}
+	charlie := &net.UDPAddr{IP: net.ParseIP("192.0.2.12"), Port: 3000}
+	registerRelayNode(t, registry, "room", "alice", "secret", alice)
+	registerRelayNode(t, registry, "room", "bob", "secret", bob)
+	registerRelayNode(t, registry, "room", "charlie", "secret", charlie)
+	data := func(source, target string, payloadSize int, remote *net.UDPAddr) bool {
+		datagram := encodeRelayPacket(t, packet.Packet{
+			Type: packet.TypeRelayData, Room: "room", Source: source, Target: target,
+			Payload: []byte(strings.Repeat("x", payloadSize)),
+		})
+		_, ok := registry.Handle(datagram, remote)
+		return ok
+	}
+	if !data("alice", "bob", 60, alice) || data("alice", "bob", 60, alice) {
+		t.Fatal("Alice relay bucket did not enforce its burst")
+	}
+	registerRelayNode(t, registry, "room", "alice", "secret", alice)
+	if data("alice", "bob", 60, alice) {
+		t.Fatal("relay registration reset the exhausted bandwidth burst")
+	}
+	if !data("charlie", "bob", 60, charlie) {
+		t.Fatal("Alice bandwidth use consumed Charlie's independent bucket")
+	}
+	now = now.Add(time.Second)
+	if !data("alice", "bob", 60, alice) {
+		t.Fatal("relay bandwidth bucket did not refill")
+	}
+}
+
 func registerRelayNode(t *testing.T, registry *Registry, room, source, token string, addr *net.UDPAddr) {
 	t.Helper()
 	datagram := encodeRelayPacket(t, packet.Packet{Type: packet.TypeRelayRegister, Room: room, Source: source, Token: token})

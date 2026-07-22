@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -43,6 +45,7 @@ type fileJob struct {
 	Cancel          context.CancelFunc
 	RemoveOnStop    bool
 	Syncing         bool
+	UpdatedAt       time.Time
 }
 
 type publicFileJob struct {
@@ -51,12 +54,14 @@ type publicFileJob struct {
 	CompletedBytes  int64   `json:"completed_bytes"`
 	CompletedChunks int     `json:"completed_chunks"`
 	BytesPerSecond  float64 `json:"bytes_per_second"`
+	ETASeconds      int64   `json:"eta_seconds,omitempty"`
 	Error           string  `json:"error,omitempty"`
 }
 
 type publicFileTransfer struct {
 	social.FileTransferView
-	Local *publicFileJob `json:"local,omitempty"`
+	Local         *publicFileJob `json:"local,omitempty"`
+	TransportPath string         `json:"transport_path"`
 }
 
 func (d *Desktop) listFiles(w http.ResponseWriter, r *http.Request) {
@@ -65,13 +70,17 @@ func (d *Desktop) listFiles(w http.ResponseWriter, r *http.Request) {
 		writeLocalError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	status, _ := d.readClientStatus("")
 	result := make([]publicFileTransfer, 0, len(transfers))
 	for _, transfer := range transfers {
 		d.applyFileEvent(transfer)
 		if transfer.Status == "accepted" {
 			d.syncFileCompletion(transfer.ID)
 		}
-		result = append(result, d.publicFileTransfer(transfer))
+		if transfer.Status == "proposed" || transfer.Status == "accepted" {
+			d.syncFileCancellation(transfer.ID)
+		}
+		result = append(result, d.publicFileTransferWithStatus(transfer, status))
 	}
 	writeLocalJSON(w, http.StatusOK, map[string]any{"transfers": result})
 }
@@ -172,9 +181,19 @@ func (d *Desktop) proposeFile(w http.ResponseWriter, r *http.Request) {
 	delete(d.filePicks, request.SelectionID)
 	d.fileJobs[transfer.ID] = &fileJob{
 		Direction: "outgoing", Status: "waiting", RoomID: transfer.RoomID, Manifest: manifest,
-		SourcePath: picked.Path, SourceModTime: picked.ModTime,
+		SourcePath: picked.Path, SourceModTime: picked.ModTime, UpdatedAt: time.Now().UTC(),
 	}
+	persistErr := d.persistFileJobsLocked()
 	d.fileMu.Unlock()
+	if persistErr != nil {
+		d.fileServer.RemoveOffer(transfer.ID)
+		_, _ = d.updateFileTransfer(context.Background(), transfer.ID, "cancel")
+		d.fileMu.Lock()
+		delete(d.fileJobs, transfer.ID)
+		d.fileMu.Unlock()
+		writeLocalError(w, http.StatusInternalServerError, "无法安全保存文件任务，请检查磁盘权限")
+		return
+	}
 	writeLocalJSON(w, http.StatusCreated, d.publicFileTransfer(transfer))
 }
 
@@ -228,8 +247,9 @@ func (d *Desktop) acceptFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	job := &fileJob{
-		Direction: "incoming", Status: "accepting", Destination: destination,
+		Direction: "incoming", Status: "accepting", RoomID: transfer.RoomID, Destination: destination,
 		Endpoint: net.JoinHostPort(peerIP, fmt.Sprint(transfer.SenderPort)), Manifest: manifestFromTransfer(transfer),
+		UpdatedAt: time.Now().UTC(),
 	}
 	if !d.reserveIncomingJob(transfer.ID, job) {
 		writeLocalError(w, http.StatusTooManyRequests, "最多同时接收两个文件")
@@ -250,7 +270,17 @@ func (d *Desktop) acceptFile(w http.ResponseWriter, r *http.Request) {
 	job.Status = "transferring"
 	job.Endpoint = net.JoinHostPort(peerIP, fmt.Sprint(accepted.SenderPort))
 	job.Manifest = manifestFromTransfer(accepted)
+	job.UpdatedAt = time.Now().UTC()
+	persistErr := d.persistFileJobsLocked()
 	d.fileMu.Unlock()
+	if persistErr != nil {
+		_, _ = d.updateFileTransfer(context.Background(), accepted.ID, "cancel")
+		d.fileMu.Lock()
+		delete(d.fileJobs, accepted.ID)
+		d.fileMu.Unlock()
+		writeLocalError(w, http.StatusInternalServerError, "无法安全保存接收任务，已撤销本次传输")
+		return
+	}
 	d.startFileReceive(accepted.ID)
 	writeLocalJSON(w, http.StatusOK, d.publicFileTransfer(accepted))
 }
@@ -282,7 +312,9 @@ func (d *Desktop) pauseFile(w http.ResponseWriter, r *http.Request) {
 	}
 	job.Status = "paused"
 	job.Error = ""
+	job.UpdatedAt = time.Now().UTC()
 	cancel := job.Cancel
+	d.persistFileJobsLockedLogged()
 	d.fileMu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -332,6 +364,13 @@ func (d *Desktop) resumeFile(w http.ResponseWriter, r *http.Request) {
 	job.Error = ""
 	job.Endpoint = net.JoinHostPort(peerIP, fmt.Sprint(transfer.SenderPort))
 	job.Manifest = manifestFromTransfer(transfer)
+	job.UpdatedAt = time.Now().UTC()
+	if err := d.persistFileJobsLocked(); err != nil {
+		job.Status = "paused"
+		d.fileMu.Unlock()
+		writeLocalError(w, http.StatusInternalServerError, "无法安全保存任务状态")
+		return
+	}
 	d.fileMu.Unlock()
 	d.startFileReceive(transferID)
 	writeLocalJSON(w, http.StatusOK, map[string]string{"status": "transferring"})
@@ -342,12 +381,13 @@ func (d *Desktop) cancelFile(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	d.cancelLocalFile(transferID, true)
+	d.beginLocalFileCancellation(transferID)
 	transfer, err := d.updateFileTransfer(r.Context(), transferID, "cancel")
 	if err != nil {
 		writeLocalError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	d.applyFileEvent(transfer)
 	writeLocalJSON(w, http.StatusOK, d.publicFileTransfer(transfer))
 }
 
@@ -391,9 +431,18 @@ func (d *Desktop) startFileReceive(transferID string) {
 			current.Status = "failed"
 			current.Error = friendlyTransferError(err)
 		}
+		current.UpdatedAt = time.Now().UTC()
+		d.persistFileJobsLockedLogged()
+		terminal := current.Status == "cancelled"
 		d.fileMu.Unlock()
 		if removePartial {
 			_ = filetransfer.RemovePartial(destination)
+		}
+		if terminal {
+			d.fileMu.Lock()
+			delete(d.fileJobs, transferID)
+			d.persistFileJobsLockedLogged()
+			d.fileMu.Unlock()
 		}
 		if err == nil {
 			d.syncFileCompletion(transferID)
@@ -411,7 +460,7 @@ func (d *Desktop) syncFileCompletion(transferID string) {
 	job.Syncing = true
 	d.fileMu.Unlock()
 	go func() {
-		_, err := d.updateFileTransfer(context.Background(), transferID, "complete")
+		transfer, err := d.updateFileTransfer(context.Background(), transferID, "complete")
 		d.fileMu.Lock()
 		if current := d.fileJobs[transferID]; current != nil {
 			current.Syncing = false
@@ -420,12 +469,71 @@ func (d *Desktop) syncFileCompletion(transferID string) {
 			} else {
 				current.Error = ""
 			}
+			current.UpdatedAt = time.Now().UTC()
+			d.persistFileJobsLockedLogged()
 		}
 		d.fileMu.Unlock()
+		if err == nil {
+			d.applyFileEvent(transfer)
+		}
 		if err != nil && d.logger != nil {
 			d.logger.Printf("mark file transfer %s complete: %v", transferID, err)
 		}
 	}()
+}
+
+func (d *Desktop) syncFileCancellation(transferID string) {
+	d.fileMu.Lock()
+	job := d.fileJobs[transferID]
+	if job == nil || job.Status != "cancel_pending" || job.Syncing {
+		d.fileMu.Unlock()
+		return
+	}
+	job.Syncing = true
+	d.fileMu.Unlock()
+	go func() {
+		transfer, err := d.updateFileTransfer(context.Background(), transferID, "cancel")
+		d.fileMu.Lock()
+		if current := d.fileJobs[transferID]; current != nil {
+			current.Syncing = false
+			if err != nil {
+				current.Error = "取消状态同步失败；保持在线后将自动重试"
+			}
+			current.UpdatedAt = time.Now().UTC()
+			d.persistFileJobsLockedLogged()
+		}
+		d.fileMu.Unlock()
+		if err == nil {
+			d.applyFileEvent(transfer)
+		}
+	}()
+}
+
+func (d *Desktop) beginLocalFileCancellation(transferID string) {
+	d.fileMu.Lock()
+	job := d.fileJobs[transferID]
+	var cancel context.CancelFunc
+	var destination string
+	removeNow := true
+	if job != nil {
+		job.Status = "cancel_pending"
+		job.Error = ""
+		job.UpdatedAt = time.Now().UTC()
+		cancel, destination = job.Cancel, job.Destination
+		if cancel != nil {
+			job.RemoveOnStop = true
+			removeNow = false
+		}
+		d.persistFileJobsLockedLogged()
+	}
+	d.fileMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	d.fileServer.RemoveOffer(transferID)
+	if removeNow && destination != "" {
+		_ = filetransfer.RemovePartial(destination)
+	}
 }
 
 func (d *Desktop) cancelLocalFile(transferID string, removePartial bool) {
@@ -434,6 +542,7 @@ func (d *Desktop) cancelLocalFile(transferID string, removePartial bool) {
 	if job != nil {
 		job.Status = "cancelled"
 		job.Error = ""
+		job.UpdatedAt = time.Now().UTC()
 	}
 	var cancel context.CancelFunc
 	var destination string
@@ -443,6 +552,11 @@ func (d *Desktop) cancelLocalFile(transferID string, removePartial bool) {
 		if removePartial && cancel != nil {
 			job.RemoveOnStop = true
 			removeNow = false
+		}
+		d.persistFileJobsLockedLogged()
+		if cancel == nil {
+			delete(d.fileJobs, transferID)
+			d.persistFileJobsLockedLogged()
 		}
 	}
 	d.fileMu.Unlock()
@@ -462,6 +576,7 @@ func (d *Desktop) pauseFileTransfersForNetwork() {
 		if job.Direction == "incoming" && job.Status == "transferring" {
 			job.Status = "paused"
 			job.Error = "网络已断开，可重新连接房间后继续"
+			job.UpdatedAt = time.Now().UTC()
 			if job.Cancel != nil {
 				cancels = append(cancels, job.Cancel)
 			}
@@ -469,8 +584,10 @@ func (d *Desktop) pauseFileTransfersForNetwork() {
 			job.PreviousStatus = job.Status
 			job.Status = "paused"
 			job.Error = "网络已断开，重新连接该房间后会自动恢复"
+			job.UpdatedAt = time.Now().UTC()
 		}
 	}
+	d.persistFileJobsLockedLogged()
 	d.fileMu.Unlock()
 	for _, cancel := range cancels {
 		cancel()
@@ -527,6 +644,8 @@ func (d *Desktop) restoreFileOffers(roomID string) {
 				}
 				job.Error = ""
 			}
+			job.UpdatedAt = time.Now().UTC()
+			d.persistFileJobsLockedLogged()
 		}
 		d.fileMu.Unlock()
 	}
@@ -535,31 +654,99 @@ func (d *Desktop) restoreFileOffers(roomID string) {
 func (d *Desktop) applyFileEvent(transfer social.FileTransferView) {
 	d.fileMu.Lock()
 	job := d.fileJobs[transfer.ID]
-	if job != nil && job.Direction == "outgoing" {
-		job.Status = transfer.Status
+	if job != nil && (transfer.Status == "proposed" || transfer.Status == "accepted") {
+		job.RoomID = transfer.RoomID
+		job.Manifest = manifestFromTransfer(transfer)
+		if job.PreviousStatus == "accepting" {
+			if transfer.Status == "proposed" {
+				delete(d.fileJobs, transfer.ID)
+				job = nil
+			} else {
+				job.PreviousStatus = "accepted"
+			}
+		} else if job.Direction == "outgoing" {
+			if job.Status == "paused" || job.Status == "failed" || job.Status == "cancel_pending" {
+				job.PreviousStatus = transfer.Status
+			} else if transfer.Status == "proposed" {
+				job.Status = "waiting"
+			} else {
+				job.Status = transfer.Status
+			}
+		}
+		if job != nil {
+			job.UpdatedAt = time.Now().UTC()
+		}
+		d.persistFileJobsLockedLogged()
 	}
 	d.fileMu.Unlock()
 	if transfer.Status == "rejected" || transfer.Status == "cancelled" || transfer.Status == "completed" {
 		d.fileServer.RemoveOffer(transfer.ID)
 		if transfer.Status == "cancelled" {
 			d.cancelLocalFile(transfer.ID, true)
+		} else {
+			d.fileMu.Lock()
+			delete(d.fileJobs, transfer.ID)
+			d.persistFileJobsLockedLogged()
+			d.fileMu.Unlock()
 		}
 	}
 }
 
 func (d *Desktop) publicFileTransfer(transfer social.FileTransferView) publicFileTransfer {
+	status, _ := d.readClientStatus("")
+	return d.publicFileTransferWithStatus(transfer, status)
+}
+
+func (d *Desktop) publicFileTransferWithStatus(transfer social.FileTransferView, status protocol.ClientStatus) publicFileTransfer {
 	transfer.AccessToken = ""
+	transportPath := d.fileTransportPath(transfer, status)
 	d.fileMu.Lock()
 	job := d.fileJobs[transfer.ID]
 	var local *publicFileJob
 	if job != nil {
+		eta := int64(0)
+		if job.BytesPerSecond > 0 && job.CompletedBytes < transfer.Size {
+			eta = int64(math.Ceil(float64(transfer.Size-job.CompletedBytes) / job.BytesPerSecond))
+		}
 		local = &publicFileJob{
 			Direction: job.Direction, Status: job.Status, CompletedBytes: job.CompletedBytes,
-			CompletedChunks: job.CompletedChunks, BytesPerSecond: job.BytesPerSecond, Error: job.Error,
+			CompletedChunks: job.CompletedChunks, BytesPerSecond: job.BytesPerSecond, ETASeconds: eta, Error: job.Error,
 		}
 	}
 	d.fileMu.Unlock()
-	return publicFileTransfer{FileTransferView: transfer, Local: local}
+	return publicFileTransfer{FileTransferView: transfer, Local: local, TransportPath: transportPath}
+}
+
+func (d *Desktop) fileTransportPath(transfer social.FileTransferView, status protocol.ClientStatus) string {
+	if status.RoomID != transfer.RoomID || status.NodeID == "" {
+		return "offline"
+	}
+	d.mu.Lock()
+	userID := d.config.UserID
+	d.mu.Unlock()
+	peerNodeID := transfer.SenderNodeID
+	if transfer.Sender.ID == userID {
+		peerNodeID = transfer.RecipientNodeID
+	}
+	peerOnline := false
+	for _, peer := range status.Peers {
+		if peer.NodeID == peerNodeID {
+			peerOnline = true
+			break
+		}
+	}
+	if !peerOnline {
+		return "offline"
+	}
+	for _, nodeID := range status.DirectPeers {
+		if nodeID == peerNodeID {
+			return "direct"
+		}
+	}
+	if status.RelayAvailable {
+		return "relay"
+	}
+	return "unavailable"
 }
 
 func (d *Desktop) reserveIncomingJob(transferID string, job *fileJob) bool {
@@ -688,5 +875,81 @@ func friendlyTransferError(err error) string {
 		return "文件完整性校验失败"
 	default:
 		return err.Error()
+	}
+}
+
+func (d *Desktop) restoreFileJobs(records []filetransfer.JobRecord) {
+	cleaned := false
+	for _, record := range records {
+		manifest := record.Manifest
+		manifest.AccessToken = record.AccessToken
+		status := record.Status
+		previous := record.PreviousStatus
+		if status == "transferring" {
+			status = "paused"
+			previous = "accepted"
+		}
+		if status == "accepting" {
+			status = "paused"
+			previous = "accepting"
+		}
+		if record.Direction == "outgoing" && (status == "waiting" || status == "accepted") {
+			previous = status
+			status = "paused"
+		}
+		if status == "cancel_pending" && record.Destination != "" {
+			_ = filetransfer.RemovePartial(record.Destination)
+		}
+		if status == "cancelled" {
+			if record.Destination != "" {
+				_ = filetransfer.RemovePartial(record.Destination)
+			}
+			cleaned = true
+			continue
+		}
+		d.fileJobs[record.TransferID] = &fileJob{
+			Direction: record.Direction, Status: status, PreviousStatus: previous, RoomID: record.RoomID,
+			SourcePath: record.SourcePath, SourceModTime: record.SourceModTime, Destination: record.Destination,
+			Manifest: manifest, CompletedBytes: record.CompletedBytes, CompletedChunks: record.CompletedChunks,
+			UpdatedAt: record.UpdatedAt,
+		}
+	}
+	if cleaned {
+		d.persistFileJobsLockedLogged()
+	}
+}
+
+func (d *Desktop) persistFileJobsLocked() error {
+	if d.fileJobStore == nil {
+		return nil
+	}
+	ids := make([]string, 0, len(d.fileJobs))
+	for id := range d.fileJobs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	records := make([]filetransfer.JobRecord, 0, len(ids))
+	for _, id := range ids {
+		job := d.fileJobs[id]
+		if job == nil || job.Status == "rejected" {
+			continue
+		}
+		updatedAt := job.UpdatedAt
+		if updatedAt.IsZero() {
+			updatedAt = time.Now().UTC()
+		}
+		records = append(records, filetransfer.JobRecord{
+			TransferID: id, Direction: job.Direction, Status: job.Status, PreviousStatus: job.PreviousStatus,
+			RoomID: job.RoomID, SourcePath: job.SourcePath, SourceModTime: job.SourceModTime,
+			Destination: job.Destination, Manifest: job.Manifest, AccessToken: job.Manifest.AccessToken,
+			CompletedBytes: job.CompletedBytes, CompletedChunks: job.CompletedChunks, UpdatedAt: updatedAt,
+		})
+	}
+	return d.fileJobStore.Replace(records)
+}
+
+func (d *Desktop) persistFileJobsLockedLogged() {
+	if err := d.persistFileJobsLocked(); err != nil && d.logger != nil {
+		d.logger.Printf("persist encrypted file jobs: %v", err)
 	}
 }

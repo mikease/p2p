@@ -45,10 +45,12 @@ type HeartbeatResponse struct {
 // ClientStatus is atomically written by the network core for the local desktop
 // process. It contains virtual-LAN routing data but no credentials.
 type ClientStatus struct {
-	RoomID    string    `json:"room_id"`
-	NodeID    string    `json:"node_id"`
-	VirtualIP string    `json:"virtual_ip"`
-	Network   string    `json:"network"`
-	Peers     []Peer    `json:"peers"`
-	UpdatedAt time.Time `json:"updated_at"`
+	RoomID         string    `json:"room_id"`
+	NodeID         string    `json:"node_id"`
+	VirtualIP      string    `json:"virtual_ip"`
+	Network        string    `json:"network"`
+	Peers          []Peer    `json:"peers"`
+	DirectPeers    []string  `json:"direct_peers"`
+	RelayAvailable bool      `json:"relay_available"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }

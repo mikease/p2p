@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -253,9 +254,17 @@ func (a *app) heartbeat(ctx context.Context) error {
 	a.peers = next
 	a.peersMu.Unlock()
 	if a.statusFile != "" {
+		directPeers := make([]string, 0, len(validatedPeers))
+		for _, peer := range validatedPeers {
+			if _, direct := a.paths.Direct(peer.NodeID); direct {
+				directPeers = append(directPeers, peer.NodeID)
+			}
+		}
+		sort.Strings(directPeers)
 		status := protocol.ClientStatus{
 			RoomID: a.room, NodeID: a.nodeID, VirtualIP: result.VirtualIP, Network: result.Network,
-			Peers: append([]protocol.Peer(nil), validatedPeers...), UpdatedAt: time.Now().UTC(),
+			Peers: append([]protocol.Peer(nil), validatedPeers...), DirectPeers: directPeers,
+			RelayAvailable: a.relay != nil, UpdatedAt: time.Now().UTC(),
 		}
 		if err := writeClientStatus(a.statusFile, status); err != nil {
 			a.logger.Printf("write client status: %v", err)

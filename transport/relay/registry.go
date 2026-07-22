@@ -23,12 +23,20 @@ type Forward struct {
 	Target  *net.UDPAddr
 }
 
+type bandwidthBucket struct {
+	tokens  float64
+	updated time.Time
+}
+
 type Registry struct {
-	mu        sync.Mutex
-	authorize func(room, source, credential string) bool
-	ttl       time.Duration
-	now       func() time.Time
-	nodes     map[string]registration
+	mu         sync.Mutex
+	authorize  func(room, source, credential string) bool
+	ttl        time.Duration
+	now        func() time.Time
+	nodes      map[string]registration
+	rateBytes  float64
+	burstBytes float64
+	buckets    map[string]bandwidthBucket
 }
 
 func NewRegistry(token string, ttl time.Duration) *Registry {
@@ -44,7 +52,30 @@ func NewAuthorizedRegistry(authorize func(room, source, credential string) bool,
 	if ttl <= 0 {
 		ttl = 30 * time.Second
 	}
-	return &Registry{authorize: authorize, ttl: ttl, now: time.Now, nodes: make(map[string]registration)}
+	return &Registry{
+		authorize: authorize, ttl: ttl, now: time.Now, nodes: make(map[string]registration),
+		buckets: make(map[string]bandwidthBucket),
+	}
+}
+
+// SetBandwidthLimit configures a per-registered-node relay payload limit.
+// A non-positive rate disables limiting. Direct P2P traffic never reaches this
+// registry and is therefore unaffected.
+func (r *Registry) SetBandwidthLimit(bytesPerSecond, burstBytes int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if bytesPerSecond <= 0 {
+		r.rateBytes = 0
+		r.burstBytes = 0
+		r.buckets = make(map[string]bandwidthBucket)
+		return
+	}
+	if burstBytes < 64<<10 {
+		burstBytes = 64 << 10
+	}
+	r.rateBytes = float64(bytesPerSecond)
+	r.burstBytes = float64(burstBytes)
+	r.buckets = make(map[string]bandwidthBucket)
 }
 
 // Handle consumes one outer relay datagram. Registration packets update the
@@ -65,12 +96,18 @@ func (r *Registry) Handle(datagram []byte, remote *net.UDPAddr) (Forward, bool) 
 		if r.authorize == nil || !r.authorize(p.Room, p.Source, p.Token) {
 			r.mu.Lock()
 			delete(r.nodes, key)
+			delete(r.buckets, key)
 			r.mu.Unlock()
 			return Forward{}, false
 		}
 		copyAddr := *remote
 		r.mu.Lock()
 		r.nodes[key] = registration{addr: &copyAddr, lastSeen: now}
+		if r.rateBytes > 0 {
+			if _, exists := r.buckets[key]; !exists {
+				r.buckets[key] = bandwidthBucket{tokens: r.burstBytes, updated: now}
+			}
+		}
 		r.mu.Unlock()
 		return Forward{}, false
 	}
@@ -82,6 +119,7 @@ func (r *Registry) Handle(datagram []byte, remote *net.UDPAddr) (Forward, bool) 
 	source, ok := r.nodes[key]
 	if !ok || now.Sub(source.lastSeen) > r.ttl {
 		delete(r.nodes, key)
+		delete(r.buckets, key)
 		return Forward{}, false
 	}
 	if !sameUDPAddr(source.addr, remote) {
@@ -91,6 +129,10 @@ func (r *Registry) Handle(datagram []byte, remote *net.UDPAddr) (Forward, bool) 
 	target, ok := r.nodes[targetKey]
 	if !ok || now.Sub(target.lastSeen) > r.ttl {
 		delete(r.nodes, targetKey)
+		delete(r.buckets, targetKey)
+		return Forward{}, false
+	}
+	if !r.allowPayloadLocked(key, len(p.Payload), now) {
 		return Forward{}, false
 	}
 	copyTarget := *target.addr
@@ -106,11 +148,36 @@ func (r *Registry) Prune() []string {
 	for key, value := range r.nodes {
 		if now.Sub(value.lastSeen) > r.ttl {
 			delete(r.nodes, key)
+			delete(r.buckets, key)
 			removed = append(removed, key)
 		}
 	}
 	sort.Strings(removed)
 	return removed
+}
+
+func (r *Registry) allowPayloadLocked(key string, size int, now time.Time) bool {
+	if r.rateBytes <= 0 {
+		return true
+	}
+	bucket, exists := r.buckets[key]
+	if !exists {
+		bucket = bandwidthBucket{tokens: r.burstBytes, updated: now}
+	}
+	if elapsed := now.Sub(bucket.updated).Seconds(); elapsed > 0 {
+		bucket.tokens += elapsed * r.rateBytes
+		if bucket.tokens > r.burstBytes {
+			bucket.tokens = r.burstBytes
+		}
+	}
+	bucket.updated = now
+	if float64(size) > bucket.tokens {
+		r.buckets[key] = bucket
+		return false
+	}
+	bucket.tokens -= float64(size)
+	r.buckets[key] = bucket
+	return true
 }
 
 func nodeKey(room, source string) string { return room + "\x00" + source }

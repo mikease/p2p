@@ -328,7 +328,7 @@ func TestFileTransferRequiresRoomConsentAndValidStateTransitions(t *testing.T) {
 		SenderPort: 32145, AccessToken: strings.Repeat("t", 43),
 	}
 	transfer, recipients, err := store.ProposeFile(aliceID, room.ID, proposal)
-	if err != nil || transfer.Status != "proposed" || transfer.TotalChunks != 2 || len(recipients) != 1 || recipients[0] != bobID {
+	if err != nil || transfer.Status != "proposed" || transfer.TotalChunks != 2 || transfer.RecipientNodeID != "device-bob-files" || len(recipients) != 1 || recipients[0] != bobID {
 		t.Fatalf("proposal=%#v recipients=%v err=%v", transfer, recipients, err)
 	}
 	if _, _, err := store.UpdateFileTransfer(aliceID, transfer.ID, "accept"); !errors.Is(err, ErrFileTransferConflict) {

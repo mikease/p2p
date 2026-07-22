@@ -264,10 +264,12 @@ function renderFiles(room) {
     const progressBar = local.direction === 'incoming' && ['transferring','paused','failed','completed'].includes(effectiveStatus)
       ? `<div class="file-progress"><i style="width:${effectiveStatus === 'completed' ? 100 : progress}%"></i></div>` : '';
     const speed = effectiveStatus === 'transferring' && local.bytes_per_second ? ` · ${formatRate(local.bytes_per_second)}` : '';
+    const eta = effectiveStatus === 'transferring' && local.eta_seconds ? ` · 剩余约 ${formatDuration(local.eta_seconds)}` : '';
+    const path = filePathLabel(transfer.transport_path);
     const error = local.error ? `<p class="file-error">${escapeHTML(local.error)}</p>` : '';
     return `<article class="file-card">
       <div class="file-icon">⇩</div>
-      <div class="file-copy"><strong title="${escapeHTML(transfer.file_name)}">${escapeHTML(transfer.file_name)}</strong><span>${incoming ? '来自' : '发送给'} ${escapeHTML(person.display_name)} · ${formatBytes(transfer.size)}</span>${progressBar}<small>${fileStatusLabel(effectiveStatus, progress)}${speed}</small>${error}</div>
+      <div class="file-copy"><strong title="${escapeHTML(transfer.file_name)}">${escapeHTML(transfer.file_name)}</strong><span>${incoming ? '来自' : '发送给'} ${escapeHTML(person.display_name)} · ${formatBytes(transfer.size)} <b class="file-path ${path.className}">${path.text}</b></span>${progressBar}<small>${fileStatusLabel(effectiveStatus, progress)}${speed}${eta}</small>${error}</div>
       <div class="file-actions">${fileActions(transfer, incoming, effectiveStatus, networkReady)}</div>
     </article>`;
   }).join('');
@@ -283,7 +285,11 @@ function fileActions(transfer, incoming, status, networkReady) {
 }
 
 function fileStatusLabel(status, progress) {
-  return ({proposed:'等待接收方确认',accepted:'已接受，等待传输',waiting:'等待接收方确认',transferring:`传输中 ${progress}%`,paused:`已暂停 ${progress}%`,failed:`传输中断 ${progress}%`,completed:'完整性校验通过，已完成',rejected:'已拒绝',cancelled:'已取消'})[status] || status;
+  return ({proposed:'等待接收方确认',accepted:'已接受，等待传输',waiting:'等待接收方确认',transferring:`传输中 ${progress}%`,paused:`已暂停 ${progress}%`,failed:`传输中断 ${progress}%`,cancel_pending:'正在同步取消状态',completed:'完整性校验通过，已完成',rejected:'已拒绝',cancelled:'已取消'})[status] || status;
+}
+
+function filePathLabel(path) {
+  return ({direct:{text:'P2P 直连',className:'direct'},relay:{text:'加密中继',className:'relay'},unavailable:{text:'无可用路径',className:'offline'},offline:{text:'对方离线',className:'offline'}})[path] || {text:'检测路径中',className:'offline'};
 }
 
 function formatBytes(bytes) {
@@ -295,6 +301,13 @@ function formatBytes(bytes) {
 }
 
 function formatRate(rate) { return `${formatBytes(rate)}/s`; }
+
+function formatDuration(seconds) {
+  const total = Math.max(1, Math.round(Number(seconds) || 0));
+  if (total < 60) return `${total} 秒`;
+  if (total < 3600) return `${Math.ceil(total / 60)} 分钟`;
+  return `${Math.floor(total / 3600)} 小时 ${Math.ceil((total % 3600) / 60)} 分钟`;
+}
 
 async function chooseAndSendFile() {
   const recipientID = $('fileRecipient').value;

@@ -82,24 +82,25 @@ type NetworkState struct {
 }
 
 type Desktop struct {
-	mu          sync.Mutex
-	launchMu    sync.Mutex
-	configPath  string
-	configDir   string
-	config      Config
-	network     NetworkState
-	command     *exec.Cmd
-	stopFile    string
-	ticketFile  string
-	statusFile  string
-	directPeers map[string]struct{}
-	chatHistory *chatcrypto.HistoryStore
-	fileMu      sync.Mutex
-	fileServer  *filetransfer.Server
-	filePicks   map[string]pickedFile
-	fileJobs    map[string]*fileJob
-	logger      *log.Logger
-	http        *http.Client
+	mu           sync.Mutex
+	launchMu     sync.Mutex
+	configPath   string
+	configDir    string
+	config       Config
+	network      NetworkState
+	command      *exec.Cmd
+	stopFile     string
+	ticketFile   string
+	statusFile   string
+	directPeers  map[string]struct{}
+	chatHistory  *chatcrypto.HistoryStore
+	fileMu       sync.Mutex
+	fileServer   *filetransfer.Server
+	filePicks    map[string]pickedFile
+	fileJobs     map[string]*fileJob
+	fileJobStore *filetransfer.JobStore
+	logger       *log.Logger
+	http         *http.Client
 }
 
 type bootstrapResponse struct {
@@ -221,6 +222,11 @@ func newDesktop(configDir string, logger *log.Logger) (*Desktop, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open encrypted chat history: %w", err)
 	}
+	d.fileJobStore, err = filetransfer.OpenJobStore(filepath.Join(configDir, "file-jobs.json"), identity.PrivateKey().Bytes())
+	if err != nil {
+		return nil, fmt.Errorf("open encrypted file jobs: %w", err)
+	}
+	d.restoreFileJobs(d.fileJobStore.Records())
 	return d, nil
 }
 

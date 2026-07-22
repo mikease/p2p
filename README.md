@@ -22,7 +22,8 @@ IP traffic.
   WebSocket notifications through the local desktop service.
 - Consent-gated P2P file transfer over the virtual LAN with native Windows file
   dialogs, 1 MiB chunk hashes, whole-file SHA-256 verification, progress,
-  pause/resume, cancellation, and relay fallback.
+  pause/resume, cancellation, encrypted restart recovery, direct/relay path and
+  ETA display, plus relay fallback.
 - In-memory network-presence coordinator with peer expiry and token authentication.
 - Persistent X25519 device identities; private keys never leave the client.
 - A real WireGuard unicast data plane backed by `wireguard-go`.
@@ -77,7 +78,9 @@ and the deployment token. Afterwards the normal flow is:
    online members, and diagnostic logs.
 4. To send a file, select a room member and click **选择文件并发送**. The receiver
    must click **接受并选择位置** before any bytes are written. Paused downloads
-   retain a verified partial file; cancelling deletes it.
+   retain a verified partial file; cancelling deletes it. If the desktop process
+   restarts, active jobs are restored in a paused state and the receiver must
+   explicitly click continue before writing resumes.
 
 The desktop executable is a local launcher; a shared internet deployment still
 needs one coordinator, STUN service, and relay service. The server release
@@ -213,7 +216,12 @@ then be logged as `encrypted message via relay`.
   contents or local paths. The local web UI receives neither paths nor tokens;
   terminal transfers clear the stored token. Public coordinator deployments
   must use HTTPS because file names, sizes, hashes, participants, and active
-  tokens are sensitive metadata.
+  tokens are sensitive metadata. Active local job paths and tokens are stored in
+  a device-bound AES-256-GCM file so another device identity cannot recover them.
+- The relay limits relayed payload per registered node to 32 MiB/s with a 4 MiB
+  burst by default. Server operators can change `-bandwidth-rate` and
+  `-bandwidth-burst`; a zero rate disables the limit. Direct P2P traffic does not
+  pass through this limiter.
 
 When the relay runs on another host, set
 `VIRTUAL_LAN_TICKET_INTROSPECTION_URL` to the coordinator's HTTPS URL ending in
@@ -279,10 +287,12 @@ node --check .\cmd\desktop\web\app.js
 ## Next milestone
 
 1. Pin peer identities through signed invitations or verified fingerprints.
-2. Persist active local file jobs securely so desktop restarts can reattach to
-   partial transfers; add per-transfer path/ETA display and relay bandwidth caps.
-3. Validate large-file direct/relay switching across two real Windows networks.
-4. Add one-to-one Opus voice with explicit microphone consent and device choice.
+2. Validate encrypted restart recovery and large-file direct/relay switching
+   across two real Windows networks, including sleep and network changes.
+3. Add server-wide/room-level relay quotas and multi-instance shared accounting
+   if deployment measurements show the per-node limiter is insufficient.
+4. After the two-device file-transfer acceptance matrix passes, add one-to-one
+   Opus voice with explicit microphone consent and device choice.
 5. Install the network core as a Windows service so routine UI launches do not
    require UAC, and add signed installers plus automatic updates.
 6. Add native Linux TUN support and cross-platform route configuration.

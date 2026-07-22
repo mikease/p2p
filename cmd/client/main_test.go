@@ -130,7 +130,10 @@ func TestClientStatusIsAtomicallyReplaced(t *testing.T) {
 	if err := writeClientStatus(path, first); err != nil {
 		t.Fatal(err)
 	}
-	second := protocol.ClientStatus{RoomID: "room-1", NodeID: "alice", VirtualIP: "10.231.0.3", UpdatedAt: time.Now().UTC()}
+	second := protocol.ClientStatus{
+		RoomID: "room-1", NodeID: "alice", VirtualIP: "10.231.0.3", DirectPeers: []string{"bob"},
+		RelayAvailable: true, UpdatedAt: time.Now().UTC(),
+	}
 	if err := writeClientStatus(path, second); err != nil {
 		t.Fatal(err)
 	}
@@ -144,6 +147,9 @@ func TestClientStatusIsAtomicallyReplaced(t *testing.T) {
 	}
 	if stored.VirtualIP != second.VirtualIP {
 		t.Fatalf("stored status=%#v", stored)
+	}
+	if !stored.RelayAvailable || len(stored.DirectPeers) != 1 || stored.DirectPeers[0] != "bob" {
+		t.Fatalf("stored path metadata=%#v", stored)
 	}
 }
 

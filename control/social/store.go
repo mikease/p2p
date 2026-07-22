@@ -194,21 +194,22 @@ type FileTransfer struct {
 }
 
 type FileTransferView struct {
-	ID           string    `json:"id"`
-	RoomID       string    `json:"room_id"`
-	Sender       UserView  `json:"sender"`
-	Recipient    UserView  `json:"recipient"`
-	SenderNodeID string    `json:"sender_node_id"`
-	FileName     string    `json:"file_name"`
-	Size         int64     `json:"size"`
-	SHA256       string    `json:"sha256"`
-	ChunkSize    int64     `json:"chunk_size"`
-	TotalChunks  int       `json:"total_chunks"`
-	SenderPort   int       `json:"sender_port"`
-	AccessToken  string    `json:"access_token"`
-	Status       string    `json:"status"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID              string    `json:"id"`
+	RoomID          string    `json:"room_id"`
+	Sender          UserView  `json:"sender"`
+	Recipient       UserView  `json:"recipient"`
+	SenderNodeID    string    `json:"sender_node_id"`
+	RecipientNodeID string    `json:"recipient_node_id"`
+	FileName        string    `json:"file_name"`
+	Size            int64     `json:"size"`
+	SHA256          string    `json:"sha256"`
+	ChunkSize       int64     `json:"chunk_size"`
+	TotalChunks     int       `json:"total_chunks"`
+	SenderPort      int       `json:"sender_port"`
+	AccessToken     string    `json:"access_token"`
+	Status          string    `json:"status"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 type FileProposal struct {
@@ -1121,10 +1122,14 @@ func (s *Store) UpdateFileTransfer(actorID, transferID, action string) (FileTran
 }
 
 func (s *Store) fileTransferViewLocked(transfer *FileTransfer, now time.Time) FileTransferView {
+	recipientNodeID := ""
+	if recipient := s.state.Users[transfer.RecipientID]; recipient != nil {
+		recipientNodeID = recipient.DeviceID
+	}
 	return FileTransferView{
 		ID: transfer.ID, RoomID: transfer.RoomID,
 		Sender: s.userViewLocked(transfer.SenderID, now), Recipient: s.userViewLocked(transfer.RecipientID, now),
-		SenderNodeID: transfer.SenderNodeID, FileName: transfer.FileName, Size: transfer.Size,
+		SenderNodeID: transfer.SenderNodeID, RecipientNodeID: recipientNodeID, FileName: transfer.FileName, Size: transfer.Size,
 		SHA256: transfer.SHA256, ChunkSize: transfer.ChunkSize, TotalChunks: transfer.TotalChunks,
 		SenderPort: transfer.SenderPort, AccessToken: transfer.AccessToken, Status: transfer.Status,
 		CreatedAt: transfer.CreatedAt, UpdatedAt: transfer.UpdatedAt,
