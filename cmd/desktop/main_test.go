@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/net/websocket"
 	"virtual-lan/client/device"
+	"virtual-lan/control/protocol"
 	"virtual-lan/control/social"
 	"virtual-lan/control/ticket"
 )
@@ -381,6 +382,75 @@ func TestLocalOnlyRejectsRemoteAndForeignOrigin(t *testing.T) {
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusNoContent {
 		t.Fatalf("local origin status=%d", response.Code)
+	}
+}
+
+func TestDesktopPreflightAndLocalLogout(t *testing.T) {
+	desktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	desktop.mu.Lock()
+	desktop.config.SessionToken = "local-session"
+	desktop.config.UserID = "user-local"
+	if err := desktop.saveConfigLocked(); err != nil {
+		desktop.mu.Unlock()
+		t.Fatal(err)
+	}
+	desktop.mu.Unlock()
+	mux := http.NewServeMux()
+	desktop.registerAPI(mux)
+
+	request := httptest.NewRequest(http.MethodGet, "/api/preflight", nil)
+	response := httptest.NewRecorder()
+	mux.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "runtime_ready") || !strings.Contains(response.Body.String(), "administrator") {
+		t.Fatalf("preflight status=%d body=%s", response.Code, response.Body.String())
+	}
+	response = localJSONRequest(t, mux, http.MethodPost, "/api/logout", map[string]any{})
+	if response.Code != http.StatusOK {
+		t.Fatalf("logout status=%d body=%s", response.Code, response.Body.String())
+	}
+	config, _ := desktop.stateSnapshot()
+	if config.SessionToken != "" || config.UserID != "" {
+		t.Fatalf("logout retained local session: %#v", config)
+	}
+}
+
+func TestDesktopUIUsesLobbyNavigationAndGuidedSetup(t *testing.T) {
+	html, err := webAssets.ReadFile("web/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, required := range []string{"data-page=\"home\"", "data-page=\"room\"", "data-page=\"friends\"", "data-page=\"chat\"", "data-page=\"files\"", "data-page=\"settings\"", "data-setup-step=\"4\"", "homeJoinForm", "roomReadyMessage", "settingsRuntimeText"} {
+		if !bytes.Contains(html, []byte(required)) {
+			t.Fatalf("desktop UI missing %q", required)
+		}
+	}
+}
+
+func TestNetworkSnapshotIncludesPeerVirtualIPAndPath(t *testing.T) {
+	desktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	statusPath := filepath.Join(desktop.configDir, "network-status.json")
+	status := protocol.ClientStatus{
+		RoomID: "room-ui", NodeID: "alice-node", VirtualIP: "10.231.0.2", Network: "10.231.0.0/16",
+		Peers:       []protocol.Peer{{NodeID: "bob-node", Name: "Bob", VirtualIP: "10.231.0.3"}, {NodeID: "carol-node", Name: "Carol", VirtualIP: "10.231.0.4"}},
+		DirectPeers: []string{"bob-node"}, RelayAvailable: true, UpdatedAt: time.Now(),
+	}
+	encoded, _ := json.Marshal(status)
+	if err := os.WriteFile(statusPath, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	desktop.mu.Lock()
+	desktop.statusFile = statusPath
+	desktop.network = NetworkState{Status: "connected", RoomID: "room-ui", VirtualIP: "10.231.0.2", Logs: []string{}}
+	desktop.mu.Unlock()
+	_, network := desktop.stateSnapshot()
+	if !network.RelayAvailable || len(network.Peers) != 2 || network.Peers[0].NodeID != "bob-node" || network.Peers[0].Path != "direct" || network.Peers[0].VirtualIP != "10.231.0.3" || network.Peers[1].Path != "relay" {
+		t.Fatalf("unexpected network peer snapshot: %#v", network)
 	}
 }
 

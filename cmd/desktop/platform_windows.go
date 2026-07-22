@@ -45,6 +45,11 @@ func elevateIfNeeded() (bool, error) {
 	return true, nil
 }
 
+func isAdministrator() bool {
+	admin, _, _ := syscall.NewLazyDLL("shell32.dll").NewProc("IsUserAnAdmin").Call()
+	return admin != 0
+}
+
 func configureChildProcess(command *exec.Cmd) {
 	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 }

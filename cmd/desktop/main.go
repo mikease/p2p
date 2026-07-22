@@ -72,15 +72,24 @@ type PublicConfig struct {
 }
 
 type NetworkState struct {
-	Status      string    `json:"status"`
-	RoomID      string    `json:"room_id,omitempty"`
-	RoomName    string    `json:"room_name,omitempty"`
-	VirtualIP   string    `json:"virtual_ip,omitempty"`
-	DirectPeers int       `json:"direct_peers"`
-	StartedAt   time.Time `json:"started_at,omitempty"`
-	LastError   string    `json:"last_error,omitempty"`
-	AccessMode  string    `json:"access_mode,omitempty"`
-	Logs        []string  `json:"logs"`
+	Status         string             `json:"status"`
+	RoomID         string             `json:"room_id,omitempty"`
+	RoomName       string             `json:"room_name,omitempty"`
+	VirtualIP      string             `json:"virtual_ip,omitempty"`
+	DirectPeers    int                `json:"direct_peers"`
+	RelayAvailable bool               `json:"relay_available"`
+	Peers          []NetworkPeerState `json:"peers"`
+	StartedAt      time.Time          `json:"started_at,omitempty"`
+	LastError      string             `json:"last_error,omitempty"`
+	AccessMode     string             `json:"access_mode,omitempty"`
+	Logs           []string           `json:"logs"`
+}
+
+type NetworkPeerState struct {
+	NodeID    string `json:"node_id"`
+	Name      string `json:"name"`
+	VirtualIP string `json:"virtual_ip"`
+	Path      string `json:"path"`
 }
 
 type Desktop struct {
@@ -234,7 +243,9 @@ func newDesktop(configDir string, logger *log.Logger) (*Desktop, error) {
 
 func (d *Desktop) registerAPI(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/bootstrap", d.bootstrap)
+	mux.HandleFunc("GET /api/preflight", d.preflight)
 	mux.HandleFunc("POST /api/setup", d.setup)
+	mux.HandleFunc("POST /api/logout", d.logout)
 	mux.HandleFunc("GET /api/users", d.searchUsers)
 	mux.HandleFunc("POST /api/friends/request", d.friendRequest)
 	mux.HandleFunc("POST /api/friends/accept", d.friendAccept)
@@ -304,6 +315,26 @@ func (d *Desktop) bootstrap(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeLocalJSON(w, http.StatusOK, response)
+}
+
+func (d *Desktop) preflight(w http.ResponseWriter, _ *http.Request) {
+	d.mu.Lock()
+	clientPath, wintunPath, err := d.resolveRuntimeLocked()
+	d.mu.Unlock()
+	message := "客户端组件和虚拟网卡驱动已就绪"
+	if err != nil {
+		message = err.Error()
+	}
+	writeLocalJSON(w, http.StatusOK, map[string]any{
+		"runtime_ready": err == nil, "administrator": isAdministrator(),
+		"client_ready": clientPath != "", "wintun_ready": wintunPath != "", "message": message,
+	})
+}
+
+func (d *Desktop) logout(w http.ResponseWriter, _ *http.Request) {
+	d.invalidateSession("用户选择重新配置账号，正在断开网络")
+	d.stopNetwork()
+	writeLocalJSON(w, http.StatusOK, map[string]bool{"logged_out": true})
 }
 
 func (d *Desktop) invalidateSession(message string) {
@@ -1240,10 +1271,34 @@ func (e *remoteAPIError) Error() string {
 
 func (d *Desktop) stateSnapshot() (Config, NetworkState) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	config := d.config
 	network := d.network
 	network.Logs = append([]string(nil), d.network.Logs...)
-	return d.config, network
+	statusPath := d.statusFile
+	d.mu.Unlock()
+	network.Peers = []NetworkPeerState{}
+	if network.Status == "connected" && statusPath != "" {
+		if encoded, err := os.ReadFile(statusPath); err == nil {
+			var status protocol.ClientStatus
+			if json.Unmarshal(encoded, &status) == nil && status.RoomID == network.RoomID && time.Since(status.UpdatedAt) <= 8*time.Second {
+				direct := make(map[string]struct{}, len(status.DirectPeers))
+				for _, nodeID := range status.DirectPeers {
+					direct[nodeID] = struct{}{}
+				}
+				network.RelayAvailable = status.RelayAvailable
+				for _, peer := range status.Peers {
+					path := "no_path"
+					if _, ok := direct[peer.NodeID]; ok {
+						path = "direct"
+					} else if status.RelayAvailable {
+						path = "relay"
+					}
+					network.Peers = append(network.Peers, NetworkPeerState{NodeID: peer.NodeID, Name: peer.Name, VirtualIP: peer.VirtualIP, Path: path})
+				}
+			}
+		}
+	}
+	return config, network
 }
 
 func publicConfig(config Config) PublicConfig {

@@ -10,6 +10,8 @@ import (
 
 func elevateIfNeeded() (bool, error) { return false, nil }
 
+func isAdministrator() bool { return false }
+
 func configureChildProcess(command *exec.Cmd) {}
 
 func openBrowser(target string) error {

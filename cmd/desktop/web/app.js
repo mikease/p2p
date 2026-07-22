@@ -1,5 +1,8 @@
 let appState = null;
 let selectedRoomID = localStorage.getItem('selectedRoomID') || '';
+let activePage = localStorage.getItem('activePage') || 'home';
+let setupStep = 1;
+let preflightState = null;
 let pollTimer = null;
 let toastTimer = null;
 let eventSocket = null;
@@ -52,25 +55,26 @@ async function refresh() {
 
 function showSetup(config = {}) {
 	closeEvents();
+  const firstDisplay = $('setupView').classList.contains('hidden');
   $('setupView').classList.remove('hidden');
   $('appView').classList.add('hidden');
   const form = $('setupForm');
   for (const [key, value] of Object.entries(config)) {
     if (form.elements[key] && value && !form.elements[key].dataset.touched) form.elements[key].value = value;
   }
+  if (firstDisplay) { showSetupStep(1); loadPreflight(); }
 }
 
 function showApp() {
   $('setupView').classList.add('hidden');
   $('appView').classList.remove('hidden');
   connectEvents();
+  loadPreflight();
 }
 
 function render() {
   const snapshot = appState.snapshot;
   const network = appState.network || {status:'stopped', logs:[]};
-  $('serverStatus').textContent = appState.error ? '连接异常' : '服务正常';
-  document.querySelector('.server-card i').style.background = appState.error ? '#ff6f8e' : '#4de6a8';
   if (!snapshot) return;
   $('profileName').textContent = snapshot.me.display_name;
   $('profileUsername').textContent = `@${snapshot.me.username}`;
@@ -78,21 +82,38 @@ function render() {
   renderRooms(snapshot.rooms || []);
   renderFriends(snapshot);
   renderNetworkBadge(network);
+  renderHome(snapshot, network);
+  renderSettings(snapshot, network);
+  renderNavigation(snapshot, network);
 }
 
 function renderRooms(rooms) {
-  $('roomCount').textContent = rooms.length;
+  $('roomCount').textContent = `${rooms.length} 个房间`;
   if (!selectedRoomID || !rooms.some(room => room.id === selectedRoomID)) selectedRoomID = rooms[0]?.id || '';
   localStorage.setItem('selectedRoomID', selectedRoomID);
-  $('roomList').innerHTML = rooms.map(room => {
+  $('roomList').innerHTML = rooms.length ? rooms.slice(0, 6).map(room => {
     const online = room.members.filter(member => member.user.online).length;
-    return `<div class="room-item ${room.id === selectedRoomID ? 'active' : ''}" data-room="${room.id}"><div class="room-icon">⌁</div><div class="room-item-copy"><strong>${escapeHTML(room.name)}</strong><small>${room.members.length} 位成员 · ${online} 在线</small></div>${room.unread_count ? `<em class="room-unread">${room.unread_count > 99 ? '99+' : room.unread_count}</em>` : (online ? '<i class="room-online"></i>' : '')}</div>`;
-  }).join('');
-  document.querySelectorAll('.room-item').forEach(item => item.onclick = () => { selectedRoomID = item.dataset.room; localStorage.setItem('selectedRoomID', selectedRoomID); render(); });
+    return `<div class="recent-room-item" data-room="${room.id}"><i>⌁</i><div><strong>${escapeHTML(room.name)}</strong><small>${online}/${room.members.length} 在线${room.unread_count ? ` · ${room.unread_count} 条未读` : ''}</small></div></div>`;
+  }).join('') : '<div class="home-empty">还没有房间，创建一个开始联机。</div>';
+  document.querySelectorAll('[data-room]').forEach(item => item.onclick = () => selectRoom(item.dataset.room, 'room'));
+  const options = rooms.length ? rooms.map(room => `<option value="${escapeHTML(room.id)}">${escapeHTML(room.name)}</option>`).join('') : '<option value="">暂无房间</option>';
+  for (const id of ['roomSwitcher','chatRoomSelector','fileRoomSelector']) {
+    const select = $(id);
+    select.innerHTML = options;
+    select.disabled = !rooms.length;
+    if (selectedRoomID) select.value = selectedRoomID;
+  }
   const room = rooms.find(item => item.id === selectedRoomID);
   $('emptyRoom').classList.toggle('hidden', !!room);
   $('roomView').classList.toggle('hidden', !room);
   if (room) renderRoom(room);
+  else {
+    $('chatRoomName').textContent = '选择一个房间';
+    $('fileRoomName').textContent = '选择一个房间';
+    $('chatInput').disabled = true;
+    $('chatSendButton').disabled = true;
+    $('fileSendButton').disabled = true;
+  }
 }
 
 function renderRoom(room) {
@@ -101,10 +122,12 @@ function renderRoom(room) {
   const isOwner = room.owner_id === me.id;
   const networkForRoom = network.room_id === room.id;
   const connectedHere = networkForRoom && ['starting','connected','stopping','error'].includes(network.status);
-  $('pageTitle').textContent = room.name;
   $('roomName').textContent = room.name;
+  $('chatRoomName').textContent = room.name;
+  $('fileRoomName').textContent = room.name;
   $('roomRole').textContent = isOwner ? '房主' : '成员';
-  $('memberSummary').textContent = `${room.members.length} 位成员 · ${room.members.filter(member => member.user.online).length} 人在线`;
+  const onlineCount = room.members.filter(member => member.user.online).length;
+  $('memberSummary').textContent = `${room.members.length} 位成员 · ${onlineCount} 人在线`;
   $('inviteCode').textContent = room.invite_code;
   $('virtualIP').textContent = networkForRoom && network.virtual_ip ? network.virtual_ip : '连接后分配';
   $('directCount').textContent = `${networkForRoom ? network.direct_peers : 0} 条直连路径`;
@@ -114,14 +137,103 @@ function renderRoom(room) {
   button.querySelector('span').textContent = connectedHere ? (network.status === 'connected' ? '断开连接' : network.status === 'stopping' ? '正在断开' : network.status === 'error' ? '停止并重试' : '正在连接') : '连接房间';
   button.disabled = network.status === 'stopping' || (['starting','connected'].includes(network.status) && network.room_id !== room.id);
   button.onclick = () => connectedHere ? disconnectNetwork() : connectNetwork(room.id);
-  $('memberGrid').innerHTML = room.members.map(member => `<div class="member-card"><div class="avatar">${escapeHTML(initials(member.user.display_name))}</div><div class="member-card-copy"><strong>${escapeHTML(member.user.display_name)} ${member.user.id === me.id ? '<small style="display:inline">(我)</small>' : ''}</strong><small>@${escapeHTML(member.user.username)}</small></div>${member.role === 'owner' ? '<span class="owner-crown" title="房主">◆</span>' : ''}<span class="status ${member.user.online ? 'online' : ''}">${member.user.online ? '在线' : '离线'}</span>${isOwner && member.user.id !== me.id ? `<button class="remove-member" data-remove-member="${escapeHTML(member.user.id)}" title="移出房间">移除</button>` : ''}</div>`).join('');
+  const ready = networkForRoom && network.status === 'connected';
+  $('roomReadyChip').textContent = ready ? '可以开始游戏' : networkForRoom && network.status === 'starting' ? '正在建立连接' : network.status === 'error' && networkForRoom ? '连接异常' : '等待连接';
+  $('roomReadyChip').classList.toggle('ready', ready);
+  $('roomReadyMessage').textContent = ready ? `虚拟局域网已就绪，${onlineCount} 位成员可以开始联机` : networkForRoom && network.status === 'starting' ? '正在启动虚拟网卡并寻找好友路径…' : '点击连接房间，剩下的交给 Virtual LAN';
+  $('memberGrid').innerHTML = room.members.map(member => {
+    const connection = memberConnection(member, me, network, room.id);
+    const actions = member.user.id === me.id ? '' : `<div class="member-actions">${member.user.online && ready ? `<button data-call-member="${escapeHTML(member.user.id)}">语音</button>` : ''}${isOwner ? `<button class="remove-member" data-remove-member="${escapeHTML(member.user.id)}" title="移出房间">移除</button>` : ''}</div>`;
+    return `<div class="member-card"><div class="avatar">${escapeHTML(initials(member.user.display_name))}</div><div class="member-card-copy"><strong>${escapeHTML(member.user.display_name)} ${member.user.id === me.id ? '<small style="display:inline">(我)</small>' : ''}</strong><small>@${escapeHTML(member.user.username)} ${member.role === 'owner' ? '· 房主' : ''}</small></div><div class="member-network"><span class="${connection.className}">${connection.label}</span><small>${escapeHTML(connection.ip)}</small></div>${actions}</div>`;
+  }).join('');
   document.querySelectorAll('[data-remove-member]').forEach(button => button.onclick = () => removeRoomMember(room.id, button.dataset.removeMember, button));
+  document.querySelectorAll('[data-call-member]').forEach(button => button.onclick = () => { $('voiceRecipient').value = button.dataset.callMember; startVoiceCall(); });
   $('copyInviteButton').onclick = async () => { await navigator.clipboard.writeText(room.invite_code); toast('邀请码已复制'); };
   renderVoice(room);
   renderFiles(room);
   loadFiles();
   renderChat(room.id);
   loadChat(room.id);
+}
+
+function memberConnection(member, me, network, roomID) {
+  if (member.user.id === me.id) return {label:network.status === 'connected' && network.room_id === roomID ? '本机已连接' : '本机',className:network.status === 'connected' ? 'direct' : 'offline',ip:network.room_id === roomID && network.virtual_ip ? network.virtual_ip : '等待分配'};
+  if (!member.user.online) return {label:'离线',className:'offline',ip:'—'};
+  if (network.status !== 'connected' || network.room_id !== roomID) return {label:'等待连接',className:'offline',ip:'连接房间后显示'};
+  const peer = (network.peers || []).find(item => item.node_id === member.device_id);
+  if (!peer) return {label:'正在建立路径',className:'offline',ip:'分配中'};
+  if (peer.path === 'direct') return {label:'P2P 直连',className:'direct',ip:peer.virtual_ip || '—'};
+  if (peer.path === 'relay') return {label:'加密中继',className:'relay',ip:peer.virtual_ip || '—'};
+  return {label:'暂无可用路径',className:'offline',ip:peer.virtual_ip || '—'};
+}
+
+function selectRoom(roomID, page = activePage) {
+  if (!roomID) return;
+  selectedRoomID = roomID;
+  localStorage.setItem('selectedRoomID', selectedRoomID);
+  setPage(page);
+  render();
+}
+
+const pageMeta = {
+  home:['PLAY TOGETHER','联机大厅','和朋友快速进入同一个局域网'], room:['ROOM','房间','成员、连接状态与语音都在这里'],
+  friends:['SOCIAL','好友','找到朋友并邀请加入当前房间'], chat:['MESSAGES','聊天','房间消息端到端加密'],
+  files:['TRANSFER','文件','发送、接收与断点续传'], settings:['SETTINGS','设置与诊断','网络配置和排障信息集中在这里'],
+};
+
+function setPage(page) {
+  if (!pageMeta[page]) page = 'home';
+  activePage = page;
+  localStorage.setItem('activePage', activePage);
+  renderNavigation(appState?.snapshot, appState?.network || {});
+}
+
+function renderNavigation(snapshot, network) {
+  if (!pageMeta[activePage]) activePage = 'home';
+  document.querySelectorAll('.app-page').forEach(page => page.classList.toggle('hidden', page.id !== `page-${activePage}`));
+  document.querySelectorAll('.nav-item').forEach(item => item.classList.toggle('active', item.dataset.page === activePage));
+  const meta = pageMeta[activePage] || pageMeta.home;
+  $('pageEyebrow').textContent = meta[0]; $('pageTitle').textContent = meta[1]; $('pageSubtitle').textContent = meta[2];
+  if (!snapshot) return;
+  const unread = snapshot.rooms.reduce((sum, room) => sum + (room.unread_count || 0), 0);
+  setNavBadge('navFriendsBadge', snapshot.incoming.length);
+  setNavBadge('navChatBadge', unread);
+  setNavBadge('navFilesBadge', fileTransfers.filter(item => ['proposed','accepted','transferring','paused','failed'].includes(item.local?.status || item.status)).length);
+  setNavBadge('navRoomBadge', network.status === 'connected' ? 1 : 0, network.status === 'connected' ? '●' : '');
+}
+
+function setNavBadge(id, count, text = '') {
+  const badge = $(id); badge.textContent = text || (count > 99 ? '99+' : count || ''); badge.classList.toggle('visible', !!count);
+}
+
+function renderHome(snapshot, network) {
+  const hour = new Date().getHours();
+  $('homeGreeting').textContent = `${hour < 6 ? '夜深了' : hour < 12 ? '上午好' : hour < 18 ? '下午好' : '晚上好'}，${snapshot.me.display_name}`;
+  const onlineFriends = snapshot.friends.filter(friend => friend.online);
+  $('homeOnlineFriends').textContent = `${onlineFriends.length} 人在线`;
+  $('homeFriendDot').classList.toggle('ready', onlineFriends.length > 0);
+  $('homeServerStatus').textContent = appState.error ? '连接异常' : '服务正常';
+  $('homeServerDot').className = appState.error ? 'failed' : 'ready';
+  const connected = network.status === 'connected';
+  $('homeNetworkStatus').textContent = connected ? `已连接 · ${network.virtual_ip || '正在分配地址'}` : network.status === 'starting' ? '正在建立连接' : network.status === 'error' ? '连接异常' : '尚未连接';
+  $('homeNetworkDot').className = connected ? 'ready' : network.status === 'error' ? 'failed' : '';
+  $('homeFriendList').innerHTML = onlineFriends.length ? onlineFriends.slice(0, 4).map(friend => `<div><div class="avatar">${escapeHTML(initials(friend.display_name))}</div><div><strong>${escapeHTML(friend.display_name)}</strong><small>在线 · 可邀请联机</small></div></div>`).join('') : '<div class="home-empty">暂时没有在线好友</div>';
+  const room = snapshot.rooms.find(item => item.id === (network.room_id || selectedRoomID));
+  $('homeCurrentRoom').innerHTML = room ? `<div class="current-room-overview"><i>⌁</i><div><strong>${escapeHTML(room.name)}</strong><small>${room.members.filter(item => item.user.online).length}/${room.members.length} 在线 · ${connected && network.room_id === room.id ? `已连接 ${escapeHTML(network.virtual_ip || '')}` : '等待连接'}</small></div></div>` : '还没有选择房间，创建一个就能开始组队。';
+  $('homeRoomAction').disabled = !room;
+  $('homeRoomAction').textContent = room ? '进入房间' : '暂无房间';
+  $('sidebarRoomName').textContent = room?.name || '尚未进入房间';
+  $('sidebarRoomStatus').textContent = connected ? `已连接 · ${network.virtual_ip || '地址分配中'}` : room ? '进入房间后点击连接' : '创建或加入房间即可开始';
+}
+
+function renderSettings(snapshot, network) {
+  const config = appState.config || {};
+  $('settingsAccount').textContent = `@${snapshot.me.username} · ${snapshot.me.display_name}`;
+  $('settingsCoordinator').textContent = config.coordinator_url || '—';
+  $('settingsSTUN').textContent = config.stun || '未配置'; $('settingsRelay').textContent = config.relay || '未配置'; $('settingsTun').textContent = config.tun_name || 'VirtualLAN';
+  $('diagnosticStatus').textContent = network.status || 'stopped'; $('diagnosticIP').textContent = network.virtual_ip || '—'; $('diagnosticDirect').textContent = network.direct_peers || 0; $('diagnosticRelay').textContent = network.relay_available ? '可用' : '未就绪';
+  $('settingsTunnelText').textContent = network.status === 'connected' ? `已连接 ${network.virtual_ip || ''}` : network.status === 'error' ? '连接异常，请查看下方日志' : '尚未连接房间';
+  $('settingsTunnelDot').className = network.status === 'connected' ? 'ready' : network.status === 'error' ? 'failed' : '';
 }
 
 function renderVoice(room) {
@@ -491,6 +603,9 @@ function renderChat(roomID) {
   const state = chatState(roomID);
   const container = $('chatMessages');
   const me = appState.snapshot.me;
+  $('chatRoomName').textContent = appState.snapshot.rooms.find(item => item.id === roomID)?.name || '选择一个房间';
+  $('chatInput').disabled = !roomID;
+  $('chatSendButton').disabled = !roomID;
   const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 55;
   if (!state.messages.length) {
     container.innerHTML = '<div class="chat-empty">还没有消息，打个招呼吧</div>';
@@ -566,6 +681,7 @@ async function loadFiles(force = false) {
     fileTransfers = data.transfers || [];
     const room = appState.snapshot.rooms.find(item => item.id === selectedRoomID);
     if (room) renderFiles(room);
+    renderNavigation(appState.snapshot, appState.network || {});
   } catch (error) {
     if (force) toast(error.message, true);
   } finally {
@@ -575,6 +691,7 @@ async function loadFiles(force = false) {
 
 function renderFiles(room) {
   const me = appState.snapshot.me;
+  $('fileRoomName').textContent = room.name;
   const networkReady = appState.network?.status === 'connected' && appState.network?.room_id === room.id;
   const recipient = $('fileRecipient');
   const previousRecipient = recipient.value;
@@ -711,7 +828,7 @@ function renderNetworkBadge(network) {
   const connected = network.status === 'connected';
   const failed = network.status === 'error';
   badge.className = `network-badge ${connected ? 'connected' : failed ? 'error' : network.status === 'starting' || network.status === 'stopping' ? 'starting' : 'offline'}`;
-  badge.querySelector('span').textContent = connected ? `已连接 · ${network.virtual_ip || '获取地址中'}` : failed ? '连接异常' : network.status === 'starting' ? '正在建立隧道' : network.status === 'stopping' ? '正在断开' : '未连接';
+  badge.querySelector('span').textContent = connected ? `已连接 · ${network.virtual_ip || '获取地址中'}` : failed ? '连接异常' : network.status === 'starting' ? '正在连接好友' : network.status === 'stopping' ? '正在断开' : '等待联机';
 }
 
 async function connectNetwork(roomID) {
@@ -749,6 +866,56 @@ async function removeRoomMember(roomID, userID, button) {
   }
 }
 
+function showSetupStep(step) {
+  setupStep = Math.max(1, Math.min(4, step));
+  document.querySelectorAll('[data-setup-step]').forEach(panel => panel.classList.toggle('hidden', Number(panel.dataset.setupStep) !== setupStep));
+  document.querySelectorAll('[data-setup-nav]').forEach(item => item.classList.toggle('active', Number(item.dataset.setupNav) === setupStep));
+  if (setupStep === 3) loadPreflight();
+  if (setupStep === 4) updateSetupReview();
+}
+
+function validateSetupStep(step) {
+  const panel = document.querySelector(`[data-setup-step="${step}"]`);
+  const fields = [...panel.querySelectorAll('input[required]')];
+  for (const field of fields) {
+    if (!field.checkValidity()) { field.reportValidity(); return false; }
+  }
+  if (step === 1) {
+    try {
+      const parsed = new URL($('setupForm').elements.coordinator_url.value);
+      if (!['http:','https:'].includes(parsed.protocol)) throw new Error();
+    } catch (_) { toast('请填写有效的 HTTP 或 HTTPS 服务器地址', true); return false; }
+  }
+  return true;
+}
+
+function updateSetupReview() {
+  const form = $('setupForm');
+  $('reviewServer').textContent = form.elements.coordinator_url.value || '—';
+  $('reviewPlayer').textContent = `${form.elements.display_name.value || '—'} · @${form.elements.username.value || '—'}`;
+  $('reviewAdapter').textContent = form.elements.tun_name.value || 'VirtualLAN';
+}
+
+async function loadPreflight() {
+  try {
+    preflightState = await api('/api/preflight');
+    applyPreflight('setup', preflightState);
+    applyPreflight('settings', preflightState);
+  } catch (error) {
+    const failed = {runtime_ready:false,administrator:false,message:error.message};
+    applyPreflight('setup', failed); applyPreflight('settings', failed);
+  }
+}
+
+function applyPreflight(prefix, state) {
+  const runtimeDot = $(`${prefix}RuntimeDot`); const adminDot = $(`${prefix}AdminDot`);
+  if (!runtimeDot || !adminDot) return;
+  runtimeDot.className = state.runtime_ready ? 'ready' : 'failed';
+  adminDot.className = state.administrator ? 'ready' : 'failed';
+  $(`${prefix}RuntimeText`).textContent = state.runtime_ready ? '组件完整，可以创建虚拟网卡' : (state.message || '缺少运行组件');
+  $(`${prefix}AdminText`).textContent = state.administrator ? '权限已就绪' : '当前未提升权限，连接房间时可能失败';
+}
+
 $('setupForm').addEventListener('submit', async event => {
   event.preventDefault();
   const button = event.currentTarget.querySelector('button[type=submit]');
@@ -756,25 +923,55 @@ $('setupForm').addEventListener('submit', async event => {
   try {
     const payload = Object.fromEntries(new FormData(event.currentTarget));
     await api('/api/setup', {method:'POST', body:JSON.stringify(payload)});
-    toast('账号创建成功'); await refresh();
+    activePage = 'home'; localStorage.setItem('activePage', activePage);
+    toast('设置完成，欢迎进入联机大厅'); await refresh();
   } catch (error) { $('setupError').textContent = error.message; }
   finally { button.disabled = false; }
 });
 
 document.querySelectorAll('#setupForm input').forEach(input => input.addEventListener('input', () => input.dataset.touched = '1'));
-$('createRoomButton').onclick = () => openDialog('createRoomDialog');
-$('joinRoomButton').onclick = () => openDialog('joinRoomDialog');
+document.querySelectorAll('[data-setup-next]').forEach(button => button.onclick = () => { if (validateSetupStep(setupStep)) showSetupStep(setupStep + 1); });
+document.querySelectorAll('[data-setup-back]').forEach(button => button.onclick = () => showSetupStep(setupStep - 1));
+document.querySelectorAll('[data-setup-nav]').forEach(button => button.onclick = () => { const target = Number(button.dataset.setupNav); if (target < setupStep) showSetupStep(target); else if (target === setupStep + 1 && validateSetupStep(setupStep)) showSetupStep(target); });
+$('setupRecheckButton').onclick = loadPreflight;
+$('homeCreateButton').onclick = () => openDialog('createRoomDialog');
+$('roomCreateButton').onclick = () => openDialog('createRoomDialog');
+$('homeOpenRoomButton').onclick = () => appState?.snapshot?.rooms.length ? setPage('room') : openDialog('createRoomDialog');
+$('homeRoomAction').onclick = () => setPage('room');
+$('roomInviteFriendButton').onclick = () => setPage('friends');
+$('openChatButton').onclick = () => setPage('chat');
+$('openFilesButton').onclick = () => setPage('files');
 $('addFriendButton').onclick = () => openDialog('addFriendDialog');
+document.querySelectorAll('[data-create-room]').forEach(button => button.onclick = () => openDialog('createRoomDialog'));
+document.querySelectorAll('[data-join-room]').forEach(button => button.onclick = () => openDialog('joinRoomDialog'));
+document.querySelectorAll('[data-add-friend]').forEach(button => button.onclick = () => openDialog('addFriendDialog'));
+document.querySelectorAll('[data-go-page]').forEach(button => button.onclick = () => setPage(button.dataset.goPage));
+document.querySelectorAll('.nav-item').forEach(button => button.onclick = () => setPage(button.dataset.page));
+for (const id of ['roomSwitcher','chatRoomSelector','fileRoomSelector']) $(id).onchange = event => selectRoom(event.target.value, id === 'roomSwitcher' ? 'room' : id === 'chatRoomSelector' ? 'chat' : 'files');
+$('settingsRecheckButton').onclick = loadPreflight;
+$('reconfigureButton').onclick = async () => {
+  if (!window.confirm('重新配置会断开当前虚拟网络，并返回首次设置向导。继续吗？')) return;
+  try { await api('/api/logout', {method:'POST',body:'{}'}); await refresh(); } catch (error) { toast(error.message, true); }
+};
 
 $('createRoomForm').addEventListener('submit', async event => {
   event.preventDefault();
-  try { const data = Object.fromEntries(new FormData(event.currentTarget)); const room = await api('/api/rooms', {method:'POST', body:JSON.stringify(data)}); selectedRoomID = room.id; closeDialog('createRoomDialog'); event.currentTarget.reset(); toast('房间创建成功'); await refresh(); }
+  const form = event.currentTarget;
+  try { const data = Object.fromEntries(new FormData(form)); const room = await api('/api/rooms', {method:'POST', body:JSON.stringify(data)}); selectedRoomID = room.id; activePage = 'room'; localStorage.setItem('activePage', activePage); closeDialog('createRoomDialog'); form.reset(); toast('房间创建成功，可以邀请朋友了'); await refresh(); }
   catch (error) { toast(error.message, true); }
 });
 
 $('joinRoomForm').addEventListener('submit', async event => {
   event.preventDefault();
-  try { const data = Object.fromEntries(new FormData(event.currentTarget)); const room = await api('/api/rooms/join', {method:'POST', body:JSON.stringify(data)}); selectedRoomID = room.id; closeDialog('joinRoomDialog'); event.currentTarget.reset(); toast('已加入房间'); await refresh(); }
+  const form = event.currentTarget;
+  try { const data = Object.fromEntries(new FormData(form)); const room = await api('/api/rooms/join', {method:'POST', body:JSON.stringify(data)}); selectedRoomID = room.id; activePage = 'room'; localStorage.setItem('activePage', activePage); closeDialog('joinRoomDialog'); form.reset(); toast('已加入房间，连接后即可开始游戏'); await refresh(); }
+  catch (error) { toast(error.message, true); }
+});
+
+$('homeJoinForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  const input = event.currentTarget.elements.invite_code;
+  try { const room = await api('/api/rooms/join', {method:'POST',body:JSON.stringify({invite_code:input.value})}); input.value=''; selectedRoomID=room.id; activePage='room'; localStorage.setItem('activePage', activePage); toast('已加入朋友的房间'); await refresh(); }
   catch (error) { toast(error.message, true); }
 });
 
