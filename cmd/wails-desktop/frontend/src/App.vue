@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { EventsOn, WindowHide, WindowMinimise, WindowToggleMaximise } from '../wailsjs/runtime/runtime'
 import { backend } from './services/backend'
-import type { BootstrapState, ChatMessage, FileTransfer, Page, PreflightState, RoomView } from './types'
+import type { BootstrapState, ChatMessage, CoordinatorCheck, FileTransfer, Page, PreflightState, RoomView } from './types'
 
 const nav: { page: Page; label: string; icon: string }[] = [
   { page: 'home', label: '首页', icon: '⌂' }, { page: 'room', label: '房间', icon: '⌁' },
@@ -30,7 +30,9 @@ const messages = ref<ChatMessage[]>([])
 const transfers = ref<FileTransfer[]>([])
 const fileRecipient = ref('')
 const setupStep = ref(1)
-const setup = reactive({ coordinator_url: 'http://127.0.0.1:8080', deployment_token: '', username: '', display_name: '', stun: '127.0.0.1:3478', relay: '127.0.0.1:3479', tun_name: 'VirtualLAN' })
+const serverCheck = ref<CoordinatorCheck | null>(null)
+const checkingServer = ref(false)
+const setup = reactive({ coordinator_url: 'http://127.0.0.1:8080', deployment_token: '', username: '', stun: '127.0.0.1:3478', relay: '127.0.0.1:3479', tun_name: 'VirtualLAN' })
 let refreshTimer = 0
 let toastTimer = 0
 let unlisten: (() => void) | undefined
@@ -172,7 +174,41 @@ async function fileAction(action: string, id: string) {
 
 async function completeSetup() {
   busy.value = true
-  try { await backend.setup(setup); await refresh(false); notify('欢迎进入联机大厅') } catch (error) { notify(String(error)) } finally { busy.value = false }
+  serviceError.value = ''
+  try {
+    await backend.setup({ ...setup, display_name: setup.username.trim() })
+    await refresh(false)
+    notify('欢迎进入联机大厅')
+  } catch (error) {
+    serviceError.value = friendlySetupError(error)
+    notify(serviceError.value)
+  } finally { busy.value = false }
+}
+
+async function advanceSetup() {
+  if (setupStep.value !== 1) { setupStep.value++; return }
+  checkingServer.value = true
+  serviceError.value = ''
+  try {
+    serverCheck.value = await backend.checkCoordinator(setup.coordinator_url.trim())
+    if (!serverCheck.value.reachable) {
+      serviceError.value = serverCheck.value.message
+      notify(serverCheck.value.message)
+      return
+    }
+    setupStep.value++
+  } catch (error) {
+    serviceError.value = friendlySetupError(error)
+    notify(serviceError.value)
+  } finally { checkingServer.value = false }
+}
+
+function friendlySetupError(error: unknown) {
+  const message = String(error).replace(/^Error:\s*/, '')
+  if (/actively refused|connectex|无法连接协调服务器/i.test(message)) {
+    return '无法连接协调服务器。使用 127.0.0.1 时请先启动 coordinator.exe；跨设备联机请输入已部署的服务器地址。'
+  }
+  return message
 }
 
 async function reconfigure() {
@@ -202,6 +238,7 @@ function formatBytes(value = 0) { if (!value) return '0 B'; const units = ['B', 
 function fileProgress(item: FileTransfer) { return item.size ? Math.min(100, Math.round(((item.local?.transferred_bytes || 0) / item.size) * 100)) : 0 }
 
 watch(selectedRoom, room => { if (room) fileRecipient.value = room.members.find(member => member.user.id !== snapshot.value?.me.id)?.user.id || '' })
+watch(() => setup.coordinator_url, () => { serverCheck.value = null; serviceError.value = '' })
 watch(dark, value => document.documentElement.dataset.theme = value ? 'dark' : 'light', { immediate: true })
 
 onMounted(async () => {
@@ -231,11 +268,11 @@ onBeforeUnmount(() => { window.clearInterval(refreshTimer); window.clearTimeout(
       <section class="setup-card">
         <aside><div class="setup-brand"><span class="brand-mark">✣</span><strong>Virtual LAN</strong></div><h2>四步进入联机大厅</h2><button v-for="step in 4" :key="step" :class="{ active: setupStep === step, done: setupStep > step }"><b>{{ step }}</b><span>{{ ['连接服务','创建身份','环境检测','进入大厅'][step - 1] }}</span></button><p>网络细节只在诊断页出现，玩家只需要创建房间。</p></aside>
         <div class="setup-content">
-          <template v-if="setupStep === 1"><p class="eyebrow">STEP 01 · SERVER</p><h1>连接你的联机服务</h1><label>协调服务器<input v-model="setup.coordinator_url" placeholder="https://play.example.com"></label><label>服务器口令<input v-model="setup.deployment_token" type="password" placeholder="没有口令可留空"></label></template>
-          <template v-else-if="setupStep === 2"><p class="eyebrow">STEP 02 · PROFILE</p><h1>创建玩家身份</h1><label>用户名<input v-model="setup.username" placeholder="player_one"></label><label>显示昵称<input v-model="setup.display_name" placeholder="朋友看到的名字"></label></template>
+          <template v-if="setupStep === 1"><p class="eyebrow">STEP 01 · SERVER</p><h1>连接你的联机服务</h1><p class="setup-help"><strong>本机测试：</strong>使用 127.0.0.1 前需要先运行 coordinator.exe。<br><strong>和朋友联机：</strong>这里应填写双方都能访问的服务器地址。</p><label>协调服务器<input v-model="setup.coordinator_url" placeholder="https://play.example.com"></label><label>服务器口令<input v-model="setup.deployment_token" type="password" placeholder="没有口令可留空"></label><p v-if="serverCheck" class="server-check" :class="{ ok: serverCheck.reachable }">{{ serverCheck.message }}</p></template>
+          <template v-else-if="setupStep === 2"><p class="eyebrow">STEP 02 · PROFILE</p><h1>创建玩家身份</h1><p class="setup-help">用户名同时是朋友看到的昵称，也用于搜索和添加好友。</p><label>用户名<input v-model="setup.username" placeholder="player_one"></label></template>
           <template v-else-if="setupStep === 3"><p class="eyebrow">STEP 03 · READY CHECK</p><h1>检查联机环境</h1><div class="check-list"><article><i :class="{ ok: preflight?.runtime_ready }"></i><span><strong>Go 联机核心与 Wintun</strong><small>{{ preflight?.message || '正在检测…' }}</small></span></article><article><i :class="{ ok: preflight?.administrator }"></i><span><strong>管理员权限</strong><small>{{ preflight?.administrator ? '权限已就绪' : '连接虚拟网卡时需要管理员权限' }}</small></span></article></div><details><summary>高级网络设置</summary><label>STUN<input v-model="setup.stun"></label><label>中继<input v-model="setup.relay"></label><label>虚拟网卡<input v-model="setup.tun_name"></label></details></template>
-          <template v-else><p class="eyebrow">STEP 04 · LAUNCH</p><h1>准备进入联机大厅</h1><div class="review"><span>服务器<strong>{{ setup.coordinator_url }}</strong></span><span>玩家<strong>{{ setup.display_name }} · @{{ setup.username }}</strong></span><span>技术栈<strong>Wails + Vue + Go</strong></span></div></template>
-          <div class="setup-actions"><button v-if="setupStep > 1" class="ghost" @click="setupStep--">返回</button><button v-if="setupStep < 4" class="primary" :disabled="setupStep === 1 ? !setup.coordinator_url : setupStep === 2 ? !setup.username || !setup.display_name : false" @click="setupStep++">下一步</button><button v-else class="primary" :disabled="busy" @click="completeSetup">进入联机大厅 →</button></div>
+          <template v-else><p class="eyebrow">STEP 04 · LAUNCH</p><h1>准备进入联机大厅</h1><div class="review"><span>服务器<strong>{{ setup.coordinator_url }}</strong></span><span>玩家<strong>@{{ setup.username }}</strong></span><span>技术栈<strong>Wails + Vue + Go</strong></span></div><p v-if="serviceError" class="setup-error">{{ serviceError }}</p></template>
+          <div class="setup-actions"><button v-if="setupStep > 1" class="ghost" @click="setupStep--">返回</button><button v-if="setupStep < 4" class="primary" :disabled="checkingServer || (setupStep === 1 ? !setup.coordinator_url : setupStep === 2 ? !setup.username : false)" @click="advanceSetup">{{ setupStep === 1 && checkingServer ? '正在检测…' : setupStep === 1 ? '检测并继续' : '下一步' }}</button><button v-else class="primary" :disabled="busy" @click="completeSetup">进入联机大厅 →</button></div>
         </div>
       </section>
     </main>

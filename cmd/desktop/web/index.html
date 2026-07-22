@@ -25,17 +25,14 @@
       </div>
       <form id="setupForm" class="setup-form setup-main">
         <div class="setup-step" data-setup-step="1">
-          <p class="eyebrow">STEP 01 · SERVER</p><h1>先连接你的联机服务</h1><p class="setup-copy">如果安装包已经预置服务器，直接继续即可。自建服务只需要填写一次。</p>
+          <p class="eyebrow">STEP 01 · SERVER</p><h1>先连接你的联机服务</h1><p class="setup-copy">使用 127.0.0.1 前需要先运行 coordinator.exe；跨设备联机请填写双方都能访问的服务器地址。</p>
           <label>协调服务器<input name="coordinator_url" value="http://127.0.0.1:8080" placeholder="https://play.example.com" required></label>
           <label>服务器口令（如服务器要求）<input name="deployment_token" type="password" placeholder="留空表示无需口令"></label>
           <div class="setup-actions"><span></span><button class="primary-button" type="button" data-setup-next>下一步</button></div>
         </div>
         <div class="setup-step hidden" data-setup-step="2">
-          <p class="eyebrow">STEP 02 · PROFILE</p><h1>创建你的玩家身份</h1><p class="setup-copy">用户名用于查找好友，显示昵称会出现在房间成员列表中。</p>
-          <div class="field-row">
-            <label>用户名<input name="username" autocomplete="username" placeholder="例如 player_one" pattern="[a-zA-Z0-9_]{3,24}" required></label>
-            <label>显示昵称<input name="display_name" placeholder="朋友看到的名字" maxlength="32" required></label>
-          </div>
+          <p class="eyebrow">STEP 02 · PROFILE</p><h1>创建你的玩家身份</h1><p class="setup-copy">用户名同时是朋友看到的昵称，用于好友搜索和房间成员列表。</p>
+          <label>用户名<input name="username" autocomplete="username" placeholder="例如 player_one" pattern="[a-zA-Z0-9_]{3,24}" required></label>
           <div class="setup-actions"><button class="ghost-button" type="button" data-setup-back>返回</button><button class="primary-button" type="button" data-setup-next>下一步</button></div>
         </div>
         <div class="setup-step hidden" data-setup-step="3">

@@ -892,7 +892,7 @@ function validateSetupStep(step) {
 function updateSetupReview() {
   const form = $('setupForm');
   $('reviewServer').textContent = form.elements.coordinator_url.value || '—';
-  $('reviewPlayer').textContent = `${form.elements.display_name.value || '—'} · @${form.elements.username.value || '—'}`;
+  $('reviewPlayer').textContent = `@${form.elements.username.value || '—'}`;
   $('reviewAdapter').textContent = form.elements.tun_name.value || 'VirtualLAN';
 }
 
@@ -922,6 +922,7 @@ $('setupForm').addEventListener('submit', async event => {
   button.disabled = true; $('setupError').textContent = '';
   try {
     const payload = Object.fromEntries(new FormData(event.currentTarget));
+    payload.display_name = payload.username;
     await api('/api/setup', {method:'POST', body:JSON.stringify(payload)});
     activePage = 'home'; localStorage.setItem('activePage', activePage);
     toast('设置完成，欢迎进入联机大厅'); await refresh();

@@ -3,6 +3,8 @@
 
 export function Bootstrap():Promise<string>;
 
+export function CheckCoordinator(arg1:string):Promise<string>;
+
 export function Logout():Promise<string>;
 
 export function Preflight():Promise<string>;

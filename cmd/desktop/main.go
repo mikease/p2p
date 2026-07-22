@@ -244,6 +244,7 @@ func newDesktop(configDir string, logger *log.Logger) (*Desktop, error) {
 func (d *Desktop) registerAPI(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/bootstrap", d.bootstrap)
 	mux.HandleFunc("GET /api/preflight", d.preflight)
+	mux.HandleFunc("GET /api/coordinator/check", d.checkCoordinator)
 	mux.HandleFunc("POST /api/setup", d.setup)
 	mux.HandleFunc("POST /api/logout", d.logout)
 	mux.HandleFunc("GET /api/users", d.searchUsers)
@@ -331,6 +332,45 @@ func (d *Desktop) preflight(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func (d *Desktop) checkCoordinator(w http.ResponseWriter, r *http.Request) {
+	rawURL := strings.TrimRight(strings.TrimSpace(r.URL.Query().Get("url")), "/")
+	coordinatorURL, err := url.ParseRequestURI(rawURL)
+	if err != nil || coordinatorURL.Host == "" || (coordinatorURL.Scheme != "http" && coordinatorURL.Scheme != "https") {
+		writeLocalJSON(w, http.StatusOK, map[string]any{
+			"reachable": false,
+			"message":   "请填写有效的 HTTP 或 HTTPS 协调服务器地址",
+		})
+		return
+	}
+	healthRequest, err := http.NewRequestWithContext(r.Context(), http.MethodGet, rawURL+"/healthz", nil)
+	if err != nil {
+		writeLocalJSON(w, http.StatusOK, map[string]any{"reachable": false, "message": "无法创建服务器检测请求"})
+		return
+	}
+	response, err := d.http.Do(healthRequest)
+	if err != nil {
+		message := "无法连接协调服务器，请确认服务器地址、端口、防火墙和服务进程"
+		hostname := strings.ToLower(coordinatorURL.Hostname())
+		if hostname == "localhost" || (net.ParseIP(hostname) != nil && net.ParseIP(hostname).IsLoopback()) {
+			message = "本机协调服务器未启动。请先运行 coordinator.exe，再重新检测"
+		}
+		writeLocalJSON(w, http.StatusOK, map[string]any{"reachable": false, "message": message})
+		return
+	}
+	defer response.Body.Close()
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		writeLocalJSON(w, http.StatusOK, map[string]any{
+			"reachable": false,
+			"message":   fmt.Sprintf("协调服务器健康检查返回 HTTP %d", response.StatusCode),
+		})
+		return
+	}
+	writeLocalJSON(w, http.StatusOK, map[string]any{
+		"reachable": true,
+		"message":   "协调服务器连接正常",
+	})
+}
+
 func (d *Desktop) logout(w http.ResponseWriter, _ *http.Request) {
 	d.invalidateSession("用户选择重新配置账号，正在断开网络")
 	d.stopNetwork()
@@ -384,9 +424,11 @@ func (d *Desktop) setup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	request.CoordinatorURL = strings.TrimRight(strings.TrimSpace(request.CoordinatorURL), "/")
+	request.Username = strings.ToLower(strings.TrimSpace(request.Username))
+	request.DisplayName = request.Username
 	coordinatorURL, urlErr := url.ParseRequestURI(request.CoordinatorURL)
-	if urlErr != nil || coordinatorURL.Host == "" || (coordinatorURL.Scheme != "http" && coordinatorURL.Scheme != "https") || request.Username == "" || request.DisplayName == "" {
-		writeLocalError(w, http.StatusBadRequest, "请填写有效的服务器、用户名和昵称")
+	if urlErr != nil || coordinatorURL.Host == "" || (coordinatorURL.Scheme != "http" && coordinatorURL.Scheme != "https") || request.Username == "" {
+		writeLocalError(w, http.StatusBadRequest, "请填写有效的服务器和用户名")
 		return
 	}
 	d.mu.Lock()
@@ -411,7 +453,7 @@ func (d *Desktop) setup(w http.ResponseWriter, r *http.Request) {
 	temporary := Config{
 		CoordinatorURL: request.CoordinatorURL, STUN: strings.TrimSpace(request.STUN), Relay: strings.TrimSpace(request.Relay),
 		DeploymentToken: request.DeploymentToken, Credential: credential,
-		Username: strings.ToLower(strings.TrimSpace(request.Username)), DisplayName: strings.TrimSpace(request.DisplayName),
+		Username: request.Username, DisplayName: request.DisplayName,
 		TunName: strings.TrimSpace(request.TunName),
 	}
 	if temporary.TunName == "" {

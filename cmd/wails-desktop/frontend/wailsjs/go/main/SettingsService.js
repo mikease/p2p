@@ -6,6 +6,10 @@ export function Bootstrap() {
   return window['go']['main']['SettingsService']['Bootstrap']();
 }
 
+export function CheckCoordinator(arg1) {
+  return window['go']['main']['SettingsService']['CheckCoordinator'](arg1);
+}
+
 export function Logout() {
   return window['go']['main']['SettingsService']['Logout']();
 }

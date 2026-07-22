@@ -50,7 +50,6 @@ func TestDesktopSetupCreateRoomAndBootstrap(t *testing.T) {
 		"relay":            "relay.example.test:3479",
 		"deployment_token": "server-secret",
 		"username":         "alice_player",
-		"display_name":     "Alice",
 		"tun_name":         "VirtualLAN-Test",
 	}
 	response := localJSONRequest(t, localMux, http.MethodPost, "/api/setup", setup)
@@ -91,7 +90,7 @@ func TestDesktopSetupCreateRoomAndBootstrap(t *testing.T) {
 	if err := json.NewDecoder(response.Body).Decode(&bootstrap); err != nil {
 		t.Fatal(err)
 	}
-	if bootstrap.SetupRequired || bootstrap.Snapshot == nil || len(bootstrap.Snapshot.Rooms) != 1 || bootstrap.Snapshot.Rooms[0].ID != room.ID {
+	if bootstrap.SetupRequired || bootstrap.Snapshot == nil || bootstrap.Snapshot.Me.DisplayName != "alice_player" || len(bootstrap.Snapshot.Rooms) != 1 || bootstrap.Snapshot.Rooms[0].ID != room.ID {
 		t.Fatalf("unexpected bootstrap: %#v", bootstrap)
 	}
 	localServer := httptest.NewServer(localMux)
@@ -166,6 +165,37 @@ func TestDesktopSetupCreateRoomAndBootstrap(t *testing.T) {
 	}
 	if !bootstrap.SetupRequired {
 		t.Fatalf("revoked desktop session did not return to setup: %#v", bootstrap)
+	}
+}
+
+func TestDesktopCoordinatorCheck(t *testing.T) {
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer remote.Close()
+
+	desktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	desktop.registerAPI(mux)
+
+	request := httptest.NewRequest(http.MethodGet, "/api/coordinator/check?url="+url.QueryEscape(remote.URL), nil)
+	response := httptest.NewRecorder()
+	mux.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"reachable":true`) {
+		t.Fatalf("reachable check status=%d body=%s", response.Code, response.Body.String())
+	}
+
+	request = httptest.NewRequest(http.MethodGet, "/api/coordinator/check?url=not-a-url", nil)
+	response = httptest.NewRecorder()
+	mux.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"reachable":false`) {
+		t.Fatalf("invalid check status=%d body=%s", response.Code, response.Body.String())
 	}
 }
 

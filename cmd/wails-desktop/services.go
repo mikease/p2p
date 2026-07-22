@@ -13,6 +13,10 @@ func (s *SettingsService) Bootstrap() (string, error) {
 func (s *SettingsService) Preflight() (string, error) {
 	return s.gateway.Call(http.MethodGet, "/api/preflight", "")
 }
+func (s *SettingsService) CheckCoordinator(coordinatorURL string) (string, error) {
+	query := url.Values{"url": {coordinatorURL}}
+	return s.gateway.Call(http.MethodGet, "/api/coordinator/check?"+query.Encode(), "")
+}
 func (s *SettingsService) Setup(payload string) (string, error) {
 	return s.gateway.Call(http.MethodPost, "/api/setup", payload)
 }

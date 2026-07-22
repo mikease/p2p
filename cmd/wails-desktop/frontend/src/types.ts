@@ -79,6 +79,11 @@ export interface PreflightState {
   message: string
 }
 
+export interface CoordinatorCheck {
+  reachable: boolean
+  message: string
+}
+
 export interface ChatMessage {
   id: string
   room_id: string

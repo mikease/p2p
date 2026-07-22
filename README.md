@@ -142,6 +142,12 @@ ticket secret must be identical on the coordinator and relay and must never be
 entered into a client. The relay also checks live membership through the
 coordinator; use the same internal token on both services:
 
+The desktop default `http://127.0.0.1:8080` only works after the coordinator is
+running on the same computer. A refused connection on `/v1/social/login` means
+that no coordinator is listening there; start `coordinator.exe`/`go run
+./cmd/coordinator`, or replace the address with a coordinator that every client
+can reach. Two computers must not both use their own `127.0.0.1`.
+
 ```powershell
 $env:VIRTUAL_LAN_TOKEN = 'local-development-only'
 $env:VIRTUAL_LAN_TICKET_SECRET = 'replace-with-a-server-only-32-character-secret'

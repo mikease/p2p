@@ -1,5 +1,5 @@
 import { Status } from '../../wailsjs/go/main/App'
-import { Bootstrap, Logout, Preflight, Setup } from '../../wailsjs/go/main/SettingsService'
+import { Bootstrap, CheckCoordinator, Logout, Preflight, Setup } from '../../wailsjs/go/main/SettingsService'
 import { Accept as AcceptFriend, Request as RequestFriend } from '../../wailsjs/go/main/PeerService'
 import { Create, Join, MarkRead, Messages, SendMessage } from '../../wailsjs/go/main/RoomService'
 import { Connect, Disconnect } from '../../wailsjs/go/main/TunnelService'
@@ -13,7 +13,7 @@ import {
   Reject as RejectFile,
   Resume as ResumeFile,
 } from '../../wailsjs/go/main/FileTransferService'
-import type { BootstrapState, ChatHistory, FileTransfer, PreflightState } from '../types'
+import type { BootstrapState, ChatHistory, CoordinatorCheck, FileTransfer, PreflightState } from '../types'
 
 const decode = <T>(payload: string): T => JSON.parse(payload) as T
 const encode = (payload: unknown): string => JSON.stringify(payload)
@@ -22,6 +22,7 @@ export const backend = {
   status: () => Status(),
   bootstrap: async () => decode<BootstrapState>(await Bootstrap()),
   preflight: async () => decode<PreflightState>(await Preflight()),
+  checkCoordinator: async (url: string) => decode<CoordinatorCheck>(await CheckCoordinator(url)),
   setup: async (payload: unknown) => decode<BootstrapState>(await Setup(encode(payload))),
   logout: async () => decode(await Logout()),
   createRoom: async (name: string) => decode<any>(await Create(encode({ name }))),
