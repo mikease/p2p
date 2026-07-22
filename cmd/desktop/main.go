@@ -22,12 +22,14 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"golang.org/x/net/websocket"
+	"virtual-lan/client/chatcrypto"
 	"virtual-lan/client/device"
 	"virtual-lan/control/social"
 	"virtual-lan/control/ticket"
@@ -48,6 +50,7 @@ type Config struct {
 	Relay           string `json:"relay"`
 	DeploymentToken string `json:"deployment_token"`
 	SessionToken    string `json:"session_token"`
+	UserID          string `json:"user_id,omitempty"`
 	Credential      string `json:"credential"`
 	Username        string `json:"username"`
 	DisplayName     string `json:"display_name"`
@@ -88,6 +91,7 @@ type Desktop struct {
 	stopFile    string
 	ticketFile  string
 	directPeers map[string]struct{}
+	chatHistory *chatcrypto.HistoryStore
 	logger      *log.Logger
 	http        *http.Client
 }
@@ -200,6 +204,14 @@ func newDesktop(configDir string, logger *log.Logger) (*Desktop, error) {
 	if d.config.TunName == "" {
 		d.config.TunName = "VirtualLAN"
 	}
+	identity, err := device.LoadOrCreate(filepath.Join(configDir, "identity.json"))
+	if err != nil {
+		return nil, fmt.Errorf("load chat identity: %w", err)
+	}
+	d.chatHistory, err = chatcrypto.OpenHistory(filepath.Join(configDir, "chat-history.json"), identity.PrivateKey().Bytes())
+	if err != nil {
+		return nil, fmt.Errorf("open encrypted chat history: %w", err)
+	}
 	return d, nil
 }
 
@@ -257,6 +269,7 @@ func (d *Desktop) bootstrap(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			response.Snapshot = &snapshot
+			d.rememberUserID(snapshot.Me.ID)
 			if network.RoomID != "" && network.Status != "stopped" && !snapshotHasRoom(snapshot, network.RoomID) {
 				d.appendRevocationLog(network.RoomID)
 				d.stopNetwork()
@@ -274,6 +287,7 @@ func (d *Desktop) invalidateSession(message string) {
 		return
 	}
 	d.config.SessionToken = ""
+	d.config.UserID = ""
 	d.network.Logs = append(d.network.Logs, message)
 	if err := d.saveConfigLocked(); err != nil && d.logger != nil {
 		d.logger.Printf("clear revoked session: %v", err)
@@ -367,6 +381,7 @@ func (d *Desktop) setup(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	temporary.SessionToken = session.Token
+	temporary.UserID = session.User.ID
 	d.mu.Lock()
 	temporary.ClientPath = d.config.ClientPath
 	temporary.WintunDLL = d.config.WintunDLL
@@ -452,9 +467,21 @@ func (d *Desktop) listRoomMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	var history social.ChatHistory
 	if err := d.socialJSON(r.Context(), http.MethodGet, path, nil, &history); err != nil {
+		after, _ := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		cached := d.chatHistory.List(roomID, after, limit)
+		if len(cached) > 0 {
+			latest := cached[len(cached)-1].Sequence
+			writeLocalJSON(w, http.StatusOK, social.ChatHistory{Messages: cached, LatestSequence: latest, LocalOnly: true})
+			return
+		}
 		writeLocalError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	for index := range history.Messages {
+		history.Messages[index] = d.decryptChatMessage(history.Messages[index])
+	}
+	d.cacheChatMessages(history.Messages)
 	writeLocalJSON(w, http.StatusOK, history)
 }
 
@@ -467,9 +494,38 @@ func (d *Desktop) sendRoomMessage(w http.ResponseWriter, r *http.Request) {
 	if !decodeLocalJSON(w, r, &request) || request.RoomID == "" || request.ClientID == "" || strings.TrimSpace(request.Text) == "" {
 		return
 	}
-	d.proxyJSON(w, r, http.MethodPost, "/v1/social/rooms/"+url.PathEscape(request.RoomID)+"/messages", map[string]string{
-		"client_id": request.ClientID, "text": request.Text,
-	})
+	snapshot, room, err := d.chatRoom(r.Context(), request.RoomID)
+	if err != nil {
+		writeLocalError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	recipients := make(map[string]string, len(room.Members))
+	for _, member := range room.Members {
+		if member.User.ID == "" || member.DevicePublicKey == "" {
+			writeLocalError(w, http.StatusConflict, "房间成员设备密钥尚未就绪，请让成员重新登录后再试")
+			return
+		}
+		recipients[member.User.ID] = member.DevicePublicKey
+	}
+	envelope, err := chatcrypto.Encrypt(room.ID, snapshot.Me.ID, request.ClientID, room.ChatKeyEpoch, request.Text, recipients)
+	if err != nil {
+		writeLocalError(w, http.StatusBadRequest, "无法加密消息: "+err.Error())
+		return
+	}
+	var confirmation struct {
+		Message   social.ChatMessageView `json:"message"`
+		Confirmed bool                   `json:"confirmed"`
+		Duplicate bool                   `json:"duplicate"`
+	}
+	if err := d.socialJSON(r.Context(), http.MethodPost, "/v1/social/rooms/"+url.PathEscape(request.RoomID)+"/messages", map[string]any{
+		"client_id": request.ClientID, "envelope": envelope,
+	}, &confirmation); err != nil {
+		writeLocalError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	confirmation.Message = d.decryptChatMessageForUser(confirmation.Message, snapshot.Me.ID)
+	d.cacheChatMessages([]social.ChatMessageView{confirmation.Message})
+	writeLocalJSON(w, http.StatusOK, confirmation)
 }
 
 func (d *Desktop) markRoomRead(w http.ResponseWriter, r *http.Request) {
@@ -521,10 +577,76 @@ func (d *Desktop) events(local *websocket.Conn) {
 		if err := websocket.JSON.Receive(upstream, &event); err != nil {
 			return
 		}
+		if event.Message != nil {
+			decrypted := d.decryptChatMessage(*event.Message)
+			event.Message = &decrypted
+			d.cacheChatMessages([]social.ChatMessageView{decrypted})
+		}
 		_ = local.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		if err := websocket.JSON.Send(local, event); err != nil {
 			return
 		}
+	}
+}
+
+func (d *Desktop) chatRoom(ctx context.Context, roomID string) (social.Snapshot, social.RoomView, error) {
+	var snapshot social.Snapshot
+	if err := d.socialJSON(ctx, http.MethodGet, "/v1/social/snapshot", nil, &snapshot); err != nil {
+		return social.Snapshot{}, social.RoomView{}, err
+	}
+	d.rememberUserID(snapshot.Me.ID)
+	for _, room := range snapshot.Rooms {
+		if room.ID == roomID {
+			return snapshot, room, nil
+		}
+	}
+	return social.Snapshot{}, social.RoomView{}, errors.New("你不是该房间成员")
+}
+
+func (d *Desktop) decryptChatMessage(message social.ChatMessageView) social.ChatMessageView {
+	d.mu.Lock()
+	userID := d.config.UserID
+	d.mu.Unlock()
+	return d.decryptChatMessageForUser(message, userID)
+}
+
+func (d *Desktop) decryptChatMessageForUser(message social.ChatMessageView, userID string) social.ChatMessageView {
+	if message.Envelope == nil {
+		return message
+	}
+	identity, err := device.LoadOrCreate(filepath.Join(d.configDir, "identity.json"))
+	if err == nil {
+		message.Text, err = chatcrypto.Decrypt(identity.PrivateKey(), userID, message.RoomID, message.Sender.ID, message.ClientID, *message.Envelope)
+	}
+	message.Envelope = nil
+	if err != nil {
+		message.Text = "[无法解密：消息密钥不可用或内容已损坏]"
+		message.DecryptionFailed = true
+	}
+	return message
+}
+
+func (d *Desktop) cacheChatMessages(messages []social.ChatMessageView) {
+	if d.chatHistory == nil {
+		return
+	}
+	if err := d.chatHistory.Merge(messages); err != nil && d.logger != nil {
+		d.logger.Printf("save encrypted local chat history: %v", err)
+	}
+}
+
+func (d *Desktop) rememberUserID(userID string) {
+	if userID == "" {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.config.UserID == userID {
+		return
+	}
+	d.config.UserID = userID
+	if err := d.saveConfigLocked(); err != nil && d.logger != nil {
+		d.logger.Printf("save user identity: %v", err)
 	}
 }
 

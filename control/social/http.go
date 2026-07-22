@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/net/websocket"
 	"virtual-lan/control/audit"
+	"virtual-lan/control/protocol"
 	"virtual-lan/control/ticket"
 )
 
@@ -230,13 +231,13 @@ func (a *API) listRoomMessages(w http.ResponseWriter, r *http.Request, actorID s
 
 func (a *API) sendRoomMessage(w http.ResponseWriter, r *http.Request, actorID string) {
 	var request struct {
-		ClientID string `json:"client_id"`
-		Text     string `json:"text"`
+		ClientID string                `json:"client_id"`
+		Envelope protocol.ChatEnvelope `json:"envelope"`
 	}
 	if !decodeJSON(w, r, &request) {
 		return
 	}
-	message, created, recipients, err := a.Store.SendRoomMessage(actorID, r.PathValue("roomID"), request.ClientID, request.Text)
+	message, created, recipients, err := a.Store.SendRoomMessage(actorID, r.PathValue("roomID"), request.ClientID, request.Envelope)
 	if err != nil {
 		a.recordAudit(audit.Event{Action: "chat_send", Outcome: "denied", ActorID: actorID, RoomID: r.PathValue("roomID"), Remote: r.RemoteAddr, Detail: err.Error()})
 		writeError(w, err)

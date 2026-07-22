@@ -165,7 +165,9 @@ function renderChat(roomID) {
     const sender = message.sender?.display_name || me.display_name;
     const time = message.created_at ? new Date(message.created_at).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) : '';
     const status = message.failed ? '<span class="chat-state failed">发送失败</span>' : message.pending ? '<span class="chat-state">发送中…</span>' : mine ? '<span class="chat-state confirmed">✓ 已发送</span>' : '';
-    return `<div class="chat-message ${mine ? 'mine' : ''}"><div class="avatar">${escapeHTML(initials(sender))}</div><div class="chat-bubble"><div class="chat-meta"><span>${escapeHTML(sender)}</span><span>${escapeHTML(time)}</span>${status}</div><div class="chat-text">${escapeHTML(message.text).replace(/\n/g,'<br>')}</div></div></div>`;
+    const lock = message.encrypted && !message.pending ? '<span class="chat-lock" title="端到端加密">🔒</span>' : '';
+    const textClass = message.decryption_failed ? 'chat-text decrypt-failed' : 'chat-text';
+    return `<div class="chat-message ${mine ? 'mine' : ''}"><div class="avatar">${escapeHTML(initials(sender))}</div><div class="chat-bubble"><div class="chat-meta"><span>${escapeHTML(sender)}</span><span>${escapeHTML(time)}</span>${lock}${status}</div><div class="${textClass}">${escapeHTML(message.text || '').replace(/\n/g,'<br>')}</div></div></div>`;
   }).join('');
   if (nearBottom) container.scrollTop = container.scrollHeight;
 }

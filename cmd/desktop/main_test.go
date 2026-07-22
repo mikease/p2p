@@ -22,7 +22,8 @@ import (
 )
 
 func TestDesktopSetupCreateRoomAndBootstrap(t *testing.T) {
-	store, err := social.NewStore("")
+	statePath := filepath.Join(t.TempDir(), "social.json")
+	store, err := social.NewStore(statePath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,17 +108,47 @@ func TestDesktopSetupCreateRoomAndBootstrap(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("desktop chat send status=%d body=%s", response.Code, response.Body.String())
 	}
+	var confirmation struct {
+		Message social.ChatMessageView `json:"message"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&confirmation); err != nil {
+		t.Fatal(err)
+	}
+	if confirmation.Message.Text != "hello desktop" || !confirmation.Message.Encrypted || confirmation.Message.Envelope != nil {
+		t.Fatalf("desktop returned an unexpected encrypted confirmation: %#v", confirmation.Message)
+	}
+	serverState, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(serverState, []byte("hello desktop")) {
+		t.Fatal("coordinator state contains chat plaintext")
+	}
+	localHistory, err := os.ReadFile(filepath.Join(desktop.configDir, "chat-history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(localHistory, []byte("hello desktop")) {
+		t.Fatal("local encrypted history contains chat plaintext")
+	}
 	_ = eventConnection.SetReadDeadline(time.Now().Add(2 * time.Second))
 	var event social.Event
 	if err := websocket.JSON.Receive(eventConnection, &event); err != nil {
 		t.Fatal(err)
 	}
-	if event.Type != "chat_message" || event.Message == nil || event.Message.Text != "hello desktop" {
+	if event.Type != "chat_message" || event.Message == nil || event.Message.Text != "hello desktop" || !event.Message.Encrypted || event.Message.Envelope != nil {
 		t.Fatalf("unexpected desktop event: %#v", event)
 	}
 	response = localJSONRequest(t, localMux, http.MethodGet, "/api/rooms/messages?room_id="+url.QueryEscape(room.ID), nil)
 	if response.Code != http.StatusOK {
 		t.Fatalf("desktop chat history status=%d body=%s", response.Code, response.Body.String())
+	}
+	var history social.ChatHistory
+	if err := json.NewDecoder(response.Body).Decode(&history); err != nil {
+		t.Fatal(err)
+	}
+	if len(history.Messages) != 1 || history.Messages[0].Text != "hello desktop" || history.Messages[0].Envelope != nil {
+		t.Fatalf("unexpected decrypted desktop history: %#v", history)
 	}
 	if _, err := store.RevokeUserSessions("alice_player"); err != nil {
 		t.Fatal(err)
@@ -153,6 +184,96 @@ func TestDesktopSetupRejectsNonHTTPServer(t *testing.T) {
 		if response.Code != http.StatusBadRequest {
 			t.Fatalf("url=%q status=%d body=%s", coordinatorURL, response.Code, response.Body.String())
 		}
+	}
+}
+
+func TestTwoDesktopsExchangeEndToEndEncryptedChat(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "social.json")
+	store, err := social.NewStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteMux := http.NewServeMux()
+	(&social.API{Store: store, Events: social.NewEventHub()}).Register(remoteMux)
+	remote := httptest.NewServer(remoteMux)
+	defer remote.Close()
+
+	aliceDesktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobDesktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceMux := http.NewServeMux()
+	bobMux := http.NewServeMux()
+	aliceDesktop.registerAPI(aliceMux)
+	bobDesktop.registerAPI(bobMux)
+	alice := setupDesktopUser(t, aliceMux, remote.URL, "alice_e2e", "Alice")
+	bob := setupDesktopUser(t, bobMux, remote.URL, "bob_e2e", "Bob")
+
+	response := localJSONRequest(t, aliceMux, http.MethodPost, "/api/friends/request", map[string]string{"username": "bob_e2e"})
+	if response.Code != http.StatusOK {
+		t.Fatalf("friend request status=%d body=%s", response.Code, response.Body.String())
+	}
+	var friendRequest social.FriendRequestView
+	if err := json.NewDecoder(response.Body).Decode(&friendRequest); err != nil {
+		t.Fatal(err)
+	}
+	response = localJSONRequest(t, bobMux, http.MethodPost, "/api/friends/accept", map[string]string{"request_id": friendRequest.ID})
+	if response.Code != http.StatusOK {
+		t.Fatalf("friend accept status=%d body=%s", response.Code, response.Body.String())
+	}
+	response = localJSONRequest(t, aliceMux, http.MethodPost, "/api/rooms", map[string]string{"name": "Encrypted Room"})
+	if response.Code != http.StatusOK {
+		t.Fatalf("create room status=%d body=%s", response.Code, response.Body.String())
+	}
+	var room social.RoomView
+	if err := json.NewDecoder(response.Body).Decode(&room); err != nil {
+		t.Fatal(err)
+	}
+	response = localJSONRequest(t, aliceMux, http.MethodPost, "/api/rooms/invite", map[string]string{"room_id": room.ID, "user_id": bob.ID})
+	if response.Code != http.StatusOK {
+		t.Fatalf("invite status=%d body=%s", response.Code, response.Body.String())
+	}
+
+	bobServer := httptest.NewServer(bobMux)
+	defer bobServer.Close()
+	bobEvents, err := websocket.Dial("ws"+strings.TrimPrefix(bobServer.URL, "http")+"/api/events", "", bobServer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bobEvents.Close()
+	time.Sleep(100 * time.Millisecond)
+	secret := "alice-to-bob-e2e-secret"
+	response = localJSONRequest(t, aliceMux, http.MethodPost, "/api/rooms/message", map[string]string{
+		"room_id": room.ID, "client_id": "desktop-e2e-0001", "text": secret,
+	})
+	if response.Code != http.StatusOK {
+		t.Fatalf("encrypted send status=%d body=%s", response.Code, response.Body.String())
+	}
+	_ = bobEvents.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var event social.Event
+	if err := websocket.JSON.Receive(bobEvents, &event); err != nil {
+		t.Fatal(err)
+	}
+	if event.Message == nil || event.Message.Text != secret || !event.Message.Encrypted || event.Message.DecryptionFailed || event.Message.Sender.ID != alice.ID {
+		t.Fatalf("Bob received unexpected encrypted event: %#v", event)
+	}
+	serverState, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(serverState, []byte(secret)) {
+		t.Fatal("coordinator persisted two-party chat plaintext")
+	}
+	bobHistory, err := os.ReadFile(filepath.Join(bobDesktop.configDir, "chat-history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(bobHistory, []byte(secret)) {
+		t.Fatal("Bob local history persisted plaintext")
 	}
 }
 
@@ -251,4 +372,21 @@ func localJSONRequest(t *testing.T, handler http.Handler, method, path string, v
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	return response
+}
+
+func setupDesktopUser(t *testing.T, handler http.Handler, coordinatorURL, username, displayName string) social.UserView {
+	t.Helper()
+	response := localJSONRequest(t, handler, http.MethodPost, "/api/setup", map[string]string{
+		"coordinator_url": coordinatorURL, "username": username, "display_name": displayName, "tun_name": "VirtualLAN-Test",
+	})
+	if response.Code != http.StatusOK {
+		t.Fatalf("setup %s status=%d body=%s", username, response.Code, response.Body.String())
+	}
+	var result struct {
+		User social.UserView `json:"user"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
+		t.Fatal(err)
+	}
+	return result.User
 }

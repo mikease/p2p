@@ -18,7 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
+
+	"virtual-lan/control/protocol"
 )
 
 var (
@@ -105,27 +106,32 @@ type Room struct {
 	Messages            []ChatMessage         `json:"messages,omitempty"`
 	ReadSequences       map[string]uint64     `json:"read_sequences,omitempty"`
 	NextMessageSequence uint64                `json:"next_message_sequence,omitempty"`
+	ChatKeyEpoch        uint64                `json:"chat_key_epoch,omitempty"`
 	CreatedAt           time.Time             `json:"created_at"`
 }
 
 type ChatMessage struct {
-	ID        string    `json:"id"`
-	RoomID    string    `json:"room_id"`
-	SenderID  string    `json:"sender_id"`
-	ClientID  string    `json:"client_id"`
-	Text      string    `json:"text"`
-	Sequence  uint64    `json:"sequence"`
-	CreatedAt time.Time `json:"created_at"`
+	ID        string                 `json:"id"`
+	RoomID    string                 `json:"room_id"`
+	SenderID  string                 `json:"sender_id"`
+	ClientID  string                 `json:"client_id"`
+	Text      string                 `json:"text,omitempty"`
+	Envelope  *protocol.ChatEnvelope `json:"envelope,omitempty"`
+	Sequence  uint64                 `json:"sequence"`
+	CreatedAt time.Time              `json:"created_at"`
 }
 
 type ChatMessageView struct {
-	ID        string    `json:"id"`
-	RoomID    string    `json:"room_id"`
-	Sender    UserView  `json:"sender"`
-	ClientID  string    `json:"client_id"`
-	Text      string    `json:"text"`
-	Sequence  uint64    `json:"sequence"`
-	CreatedAt time.Time `json:"created_at"`
+	ID               string                 `json:"id"`
+	RoomID           string                 `json:"room_id"`
+	Sender           UserView               `json:"sender"`
+	ClientID         string                 `json:"client_id"`
+	Text             string                 `json:"text,omitempty"`
+	Envelope         *protocol.ChatEnvelope `json:"envelope,omitempty"`
+	Encrypted        bool                   `json:"encrypted,omitempty"`
+	DecryptionFailed bool                   `json:"decryption_failed,omitempty"`
+	Sequence         uint64                 `json:"sequence"`
+	CreatedAt        time.Time              `json:"created_at"`
 }
 
 type ChatHistory struct {
@@ -133,22 +139,25 @@ type ChatHistory struct {
 	LatestSequence uint64            `json:"latest_sequence"`
 	ReadSequence   uint64            `json:"read_sequence"`
 	UnreadCount    int               `json:"unread_count"`
+	LocalOnly      bool              `json:"local_only,omitempty"`
 }
 
 type RoomMemberView struct {
-	User     UserView  `json:"user"`
-	Role     string    `json:"role"`
-	JoinedAt time.Time `json:"joined_at"`
+	User            UserView  `json:"user"`
+	Role            string    `json:"role"`
+	DevicePublicKey string    `json:"device_public_key"`
+	JoinedAt        time.Time `json:"joined_at"`
 }
 
 type RoomView struct {
-	ID          string           `json:"id"`
-	Name        string           `json:"name"`
-	OwnerID     string           `json:"owner_id"`
-	InviteCode  string           `json:"invite_code"`
-	Members     []RoomMemberView `json:"members"`
-	UnreadCount int              `json:"unread_count"`
-	CreatedAt   time.Time        `json:"created_at"`
+	ID           string           `json:"id"`
+	Name         string           `json:"name"`
+	OwnerID      string           `json:"owner_id"`
+	InviteCode   string           `json:"invite_code"`
+	Members      []RoomMemberView `json:"members"`
+	UnreadCount  int              `json:"unread_count"`
+	ChatKeyEpoch uint64           `json:"chat_key_epoch"`
+	CreatedAt    time.Time        `json:"created_at"`
 }
 
 type Snapshot struct {
@@ -238,6 +247,9 @@ func (s *Store) normalize() {
 		}
 		if room.ReadSequences == nil {
 			room.ReadSequences = make(map[string]uint64)
+		}
+		if room.ChatKeyEpoch == 0 {
+			room.ChatKeyEpoch = 1
 		}
 		for userID, member := range room.Members {
 			version := member.AccessVersion
@@ -523,7 +535,7 @@ func (s *Store) CreateRoom(actorID, name string) (RoomView, error) {
 	room := &Room{
 		ID: id, Name: name, OwnerID: actorID, InviteCode: inviteCode,
 		Members:        map[string]RoomMember{actorID: {UserID: actorID, Role: "owner", AccessVersion: 1, JoinedAt: now}},
-		AccessVersions: map[string]uint64{actorID: 1}, ReadSequences: map[string]uint64{actorID: 0}, CreatedAt: now,
+		AccessVersions: map[string]uint64{actorID: 1}, ReadSequences: map[string]uint64{actorID: 0}, ChatKeyEpoch: 1, CreatedAt: now,
 	}
 	s.state.Rooms[id] = room
 	s.state.Invites[inviteCode] = id
@@ -547,6 +559,7 @@ func (s *Store) JoinRoom(actorID, inviteCode string) (RoomView, error) {
 	now := s.now()
 	room.Members[actorID] = RoomMember{UserID: actorID, Role: "member", AccessVersion: s.nextAccessVersionLocked(room, actorID), JoinedAt: now}
 	room.ReadSequences[actorID] = room.NextMessageSequence
+	s.rotateChatKeyLocked(room)
 	if err := s.saveLocked(); err != nil {
 		return RoomView{}, err
 	}
@@ -575,6 +588,7 @@ func (s *Store) InviteFriend(actorID, roomID, targetID string) (RoomView, error)
 	now := s.now()
 	room.Members[targetID] = RoomMember{UserID: targetID, Role: "member", AccessVersion: s.nextAccessVersionLocked(room, targetID), JoinedAt: now}
 	room.ReadSequences[targetID] = room.NextMessageSequence
+	s.rotateChatKeyLocked(room)
 	if err := s.saveLocked(); err != nil {
 		return RoomView{}, err
 	}
@@ -700,9 +714,8 @@ func (s *Store) AuthorizeNetworkIdentity(userID, roomID, nodeID string, accessVe
 
 // SendRoomMessage persists one idempotent room message. The client-generated
 // ID lets a desktop safely retry after losing the HTTP response.
-func (s *Store) SendRoomMessage(actorID, roomID, clientID, text string) (ChatMessageView, bool, []string, error) {
-	text = strings.TrimSpace(text)
-	if !clientIDPattern.MatchString(clientID) || text == "" || len(text) > maxMessageBytes || !utf8.ValidString(text) || strings.ContainsRune(text, 0) {
+func (s *Store) SendRoomMessage(actorID, roomID, clientID string, envelope protocol.ChatEnvelope) (ChatMessageView, bool, []string, error) {
+	if !clientIDPattern.MatchString(clientID) {
 		return ChatMessageView{}, false, nil, ErrInvalidInput
 	}
 	s.mu.Lock()
@@ -723,6 +736,9 @@ func (s *Store) SendRoomMessage(actorID, roomID, clientID, text string) (ChatMes
 		if message.SenderID == actorID && message.ClientID == clientID {
 			return s.chatMessageViewLocked(message, s.now()), false, nil, nil
 		}
+	}
+	if err := s.validateChatEnvelopeLocked(room, envelope); err != nil {
+		return ChatMessageView{}, false, nil, err
 	}
 	now := s.now()
 	cutoff := now.Add(-10 * time.Second)
@@ -746,7 +762,7 @@ func (s *Store) SendRoomMessage(actorID, roomID, clientID, text string) (ChatMes
 	}
 	message := ChatMessage{
 		ID: messageID, RoomID: roomID, SenderID: actorID, ClientID: clientID,
-		Text: text, Sequence: room.NextMessageSequence, CreatedAt: now,
+		Envelope: &envelope, Sequence: room.NextMessageSequence, CreatedAt: now,
 	}
 	room.Messages = append(room.Messages, message)
 	if len(room.Messages) > maxRoomMessages {
@@ -848,8 +864,39 @@ func (s *Store) MarkRoomRead(actorID, roomID string, sequence uint64) (ChatHisto
 func (s *Store) chatMessageViewLocked(message ChatMessage, now time.Time) ChatMessageView {
 	return ChatMessageView{
 		ID: message.ID, RoomID: message.RoomID, Sender: s.userViewLocked(message.SenderID, now),
-		ClientID: message.ClientID, Text: message.Text, Sequence: message.Sequence, CreatedAt: message.CreatedAt,
+		ClientID: message.ClientID, Text: message.Text, Envelope: message.Envelope, Encrypted: message.Envelope != nil,
+		Sequence: message.Sequence, CreatedAt: message.CreatedAt,
 	}
+}
+
+func (s *Store) validateChatEnvelopeLocked(room *Room, envelope protocol.ChatEnvelope) error {
+	if envelope.Version != protocol.ChatEncryptionVersion || envelope.Algorithm != protocol.ChatEncryptionAlgorithm || envelope.KeyEpoch != room.ChatKeyEpoch || len(envelope.WrappedKeys) != len(room.Members) {
+		return ErrInvalidInput
+	}
+	publicKey, err := base64.RawStdEncoding.DecodeString(envelope.EphemeralPublicKey)
+	if err != nil || len(publicKey) != 32 {
+		return ErrInvalidInput
+	}
+	nonce, err := base64.RawStdEncoding.DecodeString(envelope.Nonce)
+	if err != nil || len(nonce) != 12 {
+		return ErrInvalidInput
+	}
+	ciphertext, err := base64.RawStdEncoding.DecodeString(envelope.Ciphertext)
+	if err != nil || len(ciphertext) <= 16 || len(ciphertext) > maxMessageBytes+16 {
+		return ErrInvalidInput
+	}
+	for userID := range room.Members {
+		wrapped, exists := envelope.WrappedKeys[userID]
+		if !exists {
+			return ErrInvalidInput
+		}
+		wrapNonce, nonceErr := base64.RawStdEncoding.DecodeString(wrapped.Nonce)
+		wrappedCiphertext, ciphertextErr := base64.RawStdEncoding.DecodeString(wrapped.Ciphertext)
+		if nonceErr != nil || len(wrapNonce) != 12 || ciphertextErr != nil || len(wrappedCiphertext) != 48 {
+			return ErrInvalidInput
+		}
+	}
+	return nil
 }
 
 func (s *Store) unreadCountLocked(room *Room, userID string) int {
@@ -964,7 +1011,15 @@ func (s *Store) RemoveRoomMember(actorID, roomID, targetID string) error {
 	}
 	delete(room.Members, targetID)
 	delete(room.ReadSequences, targetID)
+	s.rotateChatKeyLocked(room)
 	return s.saveLocked()
+}
+
+func (s *Store) rotateChatKeyLocked(room *Room) {
+	room.ChatKeyEpoch++
+	if room.ChatKeyEpoch == 0 {
+		room.ChatKeyEpoch = 1
+	}
 }
 
 func (s *Store) nextAccessVersionLocked(room *Room, userID string) uint64 {
@@ -992,9 +1047,13 @@ func (s *Store) userViewLocked(userID string, now time.Time) UserView {
 }
 
 func (s *Store) roomViewLocked(room *Room, now time.Time) RoomView {
-	view := RoomView{ID: room.ID, Name: room.Name, OwnerID: room.OwnerID, InviteCode: room.InviteCode, Members: make([]RoomMemberView, 0, len(room.Members)), CreatedAt: room.CreatedAt}
+	view := RoomView{ID: room.ID, Name: room.Name, OwnerID: room.OwnerID, InviteCode: room.InviteCode, Members: make([]RoomMemberView, 0, len(room.Members)), ChatKeyEpoch: room.ChatKeyEpoch, CreatedAt: room.CreatedAt}
 	for _, member := range room.Members {
-		view.Members = append(view.Members, RoomMemberView{User: s.userViewLocked(member.UserID, now), Role: member.Role, JoinedAt: member.JoinedAt})
+		devicePublicKey := ""
+		if user := s.state.Users[member.UserID]; user != nil {
+			devicePublicKey = user.DevicePublicKey
+		}
+		view.Members = append(view.Members, RoomMemberView{User: s.userViewLocked(member.UserID, now), Role: member.Role, DevicePublicKey: devicePublicKey, JoinedAt: member.JoinedAt})
 	}
 	sort.Slice(view.Members, func(i, j int) bool {
 		if view.Members[i].Role != view.Members[j].Role {

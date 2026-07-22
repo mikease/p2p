@@ -17,9 +17,9 @@ IP traffic.
   friendships, rooms, ownership, eight-character invite codes, and room invites.
 - A room/friend UI that can create and join rooms, invite accepted friends, and
   remove members, and start or stop the network core without using a terminal.
-- Persistent room text chat with idempotent send confirmation, per-user unread
-  cursors, bounded history, and live WebSocket notifications through the local
-  desktop service.
+- End-to-end encrypted room text chat with idempotent send confirmation,
+  per-user unread cursors, bounded history, encrypted local history, and live
+  WebSocket notifications through the local desktop service.
 - In-memory network-presence coordinator with peer expiry and token authentication.
 - Persistent X25519 device identities; private keys never leave the client.
 - A real WireGuard unicast data plane backed by `wireguard-go`.
@@ -193,11 +193,14 @@ then be logged as `encrypted message via relay`.
 - Removing a room member invalidates that membership version immediately in the
   control plane. Coordinator heartbeats are rejected on the next two-second
   cycle and relay access is removed on the next five-second registration.
-- The current text-chat milestone is coordinator-mediated. Room membership is
-  checked for every history, send, and read operation, but message text is
-  stored as plaintext in the coordinator social-state file and is visible to a
-  trusted server operator. Use HTTPS in transit. End-to-end chat encryption and
-  encrypted-at-rest local history are not implemented yet.
+- Room chat uses a fresh content key and ephemeral X25519 key per message. The
+  content key is wrapped separately for every current room member with
+  HKDF-SHA256 and AES-256-GCM; the coordinator persists only ciphertext and
+  routing metadata. Membership changes advance the room key epoch so removed
+  members cannot decrypt later messages. Decrypted history is cached locally in
+  an AES-GCM file keyed from the device identity. HTTPS is still required to
+  protect metadata and APIs, and peer-key verification remains a future hardening
+  step because a malicious coordinator could substitute advertised device keys.
 
 When the relay runs on another host, set
 `VIRTUAL_LAN_TICKET_INTROSPECTION_URL` to the coordinator's HTTPS URL ending in
@@ -263,8 +266,9 @@ node --check .\cmd\desktop\web\app.js
 ## Next milestone
 
 1. Pin peer identities through signed invitations or verified fingerprints.
-2. Add ticket identifiers and immediate revocation for kicks, bans, and account compromise.
-3. Add the local event WebSocket, room chat, and resumable P2P file transfer.
+2. Add consent-gated, resumable P2P file transfer with chunk hashes and explicit
+   destination selection.
+3. Add one-to-one Opus voice with explicit microphone consent and device choice.
 4. Install the network core as a Windows service so routine UI launches do not
    require UAC, and add signed installers plus automatic updates.
 5. Add native Linux TUN support and cross-platform route configuration.

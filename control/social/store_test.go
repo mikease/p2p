@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"virtual-lan/control/protocol"
 )
 
 func TestSocialLifecyclePersists(t *testing.T) {
@@ -90,11 +92,12 @@ func TestRoomChatPersistsIdempotencyUnreadAndReadCursor(t *testing.T) {
 	if _, err := store.JoinRoom(bobID, room.InviteCode); err != nil {
 		t.Fatal(err)
 	}
-	message, created, recipients, err := store.SendRoomMessage(aliceID, room.ID, "client-msg-0001", "  hello Bob  ")
-	if err != nil || !created || message.Text != "hello Bob" || message.Sequence != 1 || len(recipients) != 2 {
+	envelope := encryptedEnvelope(store, room.ID, 1)
+	message, created, recipients, err := store.SendRoomMessage(aliceID, room.ID, "client-msg-0001", envelope)
+	if err != nil || !created || !message.Encrypted || message.Text != "" || message.Sequence != 1 || len(recipients) != 2 {
 		t.Fatalf("send result message=%#v created=%t recipients=%v err=%v", message, created, recipients, err)
 	}
-	duplicate, created, recipients, err := store.SendRoomMessage(aliceID, room.ID, "client-msg-0001", "hello Bob")
+	duplicate, created, recipients, err := store.SendRoomMessage(aliceID, room.ID, "client-msg-0001", envelope)
 	if err != nil || created || duplicate.ID != message.ID || len(recipients) != 0 {
 		t.Fatalf("idempotent retry message=%#v created=%t recipients=%v err=%v", duplicate, created, recipients, err)
 	}
@@ -121,19 +124,57 @@ func TestRoomChatValidatesAndRateLimitsMessages(t *testing.T) {
 	alice, _ := store.Register(registerRequest("alice_rate", "Alice", "device-alice-rate", 22))
 	aliceID, _ := store.Authenticate(alice.Token)
 	room, _ := store.CreateRoom(aliceID, "Rate Room")
-	if _, _, _, err := store.SendRoomMessage(aliceID, room.ID, "short", "message"); !errors.Is(err, ErrInvalidInput) {
+	envelope := encryptedEnvelope(store, room.ID, 2)
+	if _, _, _, err := store.SendRoomMessage(aliceID, room.ID, "short", envelope); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("invalid client ID error=%v", err)
 	}
-	if _, _, _, err := store.SendRoomMessage(aliceID, room.ID, "client-too-long", strings.Repeat("x", maxMessageBytes+1)); !errors.Is(err, ErrInvalidInput) {
+	oversized := encryptedEnvelope(store, room.ID, 3)
+	oversized.Ciphertext = base64.RawStdEncoding.EncodeToString([]byte(strings.Repeat("x", maxMessageBytes+17)))
+	if _, _, _, err := store.SendRoomMessage(aliceID, room.ID, "client-too-long", oversized); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("oversized message error=%v", err)
 	}
 	for index := 0; index < 20; index++ {
-		if _, _, _, err := store.SendRoomMessage(aliceID, room.ID, fmt.Sprintf("client-%08d", index), "message"); err != nil {
+		if _, _, _, err := store.SendRoomMessage(aliceID, room.ID, fmt.Sprintf("client-%08d", index), encryptedEnvelope(store, room.ID, byte(index+4))); err != nil {
 			t.Fatalf("message %d rejected: %v", index, err)
 		}
 	}
-	if _, _, _, err := store.SendRoomMessage(aliceID, room.ID, "client-overlimit", "message"); !errors.Is(err, ErrMessageRateLimited) {
+	if _, _, _, err := store.SendRoomMessage(aliceID, room.ID, "client-overlimit", encryptedEnvelope(store, room.ID, 30)); !errors.Is(err, ErrMessageRateLimited) {
 		t.Fatalf("rate limit error=%v", err)
+	}
+}
+
+func TestRoomChatEpochRotatesWithMembershipAndRejectsStaleOrIncompleteEnvelope(t *testing.T) {
+	store, _ := NewStore("")
+	alice, _ := store.Register(registerRequest("alice_epoch", "Alice", "device-alice-epoch", 40))
+	bob, _ := store.Register(registerRequest("bob_epoch", "Bob", "device-bob-epoch", 41))
+	aliceID, _ := store.Authenticate(alice.Token)
+	bobID, _ := store.Authenticate(bob.Token)
+	room, _ := store.CreateRoom(aliceID, "Epoch Room")
+	initialEpoch := room.ChatKeyEpoch
+	if _, err := store.JoinRoom(bobID, room.InviteCode); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, _ := store.Snapshot(aliceID)
+	if snapshot.Rooms[0].ChatKeyEpoch <= initialEpoch || len(snapshot.Rooms[0].Members) != 2 || snapshot.Rooms[0].Members[1].DevicePublicKey == "" {
+		t.Fatalf("room key metadata was not rotated/exposed: %#v", snapshot.Rooms[0])
+	}
+	stale := encryptedEnvelope(store, room.ID, 42)
+	stale.KeyEpoch = initialEpoch
+	if _, _, _, err := store.SendRoomMessage(aliceID, room.ID, "client-stale-0001", stale); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("stale epoch error=%v", err)
+	}
+	incomplete := encryptedEnvelope(store, room.ID, 43)
+	delete(incomplete.WrappedKeys, bobID)
+	if _, _, _, err := store.SendRoomMessage(aliceID, room.ID, "client-missing-001", incomplete); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("missing recipient error=%v", err)
+	}
+	beforeRemoval := snapshot.Rooms[0].ChatKeyEpoch
+	if err := store.RemoveRoomMember(aliceID, room.ID, bobID); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, _ = store.Snapshot(aliceID)
+	if snapshot.Rooms[0].ChatKeyEpoch <= beforeRemoval {
+		t.Fatalf("key epoch did not rotate on removal: before=%d after=%d", beforeRemoval, snapshot.Rooms[0].ChatKeyEpoch)
 	}
 }
 
@@ -280,4 +321,32 @@ func registerRequest(username, displayName, deviceID string, fill byte) Register
 		DevicePublicKey: base64.RawStdEncoding.EncodeToString(credential),
 		Credential:      base64.RawURLEncoding.EncodeToString(credential),
 	}
+}
+
+func encryptedEnvelope(store *Store, roomID string, fill byte) protocol.ChatEnvelope {
+	store.mu.Lock()
+	room := store.state.Rooms[roomID]
+	epoch := room.ChatKeyEpoch
+	members := make([]string, 0, len(room.Members))
+	for userID := range room.Members {
+		members = append(members, userID)
+	}
+	store.mu.Unlock()
+	if fill == 0 {
+		fill = 1
+	}
+	envelope := protocol.ChatEnvelope{
+		Version: protocol.ChatEncryptionVersion, Algorithm: protocol.ChatEncryptionAlgorithm, KeyEpoch: epoch,
+		EphemeralPublicKey: base64.RawStdEncoding.EncodeToString([]byte(strings.Repeat(string([]byte{fill}), 32))),
+		Nonce:              base64.RawStdEncoding.EncodeToString([]byte(strings.Repeat(string([]byte{fill}), 12))),
+		Ciphertext:         base64.RawStdEncoding.EncodeToString([]byte(strings.Repeat(string([]byte{fill}), 32))),
+		WrappedKeys:        make(map[string]protocol.WrappedChatKey, len(members)),
+	}
+	for _, userID := range members {
+		envelope.WrappedKeys[userID] = protocol.WrappedChatKey{
+			Nonce:      base64.RawStdEncoding.EncodeToString([]byte(strings.Repeat(string([]byte{fill}), 12))),
+			Ciphertext: base64.RawStdEncoding.EncodeToString([]byte(strings.Repeat(string([]byte{fill}), 48))),
+		}
+	}
+	return envelope
 }

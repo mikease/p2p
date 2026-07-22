@@ -110,7 +110,7 @@ func TestSocialAPIChatConfirmsPublishesAndTracksUnread(t *testing.T) {
 	mux := http.NewServeMux()
 	api.Register(mux)
 
-	body, _ := json.Marshal(map[string]string{"client_id": "client-api-0001", "text": "hello from API"})
+	body, _ := json.Marshal(map[string]any{"client_id": "client-api-0001", "envelope": encryptedEnvelope(store, room.ID, 31)})
 	request := httptest.NewRequest(http.MethodPost, "/v1/social/rooms/"+room.ID+"/messages", bytes.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+alice.Token)
 	recorder := httptest.NewRecorder()
@@ -125,7 +125,7 @@ func TestSocialAPIChatConfirmsPublishesAndTracksUnread(t *testing.T) {
 	if err := json.NewDecoder(recorder.Body).Decode(&confirmation); err != nil {
 		t.Fatal(err)
 	}
-	if !confirmation.Confirmed || confirmation.Message.Sequence != 1 {
+	if !confirmation.Confirmed || !confirmation.Message.Encrypted || confirmation.Message.Sequence != 1 || confirmation.Message.Text != "" {
 		t.Fatalf("unexpected confirmation: %#v", confirmation)
 	}
 	select {
