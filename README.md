@@ -12,7 +12,9 @@ IP traffic.
 
 ## What works now
 
-- A local desktop launcher with first-run setup and automatic UAC elevation.
+- A native Wails v2 Windows window with Vue 3 + TypeScript, first-run setup,
+  Material-style navigation, dark/light themes, tray operation, and automatic
+  UAC elevation.
 - Persistent users, local device credentials, bearer sessions, friend requests,
   friendships, rooms, ownership, eight-character invite codes, and room invites.
 - A room/friend UI that can create and join rooms, invite accepted friends, and
@@ -57,16 +59,31 @@ internal-service network isolation, and user-verifiable signed invitations.
 
 ## Windows desktop client
 
-Build the release folders:
+Build the Go-only compatibility release folders:
 
 ```powershell
 .\scripts\build-windows.ps1
 ```
 
-The client folder contains `desktop.exe`, `client.exe`, and the official signed
-`wintun.dll`. Keep the three files together and double-click `desktop.exe`.
+Build the Wails + Vue desktop release (this also builds the Go compatibility
+components):
+
+```powershell
+.\scripts\build-wails-windows.ps1
+```
+
+The Wails client folder contains `virtual-lan.exe`, `desktop-service.exe`,
+`client.exe`, and the official signed `wintun.dll`. Keep the four files together
+and double-click `virtual-lan.exe`.
 Administrator approval is requested automatically because Windows requires it
 to create and configure the virtual adapter.
+
+The UI calls typed Wails bindings (`RoomService`, `PeerService`,
+`DiscoveryService`, `TunnelService`, `FileTransferService`, and
+`SettingsService`). During the migration those bindings communicate with the
+existing Go desktop service over a loopback-only HTTP/WebSocket gateway, so the
+tested Go NAT traversal and security behaviour remains unchanged. The service
+is started and stopped by the Wails process and is not exposed to the Vue layer.
 
 On the first run, enter the public coordinator URL, STUN address, relay address,
 and the deployment token. Afterwards the normal flow is:
@@ -92,7 +109,8 @@ folder and `START-SERVER.txt` contain those programs and port requirements.
 virtual-lan/
 ├─ cmd/
 │  ├─ client/             diagnostic peer client
-│  ├─ desktop/            local launcher and room/friend web UI
+│  ├─ desktop/            Go local desktop service and compatibility web UI
+│  ├─ wails-desktop/      Wails v2 + Vue 3 + TypeScript Windows application
 │  ├─ coordinator/        room and endpoint coordinator
 │  ├─ stun-server/        minimal STUN Binding server
 │  └─ relay-server/       UDP fallback relay
@@ -282,6 +300,13 @@ go test ./...
 go vet ./...
 go build ./cmd/...
 node --check .\cmd\desktop\web\app.js
+Push-Location .\cmd\wails-desktop
+go test ./...
+go vet ./...
+Push-Location .\frontend
+npm run build
+Pop-Location
+Pop-Location
 ```
 
 ## Next milestone
@@ -291,9 +316,10 @@ node --check .\cmd\desktop\web\app.js
    across two real Windows networks, including sleep and network changes.
 3. Add server-wide/room-level relay quotas and multi-instance shared accounting
    if deployment measurements show the per-node limiter is insufficient.
-4. After the two-device file-transfer acceptance matrix passes, add one-to-one
-   Opus voice with explicit microphone consent and device choice.
-5. Install the network core as a Windows service so routine UI launches do not
+4. Complete the Wails migration of encrypted voice controls and all secondary
+   member-management actions, then remove the compatibility web UI only after
+   equivalent end-to-end tests pass.
+5. Install the Go network core as a Windows service so routine UI launches do not
    require UAC, and add signed installers plus automatic updates.
 6. Add native Linux TUN support and cross-platform route configuration.
 7. Add broadcast rate limits, path-MTU discovery, and packet-flow metrics.

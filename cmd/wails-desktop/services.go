@@ -1,0 +1,130 @@
+package main
+
+import (
+	"net/http"
+	"net/url"
+)
+
+type SettingsService struct{ gateway *Gateway }
+
+func (s *SettingsService) Bootstrap() (string, error) {
+	return s.gateway.Call(http.MethodGet, "/api/bootstrap", "")
+}
+func (s *SettingsService) Preflight() (string, error) {
+	return s.gateway.Call(http.MethodGet, "/api/preflight", "")
+}
+func (s *SettingsService) Setup(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/setup", payload)
+}
+func (s *SettingsService) Logout() (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/logout", "{}")
+}
+
+type RoomService struct{ gateway *Gateway }
+
+func (s *RoomService) Create(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/rooms", payload)
+}
+func (s *RoomService) Join(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/rooms/join", payload)
+}
+func (s *RoomService) Invite(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/rooms/invite", payload)
+}
+func (s *RoomService) RemoveMember(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/rooms/remove-member", payload)
+}
+func (s *RoomService) Messages(roomID string, since int) (string, error) {
+	query := url.Values{"room_id": {roomID}, "since": {itoa(since)}}
+	return s.gateway.Call(http.MethodGet, "/api/rooms/messages?"+query.Encode(), "")
+}
+func (s *RoomService) SendMessage(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/rooms/message", payload)
+}
+func (s *RoomService) MarkRead(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/rooms/read", payload)
+}
+
+type PeerService struct{ gateway *Gateway }
+
+func (s *PeerService) Search(query string) (string, error) {
+	values := url.Values{"q": {query}}
+	return s.gateway.Call(http.MethodGet, "/api/users?"+values.Encode(), "")
+}
+func (s *PeerService) Request(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/friends/request", payload)
+}
+func (s *PeerService) Accept(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/friends/accept", payload)
+}
+
+type DiscoveryService struct{ gateway *Gateway }
+
+func (s *DiscoveryService) Snapshot() (string, error) {
+	return s.gateway.Call(http.MethodGet, "/api/bootstrap", "")
+}
+
+type TunnelService struct{ gateway *Gateway }
+
+func (s *TunnelService) Connect(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/network/connect", payload)
+}
+func (s *TunnelService) Disconnect() (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/network/disconnect", "{}")
+}
+
+type FileTransferService struct{ gateway *Gateway }
+
+func (s *FileTransferService) List(roomID string) (string, error) {
+	values := url.Values{"room_id": {roomID}}
+	return s.gateway.Call(http.MethodGet, "/api/files?"+values.Encode(), "")
+}
+func (s *FileTransferService) Pick(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/files/pick", payload)
+}
+func (s *FileTransferService) Propose(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/files/propose", payload)
+}
+func (s *FileTransferService) Accept(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/files/accept", payload)
+}
+func (s *FileTransferService) Reject(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/files/reject", payload)
+}
+func (s *FileTransferService) Pause(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/files/pause", payload)
+}
+func (s *FileTransferService) Resume(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/files/resume", payload)
+}
+func (s *FileTransferService) Cancel(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/files/cancel", payload)
+}
+
+type VoiceService struct{ gateway *Gateway }
+
+func (s *VoiceService) Signal(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/voice/signal", payload)
+}
+
+func itoa(value int) string {
+	if value == 0 {
+		return "0"
+	}
+	negative := value < 0
+	if negative {
+		value = -value
+	}
+	var buffer [24]byte
+	index := len(buffer)
+	for value > 0 {
+		index--
+		buffer[index] = byte('0' + value%10)
+		value /= 10
+	}
+	if negative {
+		index--
+		buffer[index] = '-'
+	}
+	return string(buffer[index:])
+}

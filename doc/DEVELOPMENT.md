@@ -18,7 +18,8 @@ Virtual LAN 的目标是提供类似联机大厅的 Windows 客户端：用户�
 
 ```mermaid
 flowchart LR
-    UI["桌面界面"] --> LOCAL["desktop.exe 本地服务"]
+    UI["Wails v2 + Vue 3 桌面窗口"] --> BIND["Wails Go Bindings"]
+    BIND --> LOCAL["desktop-service.exe 本地服务"]
     LOCAL --> CORE["client.exe 网络核心"]
     CORE --> TUN["Wintun + wireguard-go"]
     CORE --> DIRECT["UDP P2P 直连"]
@@ -34,7 +35,8 @@ flowchart LR
 
 | 组件 | 职责 | 是否承载大流量 |
 |---|---|---|
-| `desktop.exe` | 本地 UI、账号、好友、房间、启动网络核心、文件读写与传输状态 | 仅文件传输 |
+| `virtual-lan.exe` | Wails v2 Windows 窗口、Vue 3/TypeScript UI、托盘与 Go 服务绑定 | 否 |
+| `desktop-service.exe` | 账号、好友、房间、启动网络核心、文件读写与传输状态；迁移期作为 Wails sidecar | 仅文件传输 |
 | `client.exe` | 候选地址、STUN、打洞、WireGuard、Wintun、路径切换 | 是 |
 | `coordinator.exe` | 登录、房间状态、在线节点、候选地址和虚拟 IP 分配 | 否 |
 | `stun-server.exe` | 返回客户端 UDP Socket 的公网映射地址 | 否 |
@@ -92,7 +94,7 @@ flowchart LR
 | File | TCP，后续可换 QUIC | 文件分块、确认和断点续传 |
 | Voice | UDP | Opus 实时音频 |
 
-本地网页界面通过 `/api/events` WebSocket 接收消息和状态；文件字节由 `desktop.exe` 在虚拟 IP 上直接读写，操作系统再经 Wintun 和网络核心发送，不通过浏览器界面或协调服务器转发。
+Wails 窗口通过强类型 Go Binding 调用 loopback-only 本地服务，并由 Go 层把 `/api/events` WebSocket 转为 Wails 事件；Vue 不直接访问本机端口。文件字节由 `desktop-service.exe` 在虚拟 IP 上直接读写，操作系统再经 Wintun 和网络核心发送，不通过 WebView 界面或协调服务器转发。
 
 ### 聊天
 
@@ -154,6 +156,7 @@ flowchart LR
 
 - 添加或更新覆盖关键成功路径和失败路径的自动化测试。
 - 执行 `go test ./...`、`go vet ./...` 和前端脚本语法检查。
+- Wails 桌面变更还必须在 `cmd/wails-desktop` 执行独立 Go 测试/`go vet`、Vue TypeScript 生产构建和 Windows Wails 构建。
 - 需要发布时重新生成 Windows 客户端与服务端发布目录并进行进程冒烟测试。
 - 更新本文件的“开发进度记录”。
 - 明确列出仍未验证的真实网络场景，不用单元测试替代跨 NAT 实机测试。
@@ -292,3 +295,15 @@ flowchart LR
 - 验证：`go test ./...`、`go vet ./...`、`go build ./cmd/...`、前端脚本语法检查和 Windows 客户端/服务端发布构建通过；发布版桌面 HTTP 返回 200，首次引导和大厅资源存在，预检确认 `client.exe` 与 Wintun 完整，发布包 Wintun DLL 签名有效。
 - 待完成验证：当前仍缺少两台真实 Windows 设备对成员路径状态、连接提示、窄窗口布局、实际语音设备与跨 NAT 联机的联合验收；当前 `desktop.exe` 继续通过本地 HTTP 页面承载界面，尚未封装为独立 WebView2 窗口，也没有完成安装器、程序签名、自动更新、卸载和防火墙修复体验。
 - 下一步：进入 Windows 桌面产品化阶段，优先封装独立窗口并制作可签名安装包和首次启动权限流程，同时在两台真机上完成创建/加入房间与连接状态 UI 验收；永久不开发远程桌面、屏幕共享、键鼠/剪贴板控制或 RDP/VNC。
+
+### 2026-07-22：Wails v2 + Vue 3 + TypeScript 原生桌面壳第一阶段
+
+- 最终桌面技术栈固定为 Go + Wails v2.13.0 + Vue 3 + TypeScript，不采用 Flutter、Rust、EasyTier 或 `flutter_rust_bridge`；现有 Go NAT 穿透、Wintun、WireGuard、账号、聊天、文件和语音后端保持不变。
+- 新增真正的 Wails Windows 工程 `cmd/wails-desktop`，使用无边框 WebView2 窗口、自定义可拖动标题栏、最小化/最大化/关闭到托盘、托盘恢复/退出、动态深浅主题、圆角卡片和 960×640 最小响应式布局。
+- Vue 大厅实现首页、房间、好友、聊天、文件和设置/诊断六个页面，以及四步首次引导、创建/邀请码加入房间、连接/断开虚拟网络、好友申请/接受、加密消息历史与发送、需双方确认的文件选择/接受/暂停/继续/取消等主要交互。
+- Wails Go 层按 `RoomService`、`PeerService`、`DiscoveryService`、`TunnelService`、`FileTransferService`、`SettingsService` 和 `VoiceService` 建立强类型绑定。迁移期由受限 Gateway 启动同目录 `desktop-service.exe`，只允许 GET/POST `/api/`，并把本地 WebSocket 事件转换为 Wails 事件；Vue 不取得 sidecar 端口。
+- Sidecar 启动时带 `-no-browser` 和隐藏窗口，Wails 退出前先调用网络断开再终止 sidecar；发布包保持 `virtual-lan.exe`、`desktop-service.exe`、`client.exe` 与 `wintun.dll` 同目录。新增一键 Windows 构建脚本 `scripts/build-wails-windows.ps1`。
+- Wails Windows 清单要求管理员权限以继续支持 Wintun；当前关闭按钮只隐藏到系统托盘，托盘菜单可恢复窗口或安全退出。首次正式签名以前 Windows 仍会显示未知发布者提示。
+- 验证：Gateway 成功代理、非法方法/非 API/路径穿越拒绝、取消等待和强类型服务端点测试通过；Wails 模块 `go test ./...`、`go vet ./...`、Vue `vue-tsc`/Vite 生产构建和 Wails Windows/amd64 构建通过。实际启动 WebView2 窗口验证了自定义标题栏、四步引导、深色 Material 风格和后端错误提示；完整发布脚本生成四文件发布目录，Wintun 签名有效。
+- 待完成验证：Wails 主程序尚未代码签名，系统托盘仍需多 Windows 版本实机验证；房主邀请/移除成员和一对一语音控件尚未迁入 Vue 主窗口，兼容网页仍保留；需要两台真实 Windows 设备验证 Wails 窗口下创建/加入、P2P/中继状态、聊天、文件、麦克风授权和长时间托盘运行。当前 sidecar 与 Wails 仍是两个 Go 进程，后续才能在不改变行为的前提下提取为同进程服务。
+- 下一步：先迁移房主邀请/移除和完整语音 UI，补齐两台真机功能矩阵；随后制作 NSIS/MSIX 安装器、购买/配置代码签名证书，并把 sidecar 模块逐步提取为同进程 `RoomService`/`TunnelService` 等 Go 服务。永久不开发远程桌面、屏幕共享、键鼠/剪贴板控制或 RDP/VNC。

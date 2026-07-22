@@ -1,0 +1,115 @@
+export type Page = 'home' | 'room' | 'friends' | 'chat' | 'files' | 'settings'
+
+export interface UserView {
+  id: string
+  username: string
+  display_name: string
+  online: boolean
+}
+
+export interface FriendRequestView {
+  id: string
+  user: UserView
+}
+
+export interface RoomMemberView {
+  user: UserView
+  role: string
+  device_id: string
+}
+
+export interface RoomView {
+  id: string
+  name: string
+  owner_id: string
+  invite_code: string
+  members: RoomMemberView[]
+  unread_count: number
+}
+
+export interface Snapshot {
+  me: UserView
+  friends: UserView[]
+  incoming: FriendRequestView[]
+  outgoing: FriendRequestView[]
+  rooms: RoomView[]
+}
+
+export interface NetworkPeer {
+  node_id: string
+  name: string
+  virtual_ip: string
+  path: 'direct' | 'relay' | 'no_path'
+}
+
+export interface NetworkState {
+  status: 'stopped' | 'starting' | 'connected' | 'stopping' | 'error'
+  room_id?: string
+  room_name?: string
+  virtual_ip?: string
+  direct_peers: number
+  relay_available: boolean
+  peers: NetworkPeer[]
+  last_error?: string
+  logs: string[]
+}
+
+export interface PublicConfig {
+  coordinator_url: string
+  stun: string
+  relay: string
+  username: string
+  display_name: string
+  tun_name: string
+}
+
+export interface BootstrapState {
+  setup_required: boolean
+  config: PublicConfig
+  snapshot?: Snapshot
+  network: NetworkState
+  error?: string
+}
+
+export interface PreflightState {
+  runtime_ready: boolean
+  administrator: boolean
+  client_ready: boolean
+  wintun_ready: boolean
+  message: string
+}
+
+export interface ChatMessage {
+  id: string
+  room_id: string
+  sender: UserView
+  client_id: string
+  text: string
+  sequence: number
+  created_at: string
+  decryption_failed?: boolean
+}
+
+export interface ChatHistory {
+  messages: ChatMessage[]
+  latest_sequence: number
+  unread_count: number
+}
+
+export interface FileTransfer {
+  id: string
+  room_id: string
+  sender_id: string
+  recipient_id: string
+  file_name: string
+  size: number
+  status: string
+  transport_path?: string
+  local?: {
+    status: string
+    transferred_bytes: number
+    speed_bytes_per_second: number
+    eta_seconds: number
+    error?: string
+  }
+}
