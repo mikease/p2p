@@ -102,6 +102,35 @@
         <div class="content-header"><div><h3>房间成员</h3><p>在线成员将自动建立 P2P 连接</p></div><span id="directCount">0 条直连路径</span></div>
         <div id="memberGrid" class="member-grid"></div>
 
+        <section class="voice-panel">
+          <div class="voice-header">
+            <div><h3>一对一语音</h3><p>🔒 WebRTC Opus + DTLS-SRTP，经虚拟局域网自动选择 P2P 或加密中继</p></div>
+            <span id="voiceStatusLabel">空闲</span>
+          </div>
+          <div class="voice-body">
+            <div id="voiceIdle" class="voice-idle">
+              <select id="voiceRecipient" aria-label="选择通话成员"></select>
+              <button id="voiceCallButton" type="button">发起语音通话</button>
+              <small>点击呼叫后才会申请麦克风权限；对方仍需主动接听。</small>
+            </div>
+            <div id="voiceActive" class="voice-active hidden">
+              <div id="voiceAvatar" class="voice-avatar">V</div>
+              <div class="voice-copy"><strong id="voicePeerName">等待对方</strong><span id="voiceCallState">正在呼叫…</span><small id="voiceStats">虚拟局域网 · 等待媒体连接</small></div>
+              <div class="voice-actions">
+                <button id="voiceAcceptButton" class="accept hidden" type="button">接听</button>
+                <button id="voiceRejectButton" class="danger hidden" type="button">拒绝</button>
+                <button id="voiceMuteButton" class="hidden" type="button">静音</button>
+                <button id="voiceHangupButton" class="danger hidden" type="button">挂断</button>
+              </div>
+            </div>
+            <div class="voice-devices">
+              <label>麦克风<select id="voiceMicSelect" aria-label="麦克风设备"><option value="">系统默认</option></select></label>
+              <label>扬声器<select id="voiceSpeakerSelect" aria-label="扬声器设备"><option value="">系统默认</option></select></label>
+            </div>
+          </div>
+          <audio id="voiceRemoteAudio" autoplay></audio>
+        </section>
+
         <section class="file-panel">
           <div class="file-header">
             <div><h3>文件传输</h3><p>🔒 通过虚拟局域网点对点传输；接收方确认保存位置后才会下载</p></div>

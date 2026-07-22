@@ -11,6 +11,7 @@ type Event struct {
 	RoomID    string            `json:"room_id,omitempty"`
 	Message   *ChatMessageView  `json:"message,omitempty"`
 	Transfer  *FileTransferView `json:"transfer,omitempty"`
+	Voice     *VoiceSignalView  `json:"voice,omitempty"`
 	CreatedAt time.Time         `json:"created_at"`
 }
 

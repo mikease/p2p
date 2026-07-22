@@ -32,6 +32,8 @@ import (
 	"virtual-lan/client/chatcrypto"
 	"virtual-lan/client/device"
 	"virtual-lan/client/filetransfer"
+	"virtual-lan/client/voicecrypto"
+	"virtual-lan/control/protocol"
 	"virtual-lan/control/social"
 	"virtual-lan/control/ticket"
 )
@@ -243,6 +245,7 @@ func (d *Desktop) registerAPI(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/rooms/messages", d.listRoomMessages)
 	mux.HandleFunc("POST /api/rooms/message", d.sendRoomMessage)
 	mux.HandleFunc("POST /api/rooms/read", d.markRoomRead)
+	mux.HandleFunc("POST /api/voice/signal", d.relayVoiceSignal)
 	mux.HandleFunc("GET /api/files", d.listFiles)
 	mux.HandleFunc("POST /api/files/pick", d.pickFile)
 	mux.HandleFunc("POST /api/files/propose", d.proposeFile)
@@ -562,6 +565,60 @@ func (d *Desktop) markRoomRead(w http.ResponseWriter, r *http.Request) {
 	d.proxyJSON(w, r, http.MethodPost, "/v1/social/rooms/"+url.PathEscape(request.RoomID)+"/read", map[string]uint64{"sequence": request.Sequence})
 }
 
+func (d *Desktop) relayVoiceSignal(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		RoomID      string          `json:"room_id"`
+		RecipientID string          `json:"recipient_id"`
+		CallID      string          `json:"call_id"`
+		SignalID    string          `json:"signal_id"`
+		Kind        string          `json:"kind"`
+		Payload     json.RawMessage `json:"payload"`
+	}
+	if !decodeLocalJSON(w, r, &request) {
+		return
+	}
+	if request.RoomID == "" || request.RecipientID == "" || request.CallID == "" || request.SignalID == "" || !json.Valid(request.Payload) || len(request.Payload) == 0 || len(request.Payload) > protocol.MaxVoiceSignalBytes {
+		writeLocalError(w, http.StatusBadRequest, "语音信令请求无效")
+		return
+	}
+	snapshot, room, err := d.chatRoom(r.Context(), request.RoomID)
+	if err != nil {
+		writeLocalError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	recipientPublicKey := ""
+	for _, member := range room.Members {
+		if member.User.ID == request.RecipientID {
+			recipientPublicKey = member.DevicePublicKey
+			break
+		}
+	}
+	if recipientPublicKey == "" || request.RecipientID == snapshot.Me.ID {
+		writeLocalError(w, http.StatusBadRequest, "语音接收者不是当前房间成员或缺少设备密钥")
+		return
+	}
+	identity, err := device.LoadOrCreate(filepath.Join(d.configDir, "identity.json"))
+	if err != nil {
+		writeLocalError(w, http.StatusInternalServerError, "无法读取本机语音身份")
+		return
+	}
+	envelope, err := voicecrypto.Encrypt(identity.PrivateKey(), recipientPublicKey, request.RoomID, snapshot.Me.ID, request.RecipientID, request.CallID, request.SignalID, request.Kind, request.Payload)
+	if err != nil {
+		writeLocalError(w, http.StatusBadRequest, "语音信令无效")
+		return
+	}
+	var confirmation map[string]any
+	err = d.socialJSON(r.Context(), http.MethodPost, "/v1/social/rooms/"+url.PathEscape(request.RoomID)+"/voice-signals", map[string]any{
+		"recipient_id": request.RecipientID, "call_id": request.CallID, "signal_id": request.SignalID,
+		"kind": request.Kind, "envelope": envelope,
+	}, &confirmation)
+	if err != nil {
+		writeLocalError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeLocalJSON(w, http.StatusAccepted, confirmation)
+}
+
 func (d *Desktop) events(local *websocket.Conn) {
 	d.mu.Lock()
 	config := d.config
@@ -611,11 +668,38 @@ func (d *Desktop) events(local *websocket.Conn) {
 			public.AccessToken = ""
 			event.Transfer = public
 		}
+		if event.Voice != nil {
+			if err := d.decryptVoiceSignal(event.Voice); err != nil {
+				d.logger.Printf("drop invalid encrypted voice signal %s: %v", event.ID, err)
+				continue
+			}
+		}
 		_ = local.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		if err := websocket.JSON.Send(local, event); err != nil {
 			return
 		}
 	}
+}
+
+func (d *Desktop) decryptVoiceSignal(signal *social.VoiceSignalView) error {
+	if signal == nil || signal.Envelope == nil || signal.SenderDevicePublicKey == "" {
+		return voicecrypto.ErrInvalidEnvelope
+	}
+	d.mu.Lock()
+	recipientID := d.config.UserID
+	d.mu.Unlock()
+	identity, err := device.LoadOrCreate(filepath.Join(d.configDir, "identity.json"))
+	if err != nil {
+		return err
+	}
+	payload, err := voicecrypto.Decrypt(identity.PrivateKey(), signal.SenderDevicePublicKey, signal.RoomID, signal.Sender.ID, recipientID, signal.CallID, signal.ID, signal.Kind, *signal.Envelope)
+	if err != nil || !json.Valid(payload) {
+		return voicecrypto.ErrInvalidEnvelope
+	}
+	signal.Payload = append(json.RawMessage(nil), payload...)
+	signal.Envelope = nil
+	signal.SenderDevicePublicKey = ""
+	return nil
 }
 
 func (d *Desktop) chatRoom(ctx context.Context, roomID string) (social.Snapshot, social.RoomView, error) {

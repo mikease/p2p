@@ -43,6 +43,7 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/social/files", a.auth(a.listFileTransfers))
 	mux.HandleFunc("POST /v1/social/rooms/{roomID}/files", a.auth(a.proposeFile))
 	mux.HandleFunc("POST /v1/social/files/{transferID}/{action}", a.auth(a.updateFileTransfer))
+	mux.HandleFunc("POST /v1/social/rooms/{roomID}/voice-signals", a.auth(a.relayVoiceSignal))
 	mux.Handle("GET /v1/social/events", websocket.Handler(a.events))
 }
 
@@ -320,6 +321,31 @@ func (a *API) updateFileTransfer(w http.ResponseWriter, r *http.Request, actorID
 	writeJSON(w, http.StatusOK, transfer)
 }
 
+func (a *API) relayVoiceSignal(w http.ResponseWriter, r *http.Request, actorID string) {
+	var request struct {
+		RecipientID string                 `json:"recipient_id"`
+		CallID      string                 `json:"call_id"`
+		SignalID    string                 `json:"signal_id"`
+		Kind        string                 `json:"kind"`
+		Envelope    protocol.VoiceEnvelope `json:"envelope"`
+	}
+	if !decodeJSON(w, r, &request) {
+		return
+	}
+	signal, err := a.Store.RelayVoiceSignal(actorID, r.PathValue("roomID"), request.RecipientID, request.CallID, request.SignalID, request.Kind, request.Envelope)
+	if err != nil {
+		a.recordAudit(audit.Event{Action: "voice_signal", Outcome: "denied", ActorID: actorID, TargetID: request.RecipientID, RoomID: r.PathValue("roomID"), Remote: r.RemoteAddr, Detail: err.Error()})
+		writeError(w, err)
+		return
+	}
+	if a.Events != nil {
+		eventSignal := signal
+		a.Events.Publish([]string{request.RecipientID}, Event{ID: "evt_" + signal.ID, Type: "voice_signal", RoomID: signal.RoomID, Voice: &eventSignal, CreatedAt: signal.CreatedAt})
+	}
+	a.recordAudit(audit.Event{Action: "voice_signal", Outcome: "success", ActorID: actorID, TargetID: request.RecipientID, RoomID: signal.RoomID, Remote: r.RemoteAddr, Detail: signal.Kind})
+	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "signal_id": signal.ID})
+}
+
 func (a *API) events(connection *websocket.Conn) {
 	if a.Events == nil {
 		_ = connection.Close()
@@ -422,9 +448,9 @@ func writeError(w http.ResponseWriter, err error) {
 		status = http.StatusNotFound
 	case errors.Is(err, ErrRoomAccessDenied), errors.Is(err, ErrAccountDisabled):
 		status = http.StatusForbidden
-	case errors.Is(err, ErrMessageRateLimited):
+	case errors.Is(err, ErrMessageRateLimited), errors.Is(err, ErrVoiceSignalRateLimited):
 		status = http.StatusTooManyRequests
-	case errors.Is(err, ErrUsernameTaken), errors.Is(err, ErrDeviceRegistered), errors.Is(err, ErrAlreadyFriends), errors.Is(err, ErrRequestExists), errors.Is(err, ErrFriendRequired), errors.Is(err, ErrAlreadyRoomMember), errors.Is(err, ErrFileTransferConflict):
+	case errors.Is(err, ErrUsernameTaken), errors.Is(err, ErrDeviceRegistered), errors.Is(err, ErrAlreadyFriends), errors.Is(err, ErrRequestExists), errors.Is(err, ErrFriendRequired), errors.Is(err, ErrAlreadyRoomMember), errors.Is(err, ErrFileTransferConflict), errors.Is(err, ErrVoiceRecipientOffline):
 		status = http.StatusConflict
 	}
 	message := err.Error()

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"virtual-lan/control/protocol"
 )
@@ -78,6 +79,37 @@ func TestSocialLifecyclePersists(t *testing.T) {
 	}
 	if len(reloadedSnapshot.Friends) != 1 || len(reloadedSnapshot.Rooms) != 1 {
 		t.Fatalf("social state was not persisted: %#v", reloadedSnapshot)
+	}
+}
+
+func TestRelayVoiceSignalRequiresPresenceAndRateLimits(t *testing.T) {
+	store, _ := NewStore("")
+	now := time.Date(2026, 7, 22, 12, 0, 0, 0, time.UTC)
+	store.now = func() time.Time { return now }
+	alice, _ := store.Register(registerRequest("alice_voice_store", "Alice", "device-alice-voice-store", 82))
+	bob, _ := store.Register(registerRequest("bob_voice_store", "Bob", "device-bob-voice-store", 83))
+	aliceID, _ := store.Authenticate(alice.Token)
+	bobID, _ := store.Authenticate(bob.Token)
+	room, _ := store.CreateRoom(aliceID, "Voice Store Room")
+	_, _ = store.JoinRoom(bobID, room.InviteCode)
+	envelope := protocol.VoiceEnvelope{
+		Version: protocol.VoiceEncryptionVersion, Algorithm: protocol.VoiceEncryptionAlgorithm,
+		Nonce: base64.RawStdEncoding.EncodeToString(make([]byte, 12)), Ciphertext: base64.RawStdEncoding.EncodeToString(make([]byte, 17)),
+	}
+	now = now.Add(31 * time.Second)
+	_, _ = store.Authenticate(alice.Token)
+	if _, err := store.RelayVoiceSignal(aliceID, room.ID, bobID, "call_store_01", "signal_offline_01", "invite", envelope); !errors.Is(err, ErrVoiceRecipientOffline) {
+		t.Fatalf("offline recipient err=%v", err)
+	}
+	_, _ = store.Authenticate(bob.Token)
+	for index := 0; index < 30; index++ {
+		signalID := fmt.Sprintf("signal_rate_%02d", index)
+		if _, err := store.RelayVoiceSignal(aliceID, room.ID, bobID, "call_store_01", signalID, "invite", envelope); err != nil {
+			t.Fatalf("signal %d: %v", index, err)
+		}
+	}
+	if _, err := store.RelayVoiceSignal(aliceID, room.ID, bobID, "call_store_01", "signal_rate_30", "invite", envelope); !errors.Is(err, ErrVoiceSignalRateLimited) {
+		t.Fatalf("rate limit err=%v", err)
 	}
 }
 

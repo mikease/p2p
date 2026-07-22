@@ -23,23 +23,25 @@ import (
 )
 
 var (
-	ErrUnauthorized         = errors.New("unauthorized")
-	ErrAccountDisabled      = errors.New("account is disabled")
-	ErrInvalidInput         = errors.New("invalid input")
-	ErrUsernameTaken        = errors.New("username is already taken")
-	ErrDeviceRegistered     = errors.New("device is already registered")
-	ErrUserNotFound         = errors.New("user not found")
-	ErrRequestNotFound      = errors.New("friend request not found")
-	ErrAlreadyFriends       = errors.New("users are already friends")
-	ErrRequestExists        = errors.New("friend request already exists")
-	ErrRoomNotFound         = errors.New("room not found")
-	ErrRoomMemberMissing    = errors.New("room member not found")
-	ErrRoomAccessDenied     = errors.New("room access denied")
-	ErrFriendRequired       = errors.New("room invitations require an accepted friend")
-	ErrAlreadyRoomMember    = errors.New("user is already a room member")
-	ErrMessageRateLimited   = errors.New("message rate limit exceeded")
-	ErrFileTransferMissing  = errors.New("file transfer not found")
-	ErrFileTransferConflict = errors.New("file transfer state conflict")
+	ErrUnauthorized           = errors.New("unauthorized")
+	ErrAccountDisabled        = errors.New("account is disabled")
+	ErrInvalidInput           = errors.New("invalid input")
+	ErrUsernameTaken          = errors.New("username is already taken")
+	ErrDeviceRegistered       = errors.New("device is already registered")
+	ErrUserNotFound           = errors.New("user not found")
+	ErrRequestNotFound        = errors.New("friend request not found")
+	ErrAlreadyFriends         = errors.New("users are already friends")
+	ErrRequestExists          = errors.New("friend request already exists")
+	ErrRoomNotFound           = errors.New("room not found")
+	ErrRoomMemberMissing      = errors.New("room member not found")
+	ErrRoomAccessDenied       = errors.New("room access denied")
+	ErrFriendRequired         = errors.New("room invitations require an accepted friend")
+	ErrAlreadyRoomMember      = errors.New("user is already a room member")
+	ErrMessageRateLimited     = errors.New("message rate limit exceeded")
+	ErrFileTransferMissing    = errors.New("file transfer not found")
+	ErrFileTransferConflict   = errors.New("file transfer state conflict")
+	ErrVoiceRecipientOffline  = errors.New("voice call recipient is offline")
+	ErrVoiceSignalRateLimited = errors.New("voice signal rate limit exceeded")
 )
 
 var (
@@ -47,6 +49,7 @@ var (
 	clientIDPattern  = regexp.MustCompile(`^[A-Za-z0-9_-]{8,128}$`)
 	sha256Pattern    = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	fileTokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
+	voiceIDPattern   = regexp.MustCompile(`^[A-Za-z0-9_-]{8,128}$`)
 )
 
 const (
@@ -223,6 +226,19 @@ type FileProposal struct {
 	AccessToken  string `json:"access_token"`
 }
 
+type VoiceSignalView struct {
+	ID                    string                  `json:"id"`
+	CallID                string                  `json:"call_id"`
+	RoomID                string                  `json:"room_id"`
+	Kind                  string                  `json:"kind"`
+	Sender                UserView                `json:"sender"`
+	SenderDevicePublicKey string                  `json:"sender_device_public_key,omitempty"`
+	RecipientID           string                  `json:"recipient_id"`
+	Envelope              *protocol.VoiceEnvelope `json:"envelope,omitempty"`
+	Payload               json.RawMessage         `json:"payload,omitempty"`
+	CreatedAt             time.Time               `json:"created_at"`
+}
+
 type persistentState struct {
 	Users         map[string]*User          `json:"users"`
 	Usernames     map[string]string         `json:"usernames"`
@@ -235,16 +251,17 @@ type persistentState struct {
 }
 
 type Store struct {
-	mu           sync.Mutex
-	path         string
-	state        persistentState
-	lastSeen     map[string]time.Time
-	messageTimes map[string][]time.Time
-	now          func() time.Time
+	mu               sync.Mutex
+	path             string
+	state            persistentState
+	lastSeen         map[string]time.Time
+	messageTimes     map[string][]time.Time
+	voiceSignalTimes map[string][]time.Time
+	now              func() time.Time
 }
 
 func NewStore(path string) (*Store, error) {
-	s := &Store{path: path, lastSeen: make(map[string]time.Time), messageTimes: make(map[string][]time.Time), now: time.Now}
+	s := &Store{path: path, lastSeen: make(map[string]time.Time), messageTimes: make(map[string][]time.Time), voiceSignalTimes: make(map[string][]time.Time), now: time.Now}
 	s.state = emptyState()
 	if path == "" {
 		return s, nil
@@ -919,6 +936,83 @@ func (s *Store) MarkRoomRead(actorID, roomID string, sequence uint64) (ChatHisto
 		Messages: []ChatMessageView{}, LatestSequence: room.NextMessageSequence,
 		ReadSequence: room.ReadSequences[actorID], UnreadCount: s.unreadCountLocked(room, actorID),
 	}, nil
+}
+
+// RelayVoiceSignal authorizes and rate-limits an ephemeral, encrypted WebRTC
+// signaling message. It deliberately does not persist calls, SDP, or media.
+func (s *Store) RelayVoiceSignal(actorID, roomID, recipientID, callID, signalID, kind string, envelope protocol.VoiceEnvelope) (VoiceSignalView, error) {
+	if !voiceIDPattern.MatchString(callID) || !voiceIDPattern.MatchString(signalID) || !validVoiceKind(kind) || validateVoiceEnvelope(envelope) != nil || actorID == recipientID {
+		return VoiceSignalView{}, ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	actor := s.state.Users[actorID]
+	recipient := s.state.Users[recipientID]
+	room := s.state.Rooms[roomID]
+	if actor == nil || actor.Disabled {
+		return VoiceSignalView{}, ErrUnauthorized
+	}
+	if room == nil {
+		return VoiceSignalView{}, ErrRoomNotFound
+	}
+	if _, exists := room.Members[actorID]; !exists {
+		return VoiceSignalView{}, ErrRoomAccessDenied
+	}
+	if recipient == nil || recipient.Disabled {
+		return VoiceSignalView{}, ErrUserNotFound
+	}
+	if _, exists := room.Members[recipientID]; !exists {
+		return VoiceSignalView{}, ErrRoomAccessDenied
+	}
+	if actor.DevicePublicKey == "" || recipient.DevicePublicKey == "" {
+		return VoiceSignalView{}, ErrRoomAccessDenied
+	}
+	seen := s.lastSeen[recipientID]
+	// WebSocket presence refreshes every 20 seconds, so voice ringing uses a
+	// slightly wider window than the lobby badge to avoid a periodic false
+	// offline result between keepalives.
+	if seen.IsZero() || now.Sub(seen) >= 30*time.Second {
+		return VoiceSignalView{}, ErrVoiceRecipientOffline
+	}
+	cutoff := now.Add(-10 * time.Second)
+	times := s.voiceSignalTimes[actorID]
+	firstLive := 0
+	for firstLive < len(times) && times[firstLive].Before(cutoff) {
+		firstLive++
+	}
+	times = append([]time.Time(nil), times[firstLive:]...)
+	if len(times) >= 30 {
+		s.voiceSignalTimes[actorID] = times
+		return VoiceSignalView{}, ErrVoiceSignalRateLimited
+	}
+	s.voiceSignalTimes[actorID] = append(times, now)
+	return VoiceSignalView{
+		ID: signalID, CallID: callID, RoomID: roomID, Kind: kind,
+		Sender: s.userViewLocked(actorID, now), SenderDevicePublicKey: actor.DevicePublicKey,
+		RecipientID: recipientID, Envelope: &envelope, CreatedAt: now,
+	}, nil
+}
+
+func validVoiceKind(kind string) bool {
+	switch kind {
+	case "invite", "accept", "reject", "busy", "hangup":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateVoiceEnvelope(envelope protocol.VoiceEnvelope) error {
+	if envelope.Version != protocol.VoiceEncryptionVersion || envelope.Algorithm != protocol.VoiceEncryptionAlgorithm {
+		return ErrInvalidInput
+	}
+	nonce, nonceErr := base64.RawStdEncoding.DecodeString(envelope.Nonce)
+	ciphertext, ciphertextErr := base64.RawStdEncoding.DecodeString(envelope.Ciphertext)
+	if nonceErr != nil || len(nonce) != 12 || ciphertextErr != nil || len(ciphertext) <= 16 || len(ciphertext) > protocol.MaxVoiceSignalBytes+16 {
+		return ErrInvalidInput
+	}
+	return nil
 }
 
 func (s *Store) chatMessageViewLocked(message ChatMessage, now time.Time) ChatMessageView {

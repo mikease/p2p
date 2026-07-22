@@ -187,6 +187,77 @@ func TestDesktopSetupRejectsNonHTTPServer(t *testing.T) {
 	}
 }
 
+func TestTwoDesktopsExchangeEndToEndEncryptedVoiceSignal(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "social.json")
+	store, err := social.NewStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteMux := http.NewServeMux()
+	(&social.API{Store: store, Events: social.NewEventHub()}).Register(remoteMux)
+	remote := httptest.NewServer(remoteMux)
+	defer remote.Close()
+
+	aliceDesktop, _ := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
+	bobDesktop, _ := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
+	aliceMux := http.NewServeMux()
+	bobMux := http.NewServeMux()
+	aliceDesktop.registerAPI(aliceMux)
+	bobDesktop.registerAPI(bobMux)
+	alice := setupDesktopUser(t, aliceMux, remote.URL, "alice_voice_e2e", "Alice")
+	bob := setupDesktopUser(t, bobMux, remote.URL, "bob_voice_e2e", "Bob")
+
+	response := localJSONRequest(t, aliceMux, http.MethodPost, "/api/friends/request", map[string]string{"username": "bob_voice_e2e"})
+	var friendRequest social.FriendRequestView
+	if response.Code != http.StatusOK || json.NewDecoder(response.Body).Decode(&friendRequest) != nil {
+		t.Fatalf("friend request status=%d body=%s", response.Code, response.Body.String())
+	}
+	response = localJSONRequest(t, bobMux, http.MethodPost, "/api/friends/accept", map[string]string{"request_id": friendRequest.ID})
+	if response.Code != http.StatusOK {
+		t.Fatalf("friend accept status=%d body=%s", response.Code, response.Body.String())
+	}
+	response = localJSONRequest(t, aliceMux, http.MethodPost, "/api/rooms", map[string]string{"name": "Encrypted Voice Room"})
+	var room social.RoomView
+	if response.Code != http.StatusOK || json.NewDecoder(response.Body).Decode(&room) != nil {
+		t.Fatalf("room create status=%d body=%s", response.Code, response.Body.String())
+	}
+	response = localJSONRequest(t, aliceMux, http.MethodPost, "/api/rooms/invite", map[string]string{"room_id": room.ID, "user_id": bob.ID})
+	if response.Code != http.StatusOK {
+		t.Fatalf("room invite status=%d body=%s", response.Code, response.Body.String())
+	}
+
+	bobServer := httptest.NewServer(bobMux)
+	defer bobServer.Close()
+	eventConnection, err := websocket.Dial("ws"+strings.TrimPrefix(bobServer.URL, "http")+"/api/events", "", bobServer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eventConnection.Close()
+	time.Sleep(100 * time.Millisecond)
+	payload := map[string]any{"description": map[string]string{"type": "offer", "sdp": "secret-voice-sdp"}}
+	response = localJSONRequest(t, aliceMux, http.MethodPost, "/api/voice/signal", map[string]any{
+		"room_id": room.ID, "recipient_id": bob.ID, "call_id": "call_desktop_01", "signal_id": "signal_desktop_01", "kind": "invite", "payload": payload,
+	})
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("voice relay status=%d body=%s", response.Code, response.Body.String())
+	}
+	_ = eventConnection.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var event social.Event
+	if err := websocket.JSON.Receive(eventConnection, &event); err != nil {
+		t.Fatal(err)
+	}
+	if event.Type != "voice_signal" || event.Voice == nil || event.Voice.Sender.ID != alice.ID || event.Voice.RecipientID != bob.ID || event.Voice.Envelope != nil || event.Voice.SenderDevicePublicKey != "" || !bytes.Contains(event.Voice.Payload, []byte("secret-voice-sdp")) {
+		t.Fatalf("unexpected decrypted voice event: %#v", event)
+	}
+	serverState, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(serverState, []byte("secret-voice-sdp")) {
+		t.Fatal("coordinator persisted voice SDP plaintext")
+	}
+}
+
 func TestTwoDesktopsExchangeEndToEndEncryptedChat(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "social.json")
 	store, err := social.NewStore(statePath)

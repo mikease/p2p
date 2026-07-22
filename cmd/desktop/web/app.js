@@ -7,6 +7,11 @@ let eventRetryTimer = null;
 const chats = new Map();
 let fileTransfers = [];
 let filesLoading = false;
+const voice = {
+  status:'idle', callID:'', roomID:'', peerID:'', peerName:'', pendingPayload:null,
+  pc:null, localStream:null, remoteStream:null, muted:false, startedAt:0,
+  statsTimer:null, callTimer:null, disconnectTimer:null,
+};
 
 const $ = (id) => document.getElementById(id);
 const escapeHTML = (value = '') => String(value).replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
@@ -38,6 +43,7 @@ async function refresh() {
       return;
     }
     showApp();
+    validateVoiceNetwork();
     render();
   } catch (error) {
     toast(error.message, true);
@@ -111,10 +117,336 @@ function renderRoom(room) {
   $('memberGrid').innerHTML = room.members.map(member => `<div class="member-card"><div class="avatar">${escapeHTML(initials(member.user.display_name))}</div><div class="member-card-copy"><strong>${escapeHTML(member.user.display_name)} ${member.user.id === me.id ? '<small style="display:inline">(我)</small>' : ''}</strong><small>@${escapeHTML(member.user.username)}</small></div>${member.role === 'owner' ? '<span class="owner-crown" title="房主">◆</span>' : ''}<span class="status ${member.user.online ? 'online' : ''}">${member.user.online ? '在线' : '离线'}</span>${isOwner && member.user.id !== me.id ? `<button class="remove-member" data-remove-member="${escapeHTML(member.user.id)}" title="移出房间">移除</button>` : ''}</div>`).join('');
   document.querySelectorAll('[data-remove-member]').forEach(button => button.onclick = () => removeRoomMember(room.id, button.dataset.removeMember, button));
   $('copyInviteButton').onclick = async () => { await navigator.clipboard.writeText(room.invite_code); toast('邀请码已复制'); };
+  renderVoice(room);
   renderFiles(room);
   loadFiles();
   renderChat(room.id);
   loadChat(room.id);
+}
+
+function renderVoice(room) {
+  const me = appState.snapshot.me;
+  const networkReady = appState.network?.status === 'connected' && appState.network?.room_id === room.id && !!appState.network?.virtual_ip;
+  const recipients = room.members.filter(member => member.user.id !== me.id && member.user.online);
+  const select = $('voiceRecipient');
+  const previous = select.value;
+  select.innerHTML = recipients.length
+    ? recipients.map(member => `<option value="${escapeHTML(member.user.id)}">${escapeHTML(member.user.display_name)}</option>`).join('')
+    : '<option value="">没有在线成员</option>';
+  if (recipients.some(member => member.user.id === previous)) select.value = previous;
+  $('voiceCallButton').disabled = voice.status !== 'idle' || !networkReady || !recipients.length || !window.RTCPeerConnection || !navigator.mediaDevices?.getUserMedia;
+  $('voiceIdle').classList.toggle('hidden', voice.status !== 'idle');
+  $('voiceActive').classList.toggle('hidden', voice.status === 'idle');
+  $('voiceStatusLabel').textContent = voice.status === 'idle' ? '空闲' : voice.status === 'connected' ? '通话中' : voice.status === 'incoming' ? '来电' : '正在连接';
+  if (voice.status === 'idle') return;
+  $('voiceAvatar').textContent = initials(voice.peerName);
+  $('voiceAvatar').classList.toggle('speaking', false);
+  $('voicePeerName').textContent = voice.peerName || '房间成员';
+  const stateText = {
+    outgoing:'等待对方接听…', incoming:'邀请你进行语音通话',
+    connecting:'正在建立加密音频…', connected:voiceDuration(),
+  };
+  $('voiceCallState').textContent = stateText[voice.status] || '正在结束…';
+  $('voiceAcceptButton').classList.toggle('hidden', voice.status !== 'incoming');
+  $('voiceRejectButton').classList.toggle('hidden', voice.status !== 'incoming');
+  $('voiceMuteButton').classList.toggle('hidden', !['connecting','connected'].includes(voice.status));
+  $('voiceHangupButton').classList.toggle('hidden', voice.status === 'incoming');
+  $('voiceMuteButton').textContent = voice.muted ? '取消静音' : '静音';
+}
+
+function voiceDuration() {
+  if (!voice.startedAt) return '通话已连接';
+  const seconds = Math.max(0, Math.floor((Date.now() - voice.startedAt) / 1000));
+  return `通话中 ${String(Math.floor(seconds / 60)).padStart(2,'0')}:${String(seconds % 60).padStart(2,'0')}`;
+}
+
+function validateVoiceNetwork() {
+  if (voice.status === 'idle' || !appState) return;
+  const network = appState.network || {};
+  if (network.status !== 'connected' || network.room_id !== voice.roomID || !network.virtual_ip) {
+    finishVoiceCall('虚拟局域网已断开，语音通话结束', false);
+  }
+}
+
+async function refreshAudioDevices() {
+  if (!navigator.mediaDevices?.enumerateDevices) return;
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  const update = (id, kind, fallback) => {
+    const select = $(id);
+    const chosen = localStorage.getItem(id) || select.value;
+    const matches = devices.filter(device => device.kind === kind);
+    select.innerHTML = `<option value="">${fallback}</option>` + matches.map((device, index) => `<option value="${escapeHTML(device.deviceId)}">${escapeHTML(device.label || `${fallback} ${index + 1}`)}</option>`).join('');
+    if (matches.some(device => device.deviceId === chosen)) select.value = chosen;
+  };
+  update('voiceMicSelect', 'audioinput', '系统默认麦克风');
+  update('voiceSpeakerSelect', 'audiooutput', '系统默认扬声器');
+  await applySpeakerDevice();
+}
+
+async function acquireVoiceStream() {
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error('当前浏览器不支持麦克风采集');
+  const deviceID = $('voiceMicSelect').value;
+  const stream = await navigator.mediaDevices.getUserMedia({video:false,audio:{
+    deviceId:deviceID ? {exact:deviceID} : undefined,
+    channelCount:1, echoCancellation:true, noiseSuppression:true, autoGainControl:true,
+  }});
+  await refreshAudioDevices();
+  return stream;
+}
+
+function createVoicePeer() {
+  const pc = new RTCPeerConnection({iceServers:[], bundlePolicy:'max-bundle', rtcpMuxPolicy:'require'});
+  for (const track of voice.localStream.getAudioTracks()) pc.addTrack(track, voice.localStream);
+  pc.ontrack = event => {
+    voice.remoteStream = event.streams[0] || new MediaStream([event.track]);
+    $('voiceRemoteAudio').srcObject = voice.remoteStream;
+    $('voiceRemoteAudio').play().catch(() => {});
+  };
+  pc.onconnectionstatechange = () => {
+    if (pc !== voice.pc) return;
+    if (pc.connectionState === 'connected') {
+      clearTimeout(voice.callTimer);
+      clearTimeout(voice.disconnectTimer);
+      voice.status = 'connected';
+      voice.startedAt ||= Date.now();
+      startVoiceStats();
+      const room = appState?.snapshot?.rooms.find(item => item.id === selectedRoomID);
+      if (room) renderVoice(room);
+    } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+      finishVoiceCall('语音媒体连接已断开', false);
+    } else if (pc.connectionState === 'disconnected') {
+      clearTimeout(voice.disconnectTimer);
+      voice.disconnectTimer = setTimeout(() => finishVoiceCall('语音网络超时，通话已结束', false), 10000);
+    }
+  };
+  return pc;
+}
+
+function waitForIceGathering(pc) {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => { cleanup(); reject(new Error('无法在虚拟网卡上收集语音地址')); }, 7000);
+    const changed = () => { if (pc.iceGatheringState === 'complete') { cleanup(); resolve(); } };
+    const cleanup = () => { clearTimeout(timeout); pc.removeEventListener('icegatheringstatechange', changed); };
+    pc.addEventListener('icegatheringstatechange', changed);
+  });
+}
+
+function virtualLANDescription(description) {
+  const virtualIP = appState?.network?.virtual_ip;
+  if (!virtualIP || !/^10\.231\.\d{1,3}\.\d{1,3}$/.test(virtualIP)) throw new Error('虚拟网卡地址尚未就绪');
+  const seen = new Set();
+  let candidateCount = 0;
+  const lines = [];
+  for (const line of description.sdp.split(/\r?\n/)) {
+    if (!line.startsWith('a=candidate:')) { lines.push(line); continue; }
+    const parts = line.split(/\s+/);
+    const typeIndex = parts.indexOf('typ');
+    if (parts.length < 8 || parts[2].toLowerCase() !== 'udp' || typeIndex < 0 || parts[typeIndex + 1] !== 'host') continue;
+    const key = `${parts[1]}:${parts[2]}:${parts[5]}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    parts[4] = virtualIP;
+    candidateCount++;
+    lines.push(parts.join(' '));
+  }
+  if (!candidateCount) throw new Error('浏览器没有提供可用于虚拟网卡的 UDP 语音端口');
+  return {type:description.type, sdp:lines.join('\r\n')};
+}
+
+function newVoiceID(prefix) {
+  const random = crypto.randomUUID ? crypto.randomUUID().replaceAll('-','') : `${Date.now()}${Math.random().toString(36).slice(2)}`;
+  return `${prefix}_${random}`;
+}
+
+async function sendVoiceSignal(kind, payload) {
+  return api('/api/voice/signal', {method:'POST',body:JSON.stringify({
+    room_id:voice.roomID, recipient_id:voice.peerID, call_id:voice.callID,
+    signal_id:newVoiceID('voice'), kind, payload,
+  })});
+}
+
+async function startVoiceCall() {
+  if (voice.status !== 'idle') return;
+  const room = appState?.snapshot?.rooms.find(item => item.id === selectedRoomID);
+  const member = room?.members.find(item => item.user.id === $('voiceRecipient').value);
+  if (!room || !member) return;
+  if (!window.confirm(`呼叫 ${member.user.display_name}？\n\n继续后浏览器会请求麦克风权限，音频不会发送给协调服务器。`)) return;
+  Object.assign(voice, {status:'connecting',callID:newVoiceID('call'),roomID:room.id,peerID:member.user.id,peerName:member.user.display_name,pendingPayload:null,muted:false,startedAt:0});
+  const callID = voice.callID;
+  renderVoice(room);
+  try {
+    const stream = await acquireVoiceStream();
+    if (voice.callID !== callID) { stream.getTracks().forEach(track => track.stop()); return; }
+    voice.localStream = stream;
+    voice.pc = createVoicePeer();
+    await voice.pc.setLocalDescription(await voice.pc.createOffer({offerToReceiveAudio:true}));
+    await waitForIceGathering(voice.pc);
+    if (voice.callID !== callID) return;
+    const description = virtualLANDescription(voice.pc.localDescription);
+    voice.status = 'outgoing';
+    renderVoice(room);
+    await sendVoiceSignal('invite', {description});
+    voice.callTimer = setTimeout(() => finishVoiceCall('对方暂未接听', true), 30000);
+  } catch (error) {
+    finishVoiceCall(error.name === 'NotAllowedError' ? '未获得麦克风权限' : error.message, false);
+  }
+}
+
+async function acceptVoiceCall() {
+  if (voice.status !== 'incoming' || !voice.pendingPayload?.description) return;
+  voice.status = 'connecting';
+  const callID = voice.callID;
+  const room = appState?.snapshot?.rooms.find(item => item.id === selectedRoomID);
+  if (room) renderVoice(room);
+  try {
+    const stream = await acquireVoiceStream();
+    if (voice.callID !== callID) { stream.getTracks().forEach(track => track.stop()); return; }
+    voice.localStream = stream;
+    voice.pc = createVoicePeer();
+    await voice.pc.setRemoteDescription(voice.pendingPayload.description);
+    await voice.pc.setLocalDescription(await voice.pc.createAnswer());
+    await waitForIceGathering(voice.pc);
+    if (voice.callID !== callID) return;
+    const description = virtualLANDescription(voice.pc.localDescription);
+    voice.pendingPayload = null;
+    await sendVoiceSignal('accept', {description});
+    voice.callTimer = setTimeout(() => {
+      if (voice.status !== 'connected') finishVoiceCall('语音连接超时', true);
+    }, 20000);
+  } catch (error) {
+    try { await sendVoiceSignal('reject', {reason:'media_error'}); } catch (_) {}
+    finishVoiceCall(error.name === 'NotAllowedError' ? '未获得麦克风权限，已拒绝来电' : error.message, false);
+  }
+}
+
+async function rejectVoiceCall() {
+  if (voice.status !== 'incoming') return;
+  try { await sendVoiceSignal('reject', {reason:'declined'}); } catch (_) {}
+  finishVoiceCall('已拒绝语音通话', false);
+}
+
+async function handleVoiceSignal(signal) {
+  if (!signal?.call_id || !signal?.sender?.id || !signal?.payload) return;
+  if (signal.kind === 'invite') {
+    const room = appState?.snapshot?.rooms.find(item => item.id === signal.room_id);
+    const member = room?.members.find(item => item.user.id === signal.sender.id);
+    if (!room || !member || appState.network?.status !== 'connected' || appState.network?.room_id !== room.id) return;
+    if (voice.status !== 'idle') {
+      const old = {...voice};
+      Object.assign(voice, {callID:signal.call_id,roomID:signal.room_id,peerID:signal.sender.id});
+      try { await sendVoiceSignal('busy', {reason:'busy'}); } catch (_) {}
+      Object.assign(voice, old);
+      return;
+    }
+    Object.assign(voice, {status:'incoming',callID:signal.call_id,roomID:signal.room_id,peerID:signal.sender.id,peerName:signal.sender.display_name,pendingPayload:signal.payload,muted:false,startedAt:0});
+    selectedRoomID = signal.room_id;
+    localStorage.setItem('selectedRoomID', selectedRoomID);
+    voice.callTimer = setTimeout(() => rejectVoiceCall(), 30000);
+    render();
+    return;
+  }
+  if (signal.call_id !== voice.callID || signal.sender.id !== voice.peerID) return;
+  if (signal.kind === 'accept' && voice.status === 'outgoing' && signal.payload.description) {
+    clearTimeout(voice.callTimer);
+    voice.status = 'connecting';
+    try { await voice.pc.setRemoteDescription(signal.payload.description); }
+    catch (error) { finishVoiceCall(`无法建立语音连接：${error.message}`, false); }
+  } else if (signal.kind === 'reject') {
+    finishVoiceCall('对方拒绝了语音通话', false);
+  } else if (signal.kind === 'busy') {
+    finishVoiceCall('对方正在通话中', false);
+  } else if (signal.kind === 'hangup') {
+    finishVoiceCall('对方已挂断', false);
+  }
+}
+
+async function hangupVoiceCall() {
+  if (voice.status === 'idle') return;
+  try { await sendVoiceSignal('hangup', {reason:'user_hangup'}); } catch (_) {}
+  finishVoiceCall('通话已结束', false);
+}
+
+function finishVoiceCall(message, notifyPeer) {
+  if (voice.status === 'idle') return;
+  if (notifyPeer && voice.peerID && voice.callID) sendVoiceSignal('hangup', {reason:'timeout'}).catch(() => {});
+  const pc = voice.pc;
+  voice.status = 'ending';
+  voice.pc = null;
+  clearTimeout(voice.callTimer);
+  clearTimeout(voice.disconnectTimer);
+  clearInterval(voice.statsTimer);
+  pc?.close();
+  voice.localStream?.getTracks().forEach(track => track.stop());
+  voice.remoteStream?.getTracks().forEach(track => track.stop());
+  $('voiceRemoteAudio').srcObject = null;
+  Object.assign(voice, {status:'idle',callID:'',roomID:'',peerID:'',peerName:'',pendingPayload:null,pc:null,localStream:null,remoteStream:null,muted:false,startedAt:0,statsTimer:null,callTimer:null,disconnectTimer:null});
+  $('voiceStats').textContent = '虚拟局域网 · 等待媒体连接';
+  $('voiceAvatar').classList.remove('speaking');
+  if (message) toast(message);
+  const room = appState?.snapshot?.rooms.find(item => item.id === selectedRoomID);
+  if (room) renderVoice(room);
+}
+
+function startVoiceStats() {
+  clearInterval(voice.statsTimer);
+  voice.statsTimer = setInterval(updateVoiceStats, 1000);
+  updateVoiceStats();
+}
+
+async function updateVoiceStats() {
+  if (!voice.pc || voice.status !== 'connected') return;
+  try {
+    const reports = await voice.pc.getStats();
+    let inbound = null, pair = null;
+    reports.forEach(report => {
+      if (report.type === 'inbound-rtp' && report.kind === 'audio') inbound = report;
+      if (report.type === 'candidate-pair' && report.state === 'succeeded' && (report.selected || report.nominated)) pair = report;
+    });
+    const parts = ['虚拟局域网'];
+    if (pair?.currentRoundTripTime != null) parts.push(`延迟 ${Math.round(pair.currentRoundTripTime * 1000)} ms`);
+    if (inbound) {
+      const total = (inbound.packetsReceived || 0) + (inbound.packetsLost || 0);
+      if (total) parts.push(`丢包 ${Math.max(0, inbound.packetsLost || 0)} (${(Math.max(0, inbound.packetsLost || 0) / total * 100).toFixed(1)}%)`);
+      if (inbound.jitter != null) parts.push(`抖动 ${Math.round(inbound.jitter * 1000)} ms`);
+      $('voiceAvatar').classList.toggle('speaking', (inbound.audioLevel || 0) > 0.02);
+    }
+    $('voiceStats').textContent = parts.join(' · ');
+    $('voiceCallState').textContent = voiceDuration();
+  } catch (_) {}
+}
+
+function toggleVoiceMute() {
+  voice.muted = !voice.muted;
+  voice.localStream?.getAudioTracks().forEach(track => { track.enabled = !voice.muted; });
+  const room = appState?.snapshot?.rooms.find(item => item.id === selectedRoomID);
+  if (room) renderVoice(room);
+}
+
+async function changeMicrophone() {
+  localStorage.setItem('voiceMicSelect', $('voiceMicSelect').value);
+  if (!voice.localStream || !voice.pc) return;
+  try {
+    const stream = await acquireVoiceStream();
+    const track = stream.getAudioTracks()[0];
+    const sender = voice.pc.getSenders().find(item => item.track?.kind === 'audio');
+    await sender?.replaceTrack(track);
+    voice.localStream.getTracks().forEach(item => item.stop());
+    voice.localStream = stream;
+    track.enabled = !voice.muted;
+  } catch (error) { toast(`切换麦克风失败：${error.message}`, true); }
+}
+
+async function applySpeakerDevice() {
+  const audio = $('voiceRemoteAudio');
+  const deviceID = $('voiceSpeakerSelect').value;
+  localStorage.setItem('voiceSpeakerSelect', deviceID);
+  if (typeof audio.setSinkId !== 'function') {
+    $('voiceSpeakerSelect').disabled = true;
+    return;
+  }
+  try { await audio.setSinkId(deviceID); }
+  catch (error) { toast(`切换扬声器失败：${error.message}`, true); }
 }
 
 function chatState(roomID) {
@@ -202,6 +534,10 @@ function connectEvents() {
     try { payload = JSON.parse(event.data); } catch (_) { return; }
     if ((payload.type === 'file_offer' || payload.type === 'file_status') && payload.transfer) {
       loadFiles(true);
+      return;
+    }
+    if (payload.type === 'voice_signal' && payload.voice) {
+      handleVoiceSignal(payload.voice);
       return;
     }
     if (payload.type !== 'chat_message' || !payload.room_id || !payload.message) return;
@@ -350,6 +686,7 @@ function closeEvents() {
     eventSocket.close();
     eventSocket = null;
   }
+  if (voice.status !== 'idle') finishVoiceCall('登录状态已结束，语音通话已关闭', false);
 }
 
 function renderFriends(snapshot) {
@@ -383,6 +720,7 @@ async function connectNetwork(roomID) {
 }
 
 async function disconnectNetwork() {
+  if (voice.status !== 'idle') await hangupVoiceCall();
   try { await api('/api/network/disconnect', {method:'POST', body:'{}'}); toast('正在安全断开'); await refresh(); }
   catch (error) { toast(error.message, true); }
 }
@@ -502,6 +840,15 @@ async function requestFriend(username) {
 $('friendSearchButton').onclick = searchFriends;
 $('friendSearchInput').addEventListener('keydown', event => { if (event.key === 'Enter') searchFriends(); });
 $('fileSendButton').onclick = chooseAndSendFile;
+$('voiceCallButton').onclick = startVoiceCall;
+$('voiceAcceptButton').onclick = acceptVoiceCall;
+$('voiceRejectButton').onclick = rejectVoiceCall;
+$('voiceMuteButton').onclick = toggleVoiceMute;
+$('voiceHangupButton').onclick = hangupVoiceCall;
+$('voiceMicSelect').onchange = changeMicrophone;
+$('voiceSpeakerSelect').onchange = applySpeakerDevice;
+navigator.mediaDevices?.addEventListener?.('devicechange', () => refreshAudioDevices().catch(() => {}));
+refreshAudioDevices().catch(() => {});
 
 refresh();
 pollTimer = setInterval(refresh, 2000);

@@ -2,14 +2,18 @@ package social
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"golang.org/x/net/websocket"
+	"virtual-lan/control/protocol"
 	"virtual-lan/control/ticket"
 )
 
@@ -45,6 +49,57 @@ func TestSocialAPIRegistrationAndAuthenticatedSnapshot(t *testing.T) {
 	}
 	if snapshot.Me.Username != "alice" || snapshot.Rooms == nil || snapshot.Friends == nil {
 		t.Fatalf("unexpected snapshot: %#v", snapshot)
+	}
+}
+
+func TestSocialAPIRelaysEncryptedVoiceSignalWithoutPersistence(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "social.json")
+	store, err := NewStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice, _ := store.Register(registerRequest("alice_voice", "Alice", "device-alice-voice", 80))
+	bob, _ := store.Register(registerRequest("bob_voice", "Bob", "device-bob-voice", 81))
+	aliceID, _ := store.Authenticate(alice.Token)
+	bobID, _ := store.Authenticate(bob.Token)
+	room, _ := store.CreateRoom(aliceID, "Voice Room")
+	_, _ = store.JoinRoom(bobID, room.InviteCode)
+	// The recipient must have a recent authenticated presence before ringing.
+	_, _ = store.Authenticate(bob.Token)
+	hub := NewEventHub()
+	events, cancel := hub.Subscribe(bobID)
+	defer cancel()
+	mux := http.NewServeMux()
+	(&API{Store: store, Events: hub}).Register(mux)
+	envelope := protocol.VoiceEnvelope{
+		Version: protocol.VoiceEncryptionVersion, Algorithm: protocol.VoiceEncryptionAlgorithm,
+		Nonce:      base64.RawStdEncoding.EncodeToString(make([]byte, 12)),
+		Ciphertext: base64.RawStdEncoding.EncodeToString(make([]byte, 17)),
+	}
+	body, _ := json.Marshal(map[string]any{
+		"recipient_id": bobID, "call_id": "call_test_01", "signal_id": "signal_test_01", "kind": "invite", "envelope": envelope,
+	})
+	request := httptest.NewRequest(http.MethodPost, "/v1/social/rooms/"+room.ID+"/voice-signals", bytes.NewReader(body))
+	request.Header.Set("Authorization", "Bearer "+alice.Token)
+	response := httptest.NewRecorder()
+	mux.ServeHTTP(response, request)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("voice signal status=%d body=%s", response.Code, response.Body.String())
+	}
+	select {
+	case event := <-events:
+		if event.Type != "voice_signal" || event.Voice == nil || event.Voice.Sender.ID != aliceID || event.Voice.RecipientID != bobID || event.Voice.Envelope == nil {
+			t.Fatalf("unexpected voice event: %#v", event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("voice signal was not published")
+	}
+	state, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(state, []byte("signal_test_01")) || bytes.Contains(state, []byte(envelope.Ciphertext)) {
+		t.Fatal("ephemeral voice signal was persisted")
 	}
 }
 
