@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"os/exec"
 	"runtime"
 )
@@ -16,4 +17,12 @@ func openBrowser(target string) error {
 		return exec.Command("open", target).Start()
 	}
 	return exec.Command("xdg-open", target).Start()
+}
+
+func chooseSourceFile() (string, error) {
+	return "", errors.New("native file selection is only implemented on Windows")
+}
+
+func chooseDestinationFile(string) (string, error) {
+	return "", errors.New("native file selection is only implemented on Windows")
 }

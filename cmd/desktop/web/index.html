@@ -102,6 +102,14 @@
         <div class="content-header"><div><h3>房间成员</h3><p>在线成员将自动建立 P2P 连接</p></div><span id="directCount">0 条直连路径</span></div>
         <div id="memberGrid" class="member-grid"></div>
 
+        <section class="file-panel">
+          <div class="file-header">
+            <div><h3>文件传输</h3><p>🔒 通过虚拟局域网点对点传输；接收方确认保存位置后才会下载</p></div>
+            <div class="file-send"><select id="fileRecipient" aria-label="选择文件接收者"></select><button id="fileSendButton" type="button">选择文件并发送</button></div>
+          </div>
+          <div id="fileTransfers" class="file-transfers"><div class="file-empty">还没有文件传输</div></div>
+        </section>
+
         <section class="chat-panel">
           <div class="chat-header"><div><h3>房间聊天</h3><p>🔒 端到端加密；服务器只保存密文，本机历史也会加密</p></div><span id="chatConnection">正在连接实时事件…</span></div>
           <div id="chatMessages" class="chat-messages"><div class="chat-empty">还没有消息，打个招呼吧</div></div>

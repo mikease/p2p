@@ -23,31 +23,37 @@ import (
 )
 
 var (
-	ErrUnauthorized       = errors.New("unauthorized")
-	ErrAccountDisabled    = errors.New("account is disabled")
-	ErrInvalidInput       = errors.New("invalid input")
-	ErrUsernameTaken      = errors.New("username is already taken")
-	ErrDeviceRegistered   = errors.New("device is already registered")
-	ErrUserNotFound       = errors.New("user not found")
-	ErrRequestNotFound    = errors.New("friend request not found")
-	ErrAlreadyFriends     = errors.New("users are already friends")
-	ErrRequestExists      = errors.New("friend request already exists")
-	ErrRoomNotFound       = errors.New("room not found")
-	ErrRoomMemberMissing  = errors.New("room member not found")
-	ErrRoomAccessDenied   = errors.New("room access denied")
-	ErrFriendRequired     = errors.New("room invitations require an accepted friend")
-	ErrAlreadyRoomMember  = errors.New("user is already a room member")
-	ErrMessageRateLimited = errors.New("message rate limit exceeded")
+	ErrUnauthorized         = errors.New("unauthorized")
+	ErrAccountDisabled      = errors.New("account is disabled")
+	ErrInvalidInput         = errors.New("invalid input")
+	ErrUsernameTaken        = errors.New("username is already taken")
+	ErrDeviceRegistered     = errors.New("device is already registered")
+	ErrUserNotFound         = errors.New("user not found")
+	ErrRequestNotFound      = errors.New("friend request not found")
+	ErrAlreadyFriends       = errors.New("users are already friends")
+	ErrRequestExists        = errors.New("friend request already exists")
+	ErrRoomNotFound         = errors.New("room not found")
+	ErrRoomMemberMissing    = errors.New("room member not found")
+	ErrRoomAccessDenied     = errors.New("room access denied")
+	ErrFriendRequired       = errors.New("room invitations require an accepted friend")
+	ErrAlreadyRoomMember    = errors.New("user is already a room member")
+	ErrMessageRateLimited   = errors.New("message rate limit exceeded")
+	ErrFileTransferMissing  = errors.New("file transfer not found")
+	ErrFileTransferConflict = errors.New("file transfer state conflict")
 )
 
 var (
-	usernamePattern = regexp.MustCompile(`^[a-z0-9_]{3,24}$`)
-	clientIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{8,128}$`)
+	usernamePattern  = regexp.MustCompile(`^[a-z0-9_]{3,24}$`)
+	clientIDPattern  = regexp.MustCompile(`^[A-Za-z0-9_-]{8,128}$`)
+	sha256Pattern    = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	fileTokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 )
 
 const (
 	maxRoomMessages = 1000
 	maxMessageBytes = 2000
+	FileChunkSize   = 1 << 20
+	MaxFileSize     = 4 << 30
 )
 
 type User struct {
@@ -145,6 +151,7 @@ type ChatHistory struct {
 type RoomMemberView struct {
 	User            UserView  `json:"user"`
 	Role            string    `json:"role"`
+	DeviceID        string    `json:"device_id"`
 	DevicePublicKey string    `json:"device_public_key"`
 	JoinedAt        time.Time `json:"joined_at"`
 }
@@ -168,14 +175,62 @@ type Snapshot struct {
 	Rooms    []RoomView          `json:"rooms"`
 }
 
+type FileTransfer struct {
+	ID           string    `json:"id"`
+	RoomID       string    `json:"room_id"`
+	SenderID     string    `json:"sender_id"`
+	RecipientID  string    `json:"recipient_id"`
+	SenderNodeID string    `json:"sender_node_id"`
+	FileName     string    `json:"file_name"`
+	Size         int64     `json:"size"`
+	SHA256       string    `json:"sha256"`
+	ChunkSize    int64     `json:"chunk_size"`
+	TotalChunks  int       `json:"total_chunks"`
+	SenderPort   int       `json:"sender_port"`
+	AccessToken  string    `json:"access_token"`
+	Status       string    `json:"status"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+type FileTransferView struct {
+	ID           string    `json:"id"`
+	RoomID       string    `json:"room_id"`
+	Sender       UserView  `json:"sender"`
+	Recipient    UserView  `json:"recipient"`
+	SenderNodeID string    `json:"sender_node_id"`
+	FileName     string    `json:"file_name"`
+	Size         int64     `json:"size"`
+	SHA256       string    `json:"sha256"`
+	ChunkSize    int64     `json:"chunk_size"`
+	TotalChunks  int       `json:"total_chunks"`
+	SenderPort   int       `json:"sender_port"`
+	AccessToken  string    `json:"access_token"`
+	Status       string    `json:"status"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+type FileProposal struct {
+	RecipientID  string `json:"recipient_id"`
+	SenderNodeID string `json:"sender_node_id"`
+	FileName     string `json:"file_name"`
+	Size         int64  `json:"size"`
+	SHA256       string `json:"sha256"`
+	ChunkSize    int64  `json:"chunk_size"`
+	SenderPort   int    `json:"sender_port"`
+	AccessToken  string `json:"access_token"`
+}
+
 type persistentState struct {
-	Users       map[string]*User          `json:"users"`
-	Usernames   map[string]string         `json:"usernames"`
-	Sessions    map[string]string         `json:"sessions"`
-	Friendships map[string]Friendship     `json:"friendships"`
-	Requests    map[string]*FriendRequest `json:"requests"`
-	Rooms       map[string]*Room          `json:"rooms"`
-	Invites     map[string]string         `json:"invites"`
+	Users         map[string]*User          `json:"users"`
+	Usernames     map[string]string         `json:"usernames"`
+	Sessions      map[string]string         `json:"sessions"`
+	Friendships   map[string]Friendship     `json:"friendships"`
+	Requests      map[string]*FriendRequest `json:"requests"`
+	Rooms         map[string]*Room          `json:"rooms"`
+	Invites       map[string]string         `json:"invites"`
+	FileTransfers map[string]*FileTransfer  `json:"file_transfers,omitempty"`
 }
 
 type Store struct {
@@ -212,7 +267,8 @@ func emptyState() persistentState {
 		Users: make(map[string]*User), Usernames: make(map[string]string),
 		Sessions: make(map[string]string), Friendships: make(map[string]Friendship),
 		Requests: make(map[string]*FriendRequest), Rooms: make(map[string]*Room),
-		Invites: make(map[string]string),
+		Invites:       make(map[string]string),
+		FileTransfers: make(map[string]*FileTransfer),
 	}
 }
 
@@ -237,6 +293,9 @@ func (s *Store) normalize() {
 	}
 	if s.state.Invites == nil {
 		s.state.Invites = make(map[string]string)
+	}
+	if s.state.FileTransfers == nil {
+		s.state.FileTransfers = make(map[string]*FileTransfer)
 	}
 	for _, room := range s.state.Rooms {
 		if room.Members == nil {
@@ -911,6 +970,186 @@ func (s *Store) unreadCountLocked(room *Room, userID string) int {
 	return int(unread)
 }
 
+// ProposeFile persists only transfer metadata. File bytes always travel over
+// the virtual LAN after the recipient explicitly accepts the proposal.
+func (s *Store) ProposeFile(actorID, roomID string, proposal FileProposal) (FileTransferView, []string, error) {
+	proposal.FileName = strings.TrimSpace(proposal.FileName)
+	if proposal.RecipientID == "" || proposal.RecipientID == actorID || proposal.SenderNodeID == "" || proposal.FileName != SanitizeFileName(proposal.FileName) || proposal.Size <= 0 || proposal.Size > MaxFileSize || !sha256Pattern.MatchString(proposal.SHA256) || proposal.ChunkSize != FileChunkSize || proposal.SenderPort < 1 || proposal.SenderPort > 65535 || !fileTokenPattern.MatchString(proposal.AccessToken) {
+		return FileTransferView{}, nil, ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sender := s.state.Users[actorID]
+	recipient := s.state.Users[proposal.RecipientID]
+	room := s.state.Rooms[roomID]
+	if sender == nil || sender.Disabled {
+		return FileTransferView{}, nil, ErrUnauthorized
+	}
+	if room == nil {
+		return FileTransferView{}, nil, ErrRoomNotFound
+	}
+	if _, exists := room.Members[actorID]; !exists {
+		return FileTransferView{}, nil, ErrRoomAccessDenied
+	}
+	if recipient == nil || recipient.Disabled {
+		return FileTransferView{}, nil, ErrUserNotFound
+	}
+	if _, exists := room.Members[proposal.RecipientID]; !exists || sender.DeviceID != proposal.SenderNodeID {
+		return FileTransferView{}, nil, ErrRoomAccessDenied
+	}
+	active := 0
+	for _, transfer := range s.state.FileTransfers {
+		if transfer.SenderID == actorID && transfer.Status != "rejected" && transfer.Status != "cancelled" && transfer.Status != "completed" {
+			active++
+		}
+	}
+	if active >= 20 {
+		return FileTransferView{}, nil, ErrFileTransferConflict
+	}
+	id, err := randomID("file_", 12)
+	if err != nil {
+		return FileTransferView{}, nil, err
+	}
+	now := s.now().UTC()
+	totalChunks := int((proposal.Size + proposal.ChunkSize - 1) / proposal.ChunkSize)
+	transfer := &FileTransfer{
+		ID: id, RoomID: roomID, SenderID: actorID, RecipientID: proposal.RecipientID,
+		SenderNodeID: proposal.SenderNodeID, FileName: proposal.FileName, Size: proposal.Size,
+		SHA256: proposal.SHA256, ChunkSize: proposal.ChunkSize, TotalChunks: totalChunks,
+		SenderPort: proposal.SenderPort, AccessToken: proposal.AccessToken,
+		Status: "proposed", CreatedAt: now, UpdatedAt: now,
+	}
+	s.state.FileTransfers[id] = transfer
+	if err := s.saveLocked(); err != nil {
+		delete(s.state.FileTransfers, id)
+		return FileTransferView{}, nil, err
+	}
+	return s.fileTransferViewLocked(transfer, now), []string{proposal.RecipientID}, nil
+}
+
+func (s *Store) ListFileTransfers(actorID string) ([]FileTransferView, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := s.state.Users[actorID]
+	if user == nil || user.Disabled {
+		return nil, ErrUnauthorized
+	}
+	now := s.now().UTC()
+	result := make([]FileTransferView, 0)
+	for _, transfer := range s.state.FileTransfers {
+		if transfer.SenderID != actorID && transfer.RecipientID != actorID {
+			continue
+		}
+		room := s.state.Rooms[transfer.RoomID]
+		if room == nil {
+			continue
+		}
+		if _, member := room.Members[actorID]; !member {
+			continue
+		}
+		result = append(result, s.fileTransferViewLocked(transfer, now))
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].CreatedAt.After(result[j].CreatedAt) })
+	if len(result) > 200 {
+		result = result[:200]
+	}
+	return result, nil
+}
+
+func (s *Store) UpdateFileTransfer(actorID, transferID, action string) (FileTransferView, []string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := s.state.Users[actorID]
+	transfer := s.state.FileTransfers[transferID]
+	if user == nil || user.Disabled {
+		return FileTransferView{}, nil, ErrUnauthorized
+	}
+	if transfer == nil {
+		return FileTransferView{}, nil, ErrFileTransferMissing
+	}
+	room := s.state.Rooms[transfer.RoomID]
+	if room == nil {
+		return FileTransferView{}, nil, ErrRoomNotFound
+	}
+	if _, member := room.Members[actorID]; !member || (actorID != transfer.SenderID && actorID != transfer.RecipientID) {
+		return FileTransferView{}, nil, ErrRoomAccessDenied
+	}
+	next := ""
+	switch action {
+	case "accept":
+		if actorID != transfer.RecipientID || transfer.Status != "proposed" {
+			return FileTransferView{}, nil, ErrFileTransferConflict
+		}
+		next = "accepted"
+	case "reject":
+		if actorID != transfer.RecipientID || transfer.Status != "proposed" {
+			return FileTransferView{}, nil, ErrFileTransferConflict
+		}
+		next = "rejected"
+	case "cancel":
+		if transfer.Status != "proposed" && transfer.Status != "accepted" {
+			return FileTransferView{}, nil, ErrFileTransferConflict
+		}
+		next = "cancelled"
+	case "complete":
+		if actorID != transfer.RecipientID || transfer.Status != "accepted" {
+			return FileTransferView{}, nil, ErrFileTransferConflict
+		}
+		next = "completed"
+	default:
+		return FileTransferView{}, nil, ErrInvalidInput
+	}
+	previousStatus := transfer.Status
+	previousToken := transfer.AccessToken
+	previousUpdatedAt := transfer.UpdatedAt
+	transfer.Status = next
+	if next == "rejected" || next == "cancelled" || next == "completed" {
+		transfer.AccessToken = ""
+	}
+	transfer.UpdatedAt = s.now().UTC()
+	if err := s.saveLocked(); err != nil {
+		transfer.Status = previousStatus
+		transfer.AccessToken = previousToken
+		transfer.UpdatedAt = previousUpdatedAt
+		return FileTransferView{}, nil, err
+	}
+	recipients := []string{transfer.SenderID}
+	if transfer.RecipientID != transfer.SenderID {
+		recipients = append(recipients, transfer.RecipientID)
+	}
+	return s.fileTransferViewLocked(transfer, transfer.UpdatedAt), recipients, nil
+}
+
+func (s *Store) fileTransferViewLocked(transfer *FileTransfer, now time.Time) FileTransferView {
+	return FileTransferView{
+		ID: transfer.ID, RoomID: transfer.RoomID,
+		Sender: s.userViewLocked(transfer.SenderID, now), Recipient: s.userViewLocked(transfer.RecipientID, now),
+		SenderNodeID: transfer.SenderNodeID, FileName: transfer.FileName, Size: transfer.Size,
+		SHA256: transfer.SHA256, ChunkSize: transfer.ChunkSize, TotalChunks: transfer.TotalChunks,
+		SenderPort: transfer.SenderPort, AccessToken: transfer.AccessToken, Status: transfer.Status,
+		CreatedAt: transfer.CreatedAt, UpdatedAt: transfer.UpdatedAt,
+	}
+}
+
+// SanitizeFileName returns a portable leaf name safe to show in a save dialog.
+// Empty means the input must be rejected.
+func SanitizeFileName(name string) string {
+	name = strings.TrimSpace(strings.ReplaceAll(name, "\\", "/"))
+	if slash := strings.LastIndexByte(name, '/'); slash >= 0 {
+		name = name[slash+1:]
+	}
+	name = strings.Trim(name, " .")
+	if name == "" || name == "." || name == ".." || len(name) > 240 || strings.ContainsAny(name, "<>:\"|?*\x00\r\n") {
+		return ""
+	}
+	upper := strings.ToUpper(name)
+	base := strings.TrimSuffix(upper, filepath.Ext(upper))
+	if base == "CON" || base == "PRN" || base == "AUX" || base == "NUL" || (len(base) == 4 && (strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) && base[3] >= '1' && base[3] <= '9') {
+		return ""
+	}
+	return name
+}
+
 func (s *Store) authorizeTicketLocked(userID, roomID, nodeID string, accessVersion, accountVersion uint64, publicKey string) error {
 	user := s.state.Users[userID]
 	room := s.state.Rooms[roomID]
@@ -1053,7 +1292,11 @@ func (s *Store) roomViewLocked(room *Room, now time.Time) RoomView {
 		if user := s.state.Users[member.UserID]; user != nil {
 			devicePublicKey = user.DevicePublicKey
 		}
-		view.Members = append(view.Members, RoomMemberView{User: s.userViewLocked(member.UserID, now), Role: member.Role, DevicePublicKey: devicePublicKey, JoinedAt: member.JoinedAt})
+		deviceID := ""
+		if user := s.state.Users[member.UserID]; user != nil {
+			deviceID = user.DeviceID
+		}
+		view.Members = append(view.Members, RoomMemberView{User: s.userViewLocked(member.UserID, now), Role: member.Role, DeviceID: deviceID, DevicePublicKey: devicePublicKey, JoinedAt: member.JoinedAt})
 	}
 	sort.Slice(view.Members, func(i, j int) bool {
 		if view.Members[i].Role != view.Members[j].Role {

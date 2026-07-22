@@ -196,3 +196,58 @@ func TestSocialWebSocketStopsBeforeDeliveringAfterSessionRevocation(t *testing.T
 		t.Fatalf("revoked websocket received event: %#v", event)
 	}
 }
+
+func TestSocialAPIFileProposalPublishesAndRequiresRecipientConsent(t *testing.T) {
+	store, _ := NewStore("")
+	alice, _ := store.Register(registerRequest("alice_file_api", "Alice", "device-alice-file-api", 60))
+	bob, _ := store.Register(registerRequest("bob_file_api", "Bob", "device-bob-file-api", 61))
+	aliceID, _ := store.Authenticate(alice.Token)
+	bobID, _ := store.Authenticate(bob.Token)
+	room, _ := store.CreateRoom(aliceID, "API Files")
+	_, _ = store.JoinRoom(bobID, room.InviteCode)
+	hub := NewEventHub()
+	events, cancel := hub.Subscribe(bobID)
+	defer cancel()
+	mux := http.NewServeMux()
+	(&API{Store: store, Events: hub}).Register(mux)
+
+	proposal := FileProposal{
+		RecipientID: bobID, SenderNodeID: "device-alice-file-api", FileName: "world.zip", Size: FileChunkSize + 1,
+		SHA256: strings.Repeat("c", 64), ChunkSize: FileChunkSize, SenderPort: 31234, AccessToken: strings.Repeat("z", 43),
+	}
+	body, _ := json.Marshal(proposal)
+	request := httptest.NewRequest(http.MethodPost, "/v1/social/rooms/"+room.ID+"/files", bytes.NewReader(body))
+	request.Header.Set("Authorization", "Bearer "+alice.Token)
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("propose status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var transfer FileTransferView
+	if err := json.NewDecoder(recorder.Body).Decode(&transfer); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-events:
+		if event.Type != "file_offer" || event.Transfer == nil || event.Transfer.ID != transfer.ID {
+			t.Fatalf("unexpected file event: %#v", event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("file proposal event was not published")
+	}
+
+	request = httptest.NewRequest(http.MethodPost, "/v1/social/files/"+transfer.ID+"/accept", bytes.NewReader([]byte("{}")))
+	request.Header.Set("Authorization", "Bearer "+alice.Token)
+	recorder = httptest.NewRecorder()
+	mux.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusConflict {
+		t.Fatalf("sender consent status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	request = httptest.NewRequest(http.MethodPost, "/v1/social/files/"+transfer.ID+"/accept", bytes.NewReader([]byte("{}")))
+	request.Header.Set("Authorization", "Bearer "+bob.Token)
+	recorder = httptest.NewRecorder()
+	mux.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("recipient accept status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+}

@@ -5,6 +5,8 @@ let toastTimer = null;
 let eventSocket = null;
 let eventRetryTimer = null;
 const chats = new Map();
+let fileTransfers = [];
+let filesLoading = false;
 
 const $ = (id) => document.getElementById(id);
 const escapeHTML = (value = '') => String(value).replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
@@ -109,6 +111,8 @@ function renderRoom(room) {
   $('memberGrid').innerHTML = room.members.map(member => `<div class="member-card"><div class="avatar">${escapeHTML(initials(member.user.display_name))}</div><div class="member-card-copy"><strong>${escapeHTML(member.user.display_name)} ${member.user.id === me.id ? '<small style="display:inline">(我)</small>' : ''}</strong><small>@${escapeHTML(member.user.username)}</small></div>${member.role === 'owner' ? '<span class="owner-crown" title="房主">◆</span>' : ''}<span class="status ${member.user.online ? 'online' : ''}">${member.user.online ? '在线' : '离线'}</span>${isOwner && member.user.id !== me.id ? `<button class="remove-member" data-remove-member="${escapeHTML(member.user.id)}" title="移出房间">移除</button>` : ''}</div>`).join('');
   document.querySelectorAll('[data-remove-member]').forEach(button => button.onclick = () => removeRoomMember(room.id, button.dataset.removeMember, button));
   $('copyInviteButton').onclick = async () => { await navigator.clipboard.writeText(room.invite_code); toast('邀请码已复制'); };
+  renderFiles(room);
+  loadFiles();
   renderChat(room.id);
   loadChat(room.id);
 }
@@ -196,6 +200,10 @@ function connectEvents() {
   eventSocket.onmessage = event => {
     let payload;
     try { payload = JSON.parse(event.data); } catch (_) { return; }
+    if ((payload.type === 'file_offer' || payload.type === 'file_status') && payload.transfer) {
+      loadFiles(true);
+      return;
+    }
     if (payload.type !== 'chat_message' || !payload.room_id || !payload.message) return;
     const state = chatState(payload.room_id);
     mergeChatMessage(state, payload.message);
@@ -212,6 +220,114 @@ function connectEvents() {
     eventRetryTimer = setTimeout(connectEvents, 1800);
   };
   eventSocket.onerror = () => eventSocket?.close();
+}
+
+async function loadFiles(force = false) {
+  if (filesLoading || !appState?.snapshot) return;
+  filesLoading = true;
+  try {
+    const data = await api('/api/files');
+    fileTransfers = data.transfers || [];
+    const room = appState.snapshot.rooms.find(item => item.id === selectedRoomID);
+    if (room) renderFiles(room);
+  } catch (error) {
+    if (force) toast(error.message, true);
+  } finally {
+    filesLoading = false;
+  }
+}
+
+function renderFiles(room) {
+  const me = appState.snapshot.me;
+  const networkReady = appState.network?.status === 'connected' && appState.network?.room_id === room.id;
+  const recipient = $('fileRecipient');
+  const previousRecipient = recipient.value;
+  const candidates = room.members.filter(member => member.user.id !== me.id);
+  recipient.innerHTML = candidates.length
+    ? candidates.map(member => `<option value="${escapeHTML(member.user.id)}">${escapeHTML(member.user.display_name)}</option>`).join('')
+    : '<option value="">暂无其他成员</option>';
+  if (candidates.some(member => member.user.id === previousRecipient)) recipient.value = previousRecipient;
+  $('fileSendButton').disabled = !networkReady || !candidates.length;
+
+  const transfers = fileTransfers.filter(transfer => transfer.room_id === room.id);
+  const container = $('fileTransfers');
+  if (!transfers.length) {
+    container.innerHTML = '<div class="file-empty">还没有文件传输</div>';
+    return;
+  }
+  container.innerHTML = transfers.map(transfer => {
+    const incoming = transfer.recipient.id === me.id;
+    const person = incoming ? transfer.sender : transfer.recipient;
+    const local = transfer.local || {};
+    const effectiveStatus = local.status || transfer.status;
+    const progress = transfer.size ? Math.min(100, Math.round(((local.completed_bytes || 0) / transfer.size) * 100)) : 0;
+    const progressBar = local.direction === 'incoming' && ['transferring','paused','failed','completed'].includes(effectiveStatus)
+      ? `<div class="file-progress"><i style="width:${effectiveStatus === 'completed' ? 100 : progress}%"></i></div>` : '';
+    const speed = effectiveStatus === 'transferring' && local.bytes_per_second ? ` · ${formatRate(local.bytes_per_second)}` : '';
+    const error = local.error ? `<p class="file-error">${escapeHTML(local.error)}</p>` : '';
+    return `<article class="file-card">
+      <div class="file-icon">⇩</div>
+      <div class="file-copy"><strong title="${escapeHTML(transfer.file_name)}">${escapeHTML(transfer.file_name)}</strong><span>${incoming ? '来自' : '发送给'} ${escapeHTML(person.display_name)} · ${formatBytes(transfer.size)}</span>${progressBar}<small>${fileStatusLabel(effectiveStatus, progress)}${speed}</small>${error}</div>
+      <div class="file-actions">${fileActions(transfer, incoming, effectiveStatus, networkReady)}</div>
+    </article>`;
+  }).join('');
+  document.querySelectorAll('[data-file-action]').forEach(button => button.onclick = () => fileAction(button.dataset.fileAction, button.dataset.transfer, button));
+}
+
+function fileActions(transfer, incoming, status, networkReady) {
+  if (incoming && transfer.status === 'proposed') return `<button class="accept" data-file-action="accept" data-transfer="${transfer.id}">接受并选择位置</button><button data-file-action="reject" data-transfer="${transfer.id}">拒绝</button>`;
+  if (incoming && status === 'transferring') return `<button data-file-action="pause" data-transfer="${transfer.id}">暂停</button><button class="danger" data-file-action="cancel" data-transfer="${transfer.id}">取消</button>`;
+  if (incoming && (status === 'paused' || status === 'failed')) return `<button class="accept" data-file-action="resume" data-transfer="${transfer.id}" ${networkReady ? '' : 'disabled'}>继续</button><button class="danger" data-file-action="cancel" data-transfer="${transfer.id}">取消</button>`;
+  if (!incoming && (transfer.status === 'proposed' || transfer.status === 'accepted')) return `<button class="danger" data-file-action="cancel" data-transfer="${transfer.id}">取消发送</button>`;
+  return '';
+}
+
+function fileStatusLabel(status, progress) {
+  return ({proposed:'等待接收方确认',accepted:'已接受，等待传输',waiting:'等待接收方确认',transferring:`传输中 ${progress}%`,paused:`已暂停 ${progress}%`,failed:`传输中断 ${progress}%`,completed:'完整性校验通过，已完成',rejected:'已拒绝',cancelled:'已取消'})[status] || status;
+}
+
+function formatBytes(bytes) {
+  const units = ['B','KiB','MiB','GiB'];
+  let value = Number(bytes) || 0;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; }
+  return `${value >= 10 || unit === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
+}
+
+function formatRate(rate) { return `${formatBytes(rate)}/s`; }
+
+async function chooseAndSendFile() {
+  const recipientID = $('fileRecipient').value;
+  if (!selectedRoomID || !recipientID) return;
+  const button = $('fileSendButton');
+  button.disabled = true;
+  try {
+    const picked = await api('/api/files/pick', {method:'POST', body:'{}'});
+    if (picked.cancelled) return;
+    const confirmed = window.confirm(`发送“${picked.file_name}” (${formatBytes(picked.size)})？\n\n确认后，对方仍需主动接受并选择保存位置。`);
+    if (!confirmed) return;
+    await api('/api/files/propose', {method:'POST', body:JSON.stringify({room_id:selectedRoomID,recipient_id:recipientID,selection_id:picked.selection_id})});
+    toast('文件邀请已发送');
+    await loadFiles(true);
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    const room = appState?.snapshot?.rooms.find(item => item.id === selectedRoomID);
+    if (room) renderFiles(room);
+  }
+}
+
+async function fileAction(action, transferID, button) {
+  if (action === 'cancel' && !window.confirm('确定取消这次文件传输？接收端的未完成临时文件会被删除。')) return;
+  button.disabled = true;
+  try {
+    const result = await api(`/api/files/${action}`, {method:'POST', body:JSON.stringify({transfer_id:transferID})});
+    if (!result.cancelled) toast(({accept:'已接受，开始传输',reject:'已拒绝文件',pause:'传输已暂停',resume:'继续传输',cancel:'传输已取消'})[action] || '操作完成');
+    await loadFiles(true);
+  } catch (error) {
+    toast(error.message, true);
+    button.disabled = false;
+  }
 }
 
 function closeEvents() {
@@ -372,6 +488,7 @@ async function requestFriend(username) {
 
 $('friendSearchButton').onclick = searchFriends;
 $('friendSearchInput').addEventListener('keydown', event => { if (event.key === 'Enter') searchFriends(); });
+$('fileSendButton').onclick = chooseAndSendFile;
 
 refresh();
 pollTimer = setInterval(refresh, 2000);

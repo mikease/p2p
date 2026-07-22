@@ -311,6 +311,78 @@ func TestRoomInviteRequiresFriendship(t *testing.T) {
 	}
 }
 
+func TestFileTransferRequiresRoomConsentAndValidStateTransitions(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "social.json")
+	store, _ := NewStore(statePath)
+	alice, _ := store.Register(registerRequest("alice_files", "Alice", "device-alice-files", 50))
+	bob, _ := store.Register(registerRequest("bob_files", "Bob", "device-bob-files", 51))
+	aliceID, _ := store.Authenticate(alice.Token)
+	bobID, _ := store.Authenticate(bob.Token)
+	room, _ := store.CreateRoom(aliceID, "Files Room")
+	if _, err := store.JoinRoom(bobID, room.InviteCode); err != nil {
+		t.Fatal(err)
+	}
+	proposal := FileProposal{
+		RecipientID: bobID, SenderNodeID: "device-alice-files", FileName: "save-game.zip",
+		Size: FileChunkSize + 7, SHA256: strings.Repeat("a", 64), ChunkSize: FileChunkSize,
+		SenderPort: 32145, AccessToken: strings.Repeat("t", 43),
+	}
+	transfer, recipients, err := store.ProposeFile(aliceID, room.ID, proposal)
+	if err != nil || transfer.Status != "proposed" || transfer.TotalChunks != 2 || len(recipients) != 1 || recipients[0] != bobID {
+		t.Fatalf("proposal=%#v recipients=%v err=%v", transfer, recipients, err)
+	}
+	if _, _, err := store.UpdateFileTransfer(aliceID, transfer.ID, "accept"); !errors.Is(err, ErrFileTransferConflict) {
+		t.Fatalf("sender accepted its own proposal: %v", err)
+	}
+	accepted, _, err := store.UpdateFileTransfer(bobID, transfer.ID, "accept")
+	if err != nil || accepted.Status != "accepted" {
+		t.Fatalf("accept=%#v err=%v", accepted, err)
+	}
+	if _, _, err := store.UpdateFileTransfer(aliceID, transfer.ID, "complete"); !errors.Is(err, ErrFileTransferConflict) {
+		t.Fatalf("sender completed recipient download: %v", err)
+	}
+	completed, _, err := store.UpdateFileTransfer(bobID, transfer.ID, "complete")
+	if err != nil || completed.Status != "completed" {
+		t.Fatalf("complete=%#v err=%v", completed, err)
+	}
+	if _, _, err := store.UpdateFileTransfer(bobID, transfer.ID, "cancel"); !errors.Is(err, ErrFileTransferConflict) {
+		t.Fatalf("completed transfer was cancelled: %v", err)
+	}
+	reloaded, err := NewStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed, err := reloaded.ListFileTransfers(bobID)
+	if err != nil || len(listed) != 1 || listed[0].Status != "completed" || listed[0].AccessToken != "" {
+		t.Fatalf("persisted transfers=%#v err=%v", listed, err)
+	}
+}
+
+func TestFileTransferRejectsUnsafeNamesAndWrongSenderDevice(t *testing.T) {
+	store, _ := NewStore("")
+	alice, _ := store.Register(registerRequest("alice_file_safe", "Alice", "device-alice-safe", 52))
+	bob, _ := store.Register(registerRequest("bob_file_safe", "Bob", "device-bob-safe", 53))
+	aliceID, _ := store.Authenticate(alice.Token)
+	bobID, _ := store.Authenticate(bob.Token)
+	room, _ := store.CreateRoom(aliceID, "Safe Files")
+	_, _ = store.JoinRoom(bobID, room.InviteCode)
+	proposal := FileProposal{
+		RecipientID: bobID, SenderNodeID: "device-alice-safe", FileName: "ok.txt", Size: 1,
+		SHA256: strings.Repeat("b", 64), ChunkSize: FileChunkSize, SenderPort: 33333, AccessToken: strings.Repeat("x", 43),
+	}
+	for _, name := range []string{"../payload.exe", `C:\\payload.exe`, "CON.txt", "bad?.txt"} {
+		proposal.FileName = name
+		if _, _, err := store.ProposeFile(aliceID, room.ID, proposal); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("unsafe name %q error=%v", name, err)
+		}
+	}
+	proposal.FileName = "ok.txt"
+	proposal.SenderNodeID = "device-other"
+	if _, _, err := store.ProposeFile(aliceID, room.ID, proposal); !errors.Is(err, ErrRoomAccessDenied) {
+		t.Fatalf("wrong sender device error=%v", err)
+	}
+}
+
 func registerRequest(username, displayName, deviceID string, fill byte) RegisterRequest {
 	credential := make([]byte, 32)
 	for index := range credential {

@@ -31,6 +31,7 @@ import (
 	"golang.org/x/net/websocket"
 	"virtual-lan/client/chatcrypto"
 	"virtual-lan/client/device"
+	"virtual-lan/client/filetransfer"
 	"virtual-lan/control/social"
 	"virtual-lan/control/ticket"
 )
@@ -90,8 +91,13 @@ type Desktop struct {
 	command     *exec.Cmd
 	stopFile    string
 	ticketFile  string
+	statusFile  string
 	directPeers map[string]struct{}
 	chatHistory *chatcrypto.HistoryStore
+	fileMu      sync.Mutex
+	fileServer  *filetransfer.Server
+	filePicks   map[string]pickedFile
+	fileJobs    map[string]*fileJob
 	logger      *log.Logger
 	http        *http.Client
 }
@@ -155,7 +161,7 @@ func main() {
 	if err != nil {
 		logger.Fatalf("listen on %s: %v", *listenAddress, err)
 	}
-	server := &http.Server{Handler: desktop.localOnly(mux), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
+	server := &http.Server{Handler: desktop.localOnly(mux), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	appURL := "http://" + listener.Addr().String()
 	logger.Printf("UI ready: %s", appURL)
 	if !*noBrowser {
@@ -183,6 +189,9 @@ func newDesktop(configDir string, logger *log.Logger) (*Desktop, error) {
 		logger: logger, http: &http.Client{Timeout: 8 * time.Second},
 		network:     NetworkState{Status: "stopped", Logs: []string{}},
 		directPeers: make(map[string]struct{}),
+		fileServer:  filetransfer.NewServer(),
+		filePicks:   make(map[string]pickedFile),
+		fileJobs:    make(map[string]*fileJob),
 	}
 	data, err := os.ReadFile(d.configPath)
 	if err == nil {
@@ -228,6 +237,14 @@ func (d *Desktop) registerAPI(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/rooms/messages", d.listRoomMessages)
 	mux.HandleFunc("POST /api/rooms/message", d.sendRoomMessage)
 	mux.HandleFunc("POST /api/rooms/read", d.markRoomRead)
+	mux.HandleFunc("GET /api/files", d.listFiles)
+	mux.HandleFunc("POST /api/files/pick", d.pickFile)
+	mux.HandleFunc("POST /api/files/propose", d.proposeFile)
+	mux.HandleFunc("POST /api/files/accept", d.acceptFile)
+	mux.HandleFunc("POST /api/files/reject", d.rejectFile)
+	mux.HandleFunc("POST /api/files/pause", d.pauseFile)
+	mux.HandleFunc("POST /api/files/resume", d.resumeFile)
+	mux.HandleFunc("POST /api/files/cancel", d.cancelFile)
 	mux.Handle("GET /api/events", websocket.Handler(d.events))
 	mux.HandleFunc("POST /api/network/connect", d.connectNetwork)
 	mux.HandleFunc("POST /api/network/disconnect", d.disconnectNetwork)
@@ -582,6 +599,12 @@ func (d *Desktop) events(local *websocket.Conn) {
 			event.Message = &decrypted
 			d.cacheChatMessages([]social.ChatMessageView{decrypted})
 		}
+		if event.Transfer != nil {
+			d.applyFileEvent(*event.Transfer)
+			public := event.Transfer
+			public.AccessToken = ""
+			event.Transfer = public
+		}
 		_ = local.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		if err := websocket.JSON.Send(local, event); err != nil {
 			return
@@ -738,11 +761,14 @@ func (d *Desktop) startNetwork(ctx context.Context, room social.RoomView) error 
 	}
 	d.stopFile = filepath.Join(d.configDir, "client.stop")
 	_ = os.Remove(d.stopFile)
+	d.statusFile = filepath.Join(d.configDir, "network-status.json")
+	_ = os.Remove(d.statusFile)
 	args := []string{
 		"-coordinator", d.config.CoordinatorURL, "-room", room.ID,
 		"-name", d.config.DisplayName, "-state", filepath.Join(d.configDir, "identity.json"),
 		"-tun", "-tun-name", d.config.TunName,
 		"-wintun-dll", wintunDLL, "-stop-file", d.stopFile,
+		"-status-file", d.statusFile,
 	}
 	accessMode := "legacy-token"
 	if ticketSupported {
@@ -795,6 +821,8 @@ func (d *Desktop) scanClient(reader io.Reader) {
 	for scanner.Scan() {
 		line := scanner.Text()
 		d.mu.Lock()
+		becameConnected := false
+		roomID := d.network.RoomID
 		d.network.Logs = append(d.network.Logs, line)
 		if len(d.network.Logs) > 120 {
 			d.network.Logs = append([]string(nil), d.network.Logs[len(d.network.Logs)-120:]...)
@@ -802,6 +830,7 @@ func (d *Desktop) scanClient(reader io.Reader) {
 		if strings.Contains(line, "WireGuard ready:") {
 			d.network.Status = "connected"
 			d.network.LastError = ""
+			becameConnected = true
 		}
 		if strings.Contains(line, "start virtual adapter:") {
 			d.network.Status = "error"
@@ -819,6 +848,9 @@ func (d *Desktop) scanClient(reader io.Reader) {
 			d.network.DirectPeers = len(d.directPeers)
 		}
 		d.mu.Unlock()
+		if becameConnected {
+			go d.restoreFileOffers(roomID)
+		}
 	}
 }
 
@@ -845,6 +877,7 @@ func (d *Desktop) waitClient(command *exec.Cmd) {
 	}
 	_ = os.Remove(d.stopFile)
 	_ = os.Remove(ticketFile)
+	_ = os.Remove(d.statusFile)
 }
 
 func (d *Desktop) stopNetwork() {
@@ -853,11 +886,13 @@ func (d *Desktop) stopNetwork() {
 	stopFile := d.stopFile
 	if command == nil {
 		d.mu.Unlock()
+		d.pauseFileTransfersForNetwork()
 		return
 	}
 	d.network.Status = "stopping"
 	d.network.Logs = append(d.network.Logs, "正在安全断开…")
 	d.mu.Unlock()
+	d.pauseFileTransfersForNetwork()
 	_ = os.WriteFile(stopFile, []byte("stop"), 0o600)
 	go func() {
 		timer := time.NewTimer(4 * time.Second)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"virtual-lan/control/protocol"
 	"virtual-lan/transport/packet"
 	"virtual-lan/transport/pathmanager"
 )
@@ -120,6 +122,29 @@ func TestRoomTicketFileReloadsWithoutRestart(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("ticket was not reloaded; credential=%q", a.authCredential())
+}
+
+func TestClientStatusIsAtomicallyReplaced(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "network-status.json")
+	first := protocol.ClientStatus{RoomID: "room-1", NodeID: "alice", VirtualIP: "10.231.0.2", UpdatedAt: time.Now().UTC()}
+	if err := writeClientStatus(path, first); err != nil {
+		t.Fatal(err)
+	}
+	second := protocol.ClientStatus{RoomID: "room-1", NodeID: "alice", VirtualIP: "10.231.0.3", UpdatedAt: time.Now().UTC()}
+	if err := writeClientStatus(path, second); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored protocol.ClientStatus
+	if err := json.Unmarshal(encoded, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.VirtualIP != second.VirtualIP {
+		t.Fatalf("stored status=%#v", stored)
+	}
 }
 
 func TestExpiredDirectPathFallsBackToRelay(t *testing.T) {

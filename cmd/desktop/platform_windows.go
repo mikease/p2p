@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -52,4 +53,77 @@ func openBrowser(target string) error {
 	command := exec.Command("rundll32", "url.dll,FileProtocolHandler", target)
 	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	return command.Start()
+}
+
+type openFileNameW struct {
+	structSize       uint32
+	owner            uintptr
+	instance         uintptr
+	filter           *uint16
+	customFilter     *uint16
+	maxCustomFilter  uint32
+	filterIndex      uint32
+	file             *uint16
+	maxFile          uint32
+	fileTitle        *uint16
+	maxFileTitle     uint32
+	initialDirectory *uint16
+	title            *uint16
+	flags            uint32
+	fileOffset       uint16
+	fileExtension    uint16
+	defaultExtension *uint16
+	customData       uintptr
+	hook             uintptr
+	templateName     *uint16
+	reserved         uintptr
+	reservedSize     uint32
+	flagsEx          uint32
+}
+
+func chooseSourceFile() (string, error) {
+	return chooseFileWithDialog(false, "选择要发送的文件", "")
+}
+
+func chooseDestinationFile(suggested string) (string, error) {
+	return chooseFileWithDialog(true, "选择文件保存位置", suggested)
+}
+
+func chooseFileWithDialog(save bool, title, suggested string) (string, error) {
+	buffer := make([]uint16, 32768)
+	if suggested != "" {
+		encoded, err := syscall.UTF16FromString(filepath.Base(suggested))
+		if err != nil || len(encoded) > len(buffer) {
+			return "", errors.New("invalid suggested file name")
+		}
+		copy(buffer, encoded)
+	}
+	titlePointer, err := syscall.UTF16PtrFromString(title)
+	if err != nil {
+		return "", err
+	}
+	dialog := openFileNameW{
+		file: &buffer[0], maxFile: uint32(len(buffer)), title: titlePointer,
+		flags: 0x00080000 | 0x00000800 | 0x00000008,
+	}
+	if save {
+		dialog.flags |= 0x00000002
+	} else {
+		dialog.flags |= 0x00001000
+	}
+	dialog.structSize = uint32(unsafe.Sizeof(dialog))
+	commonDialog := syscall.NewLazyDLL("comdlg32.dll")
+	procedure := commonDialog.NewProc("GetOpenFileNameW")
+	if save {
+		procedure = commonDialog.NewProc("GetSaveFileNameW")
+	}
+	result, _, _ := procedure.Call(uintptr(unsafe.Pointer(&dialog)))
+	if result == 0 {
+		code, _, _ := commonDialog.NewProc("CommDlgExtendedError").Call()
+		if code == 0 {
+			return "", nil
+		}
+		return "", fmt.Errorf("Windows file dialog failed: 0x%x", code)
+	}
+	return syscall.UTF16ToString(buffer), nil
 }

@@ -6,11 +6,12 @@ import (
 )
 
 type Event struct {
-	ID        string           `json:"id"`
-	Type      string           `json:"type"`
-	RoomID    string           `json:"room_id,omitempty"`
-	Message   *ChatMessageView `json:"message,omitempty"`
-	CreatedAt time.Time        `json:"created_at"`
+	ID        string            `json:"id"`
+	Type      string            `json:"type"`
+	RoomID    string            `json:"room_id,omitempty"`
+	Message   *ChatMessageView  `json:"message,omitempty"`
+	Transfer  *FileTransferView `json:"transfer,omitempty"`
+	CreatedAt time.Time         `json:"created_at"`
 }
 
 // EventHub fans small control-plane notifications out to authenticated desktop

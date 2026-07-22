@@ -40,6 +40,9 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/social/rooms/{roomID}/messages", a.auth(a.listRoomMessages))
 	mux.HandleFunc("POST /v1/social/rooms/{roomID}/messages", a.auth(a.sendRoomMessage))
 	mux.HandleFunc("POST /v1/social/rooms/{roomID}/read", a.auth(a.markRoomRead))
+	mux.HandleFunc("GET /v1/social/files", a.auth(a.listFileTransfers))
+	mux.HandleFunc("POST /v1/social/rooms/{roomID}/files", a.auth(a.proposeFile))
+	mux.HandleFunc("POST /v1/social/files/{transferID}/{action}", a.auth(a.updateFileTransfer))
 	mux.Handle("GET /v1/social/events", websocket.Handler(a.events))
 }
 
@@ -273,6 +276,50 @@ func (a *API) markRoomRead(w http.ResponseWriter, r *http.Request, actorID strin
 	writeJSON(w, http.StatusOK, history)
 }
 
+func (a *API) listFileTransfers(w http.ResponseWriter, _ *http.Request, actorID string) {
+	transfers, err := a.Store.ListFileTransfers(actorID)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"transfers": transfers})
+}
+
+func (a *API) proposeFile(w http.ResponseWriter, r *http.Request, actorID string) {
+	var proposal FileProposal
+	if !decodeJSON(w, r, &proposal) {
+		return
+	}
+	transfer, recipients, err := a.Store.ProposeFile(actorID, r.PathValue("roomID"), proposal)
+	if err != nil {
+		a.recordAudit(audit.Event{Action: "file_propose", Outcome: "denied", ActorID: actorID, RoomID: r.PathValue("roomID"), Remote: r.RemoteAddr, Detail: err.Error()})
+		writeError(w, err)
+		return
+	}
+	if a.Events != nil {
+		eventTransfer := transfer
+		a.Events.Publish(recipients, Event{ID: "evt_" + transfer.ID, Type: "file_offer", RoomID: transfer.RoomID, Transfer: &eventTransfer, CreatedAt: transfer.CreatedAt})
+	}
+	a.recordAudit(audit.Event{Action: "file_propose", Outcome: "success", ActorID: actorID, RoomID: transfer.RoomID, TargetID: transfer.ID, Remote: r.RemoteAddr})
+	writeJSON(w, http.StatusCreated, transfer)
+}
+
+func (a *API) updateFileTransfer(w http.ResponseWriter, r *http.Request, actorID string) {
+	action := r.PathValue("action")
+	transfer, recipients, err := a.Store.UpdateFileTransfer(actorID, r.PathValue("transferID"), action)
+	if err != nil {
+		a.recordAudit(audit.Event{Action: "file_" + action, Outcome: "denied", ActorID: actorID, TargetID: r.PathValue("transferID"), Remote: r.RemoteAddr, Detail: err.Error()})
+		writeError(w, err)
+		return
+	}
+	if a.Events != nil {
+		eventTransfer := transfer
+		a.Events.Publish(recipients, Event{ID: "evt_" + transfer.ID + "_" + transfer.Status, Type: "file_status", RoomID: transfer.RoomID, Transfer: &eventTransfer, CreatedAt: transfer.UpdatedAt})
+	}
+	a.recordAudit(audit.Event{Action: "file_" + action, Outcome: "success", ActorID: actorID, RoomID: transfer.RoomID, TargetID: transfer.ID, Remote: r.RemoteAddr})
+	writeJSON(w, http.StatusOK, transfer)
+}
+
 func (a *API) events(connection *websocket.Conn) {
 	if a.Events == nil {
 		_ = connection.Close()
@@ -371,13 +418,13 @@ func writeError(w http.ResponseWriter, err error) {
 		status = http.StatusUnauthorized
 	case errors.Is(err, ErrInvalidInput):
 		status = http.StatusBadRequest
-	case errors.Is(err, ErrUserNotFound), errors.Is(err, ErrRequestNotFound), errors.Is(err, ErrRoomNotFound), errors.Is(err, ErrRoomMemberMissing):
+	case errors.Is(err, ErrUserNotFound), errors.Is(err, ErrRequestNotFound), errors.Is(err, ErrRoomNotFound), errors.Is(err, ErrRoomMemberMissing), errors.Is(err, ErrFileTransferMissing):
 		status = http.StatusNotFound
 	case errors.Is(err, ErrRoomAccessDenied), errors.Is(err, ErrAccountDisabled):
 		status = http.StatusForbidden
 	case errors.Is(err, ErrMessageRateLimited):
 		status = http.StatusTooManyRequests
-	case errors.Is(err, ErrUsernameTaken), errors.Is(err, ErrDeviceRegistered), errors.Is(err, ErrAlreadyFriends), errors.Is(err, ErrRequestExists), errors.Is(err, ErrFriendRequired), errors.Is(err, ErrAlreadyRoomMember):
+	case errors.Is(err, ErrUsernameTaken), errors.Is(err, ErrDeviceRegistered), errors.Is(err, ErrAlreadyFriends), errors.Is(err, ErrRequestExists), errors.Is(err, ErrFriendRequired), errors.Is(err, ErrAlreadyRoomMember), errors.Is(err, ErrFileTransferConflict):
 		status = http.StatusConflict
 	}
 	message := err.Error()

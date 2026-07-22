@@ -20,6 +20,9 @@ IP traffic.
 - End-to-end encrypted room text chat with idempotent send confirmation,
   per-user unread cursors, bounded history, encrypted local history, and live
   WebSocket notifications through the local desktop service.
+- Consent-gated P2P file transfer over the virtual LAN with native Windows file
+  dialogs, 1 MiB chunk hashes, whole-file SHA-256 verification, progress,
+  pause/resume, cancellation, and relay fallback.
 - In-memory network-presence coordinator with peer expiry and token authentication.
 - Persistent X25519 device identities; private keys never leave the client.
 - A real WireGuard unicast data plane backed by `wireguard-go`.
@@ -72,6 +75,9 @@ and the deployment token. Afterwards the normal flow is:
 2. Every member opens the room and clicks **连接房间**.
 3. The UI shows the assigned virtual IP, connection state, direct-path count,
    online members, and diagnostic logs.
+4. To send a file, select a room member and click **选择文件并发送**. The receiver
+   must click **接受并选择位置** before any bytes are written. Paused downloads
+   retain a verified partial file; cancelling deletes it.
 
 The desktop executable is a local launcher; a shared internet deployment still
 needs one coordinator, STUN service, and relay service. The server release
@@ -97,6 +103,7 @@ virtual-lan/
 │  ├─ pathmanager/        validated direct-path state
 │  └─ stun/               STUN codec
 ├─ client/device/         persistent local X25519 identity
+├─ client/filetransfer/   consent, chunk hashes, and resumable file I/O
 ├─ client/routing/        virtual IPv4 routes and anti-spoofing
 ├─ client/tun/            Windows Wintun adapter
 └─ tunnel/
@@ -201,6 +208,12 @@ then be logged as `encrypted message via relay`.
   an AES-GCM file keyed from the device identity. HTTPS is still required to
   protect metadata and APIs, and peer-key verification remains a future hardening
   step because a malicious coordinator could substitute advertised device keys.
+- File bytes travel only through the WireGuard virtual network. The coordinator
+  stores routing metadata and an active-transfer access token, but never file
+  contents or local paths. The local web UI receives neither paths nor tokens;
+  terminal transfers clear the stored token. Public coordinator deployments
+  must use HTTPS because file names, sizes, hashes, participants, and active
+  tokens are sensitive metadata.
 
 When the relay runs on another host, set
 `VIRTUAL_LAN_TICKET_INTROSPECTION_URL` to the coordinator's HTTPS URL ending in
@@ -266,10 +279,11 @@ node --check .\cmd\desktop\web\app.js
 ## Next milestone
 
 1. Pin peer identities through signed invitations or verified fingerprints.
-2. Add consent-gated, resumable P2P file transfer with chunk hashes and explicit
-   destination selection.
-3. Add one-to-one Opus voice with explicit microphone consent and device choice.
-4. Install the network core as a Windows service so routine UI launches do not
+2. Persist active local file jobs securely so desktop restarts can reattach to
+   partial transfers; add per-transfer path/ETA display and relay bandwidth caps.
+3. Validate large-file direct/relay switching across two real Windows networks.
+4. Add one-to-one Opus voice with explicit microphone consent and device choice.
+5. Install the network core as a Windows service so routine UI launches do not
    require UAC, and add signed installers plus automatic updates.
-5. Add native Linux TUN support and cross-platform route configuration.
-6. Add broadcast rate limits, path-MTU discovery, and packet-flow metrics.
+6. Add native Linux TUN support and cross-platform route configuration.
+7. Add broadcast rate limits, path-MTU discovery, and packet-flow metrics.

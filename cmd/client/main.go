@@ -65,6 +65,7 @@ type app struct {
 	credentialMu sync.RWMutex
 	roomTicket   string
 	ticketFile   string
+	statusFile   string
 }
 
 func main() {
@@ -86,6 +87,7 @@ func main() {
 	messageInterval := flag.Duration("message-interval", 3*time.Second, "automatic message interval")
 	runFor := flag.Duration("run-for", 0, "exit after this duration; zero runs until interrupted")
 	stopFile := flag.String("stop-file", "", "optional file whose creation requests a graceful shutdown")
+	statusFile := flag.String("status-file", "", "optional atomically updated virtual network status file")
 	flag.Parse()
 
 	identity, err := device.LoadOrCreate(*statePath)
@@ -146,7 +148,7 @@ func main() {
 		publicKey: identity.PublicKey(), identity: identity, crypto: cryptoManager,
 		routes: routing.New(), tunEnabled: *tunEnabled, tunName: *tunName, tunDLL: *tunDLL,
 		peers:      make(map[string]protocol.Peer),
-		roomTicket: roomTicket, ticketFile: *ticketFile,
+		roomTicket: roomTicket, ticketFile: *ticketFile, statusFile: *statusFile,
 	}
 	logger.Printf("node=%s UDP=%s room=%s encrypted=true candidates=%v", a.nodeID, conn.LocalAddr(), a.room, a.candidates)
 
@@ -156,6 +158,10 @@ func main() {
 		_ = os.Remove(*stopFile)
 		defer os.Remove(*stopFile)
 		go watchStopFile(ctx, cancel, *stopFile)
+	}
+	if a.statusFile != "" {
+		_ = os.Remove(a.statusFile)
+		defer os.Remove(a.statusFile)
 	}
 	if *runFor > 0 {
 		var timeoutCancel context.CancelFunc
@@ -246,6 +252,15 @@ func (a *app) heartbeat(ctx context.Context) error {
 	a.peersMu.Lock()
 	a.peers = next
 	a.peersMu.Unlock()
+	if a.statusFile != "" {
+		status := protocol.ClientStatus{
+			RoomID: a.room, NodeID: a.nodeID, VirtualIP: result.VirtualIP, Network: result.Network,
+			Peers: append([]protocol.Peer(nil), validatedPeers...), UpdatedAt: time.Now().UTC(),
+		}
+		if err := writeClientStatus(a.statusFile, status); err != nil {
+			a.logger.Printf("write client status: %v", err)
+		}
+	}
 	a.crypto.RemoveExcept(live)
 	for _, peerID := range a.paths.RemoveExcept(live) {
 		a.logger.Printf("direct path removed: peer=%s reason=peer_offline", peerID)
@@ -544,6 +559,42 @@ func hostname() string {
 		return "virtual-lan-node"
 	}
 	return name
+}
+
+func writeClientStatus(path string, status protocol.ClientStatus) error {
+	if path == "" {
+		return errors.New("client status path is empty")
+	}
+	encoded, err := json.MarshalIndent(status, "", "  ")
+	if err != nil {
+		return err
+	}
+	directory := filepath.Dir(path)
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return err
+	}
+	temporary, err := os.CreateTemp(directory, ".network-status-*.tmp")
+	if err != nil {
+		return err
+	}
+	temporaryPath := temporary.Name()
+	defer os.Remove(temporaryPath)
+	if err := temporary.Chmod(0o600); err != nil {
+		temporary.Close()
+		return err
+	}
+	if _, err := temporary.Write(encoded); err != nil {
+		temporary.Close()
+		return err
+	}
+	if err := temporary.Sync(); err != nil {
+		temporary.Close()
+		return err
+	}
+	if err := temporary.Close(); err != nil {
+		return err
+	}
+	return os.Rename(temporaryPath, path)
 }
 
 func defaultIdentityPath() string {
