@@ -118,3 +118,24 @@ export interface FileTransfer {
     error?: string
   }
 }
+
+export interface VoiceSignal {
+  id: string
+  room_id: string
+  recipient_id: string
+  call_id: string
+  kind: 'invite' | 'accept' | 'reject' | 'busy' | 'hangup'
+  sender: UserView
+  payload: {
+    description?: RTCSessionDescriptionInit
+    reason?: string
+  }
+}
+
+export interface BackendEvent {
+  id: string
+  type: string
+  room_id?: string
+  voice?: VoiceSignal
+  transfer?: FileTransfer
+}

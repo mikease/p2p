@@ -1,8 +1,9 @@
 import { Status } from '../../wailsjs/go/main/App'
 import { Bootstrap, CheckCoordinator, Logout, Preflight, Setup } from '../../wailsjs/go/main/SettingsService'
-import { Accept as AcceptFriend, Request as RequestFriend } from '../../wailsjs/go/main/PeerService'
-import { Create, Join, MarkRead, Messages, SendMessage } from '../../wailsjs/go/main/RoomService'
+import { Accept as AcceptFriend, Request as RequestFriend, Search as SearchFriends } from '../../wailsjs/go/main/PeerService'
+import { Create, Invite, Join, MarkRead, Messages, RemoveMember, SendMessage } from '../../wailsjs/go/main/RoomService'
 import { Connect, Disconnect } from '../../wailsjs/go/main/TunnelService'
+import { Signal as SignalVoice } from '../../wailsjs/go/main/VoiceService'
 import {
   Accept as AcceptFile,
   Cancel as CancelFile,
@@ -29,8 +30,12 @@ export const backend = {
   joinRoom: async (inviteCode: string) => decode<any>(await Join(encode({ invite_code: inviteCode }))),
   requestFriend: async (username: string) => decode<any>(await RequestFriend(encode({ username }))),
   acceptFriend: async (requestId: string) => decode<any>(await AcceptFriend(encode({ request_id: requestId }))),
+  searchFriends: async (query: string) => decode<any>(await SearchFriends(query)),
+  inviteFriend: async (roomId: string, userId: string) => decode<any>(await Invite(encode({ room_id: roomId, user_id: userId }))),
+  removeMember: async (roomId: string, userId: string) => decode<any>(await RemoveMember(encode({ room_id: roomId, user_id: userId }))),
   connect: async (roomId: string) => decode<any>(await Connect(encode({ room_id: roomId }))),
   disconnect: async () => decode<any>(await Disconnect()),
+  signalVoice: async (payload: unknown) => decode<any>(await SignalVoice(encode(payload))),
   messages: async (roomId: string, since = 0) => decode<ChatHistory>(await Messages(roomId, since)),
   sendMessage: async (roomId: string, text: string) => decode<any>(await SendMessage(encode({ room_id: roomId, text, client_id: crypto.randomUUID() }))),
   markRead: async (roomId: string, sequence: number) => decode<any>(await MarkRead(encode({ room_id: roomId, sequence }))),
