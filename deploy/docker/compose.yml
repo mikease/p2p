@@ -1,0 +1,137 @@
+name: virtual-lan-server
+
+x-virtual-lan-service: &virtual-lan-service
+  image: virtual-lan-server:local
+  build:
+    context: ../..
+    dockerfile: deploy/docker/Dockerfile
+  restart: unless-stopped
+  read_only: true
+  tmpfs:
+    - /tmp:size=16m,mode=1777
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  coordinator:
+    <<: *virtual-lan-service
+    command:
+      - /app/coordinator
+      - -listen=:8080
+      - -ip-pool=${VIRTUAL_LAN_IP_POOL:-10.231.0.0/16}
+      - -peer-ttl=${VIRTUAL_LAN_PEER_TTL:-15s}
+      - -ticket-ttl=${VIRTUAL_LAN_TICKET_TTL:-10m}
+      - -social-state=/data/coordinator-social.json
+      - -audit-log=/data/coordinator-audit.jsonl
+      - -introspection-rate=${VIRTUAL_LAN_INTROSPECTION_RATE:-200}
+      - -introspection-burst=${VIRTUAL_LAN_INTROSPECTION_BURST:-400}
+    environment:
+      VIRTUAL_LAN_TOKEN_FILE: /run/secrets/deployment_token
+      VIRTUAL_LAN_TICKET_SECRET_FILE: /run/secrets/ticket_secret
+      VIRTUAL_LAN_INTERNAL_TOKEN_FILE: /run/secrets/internal_token
+      VIRTUAL_LAN_ADMIN_TOKEN_FILE: /run/secrets/admin_token
+    secrets:
+      - deployment_token
+      - ticket_secret
+      - internal_token
+      - admin_token
+    volumes:
+      - server_data:/data
+    expose:
+      - "8080"
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 5s
+
+  stun:
+    <<: *virtual-lan-service
+    command: ["/app/stun-server", "-listen=:3478"]
+    ports:
+      - "${VIRTUAL_LAN_STUN_PORT:-3478}:3478/udp"
+    networks:
+      - edge
+
+  relay:
+    <<: *virtual-lan-service
+    command:
+      - /app/relay-server
+      - -listen=:3479
+      - -ticket-ttl=${VIRTUAL_LAN_TICKET_TTL:-10m}
+      - -ticket-introspection-url=http://coordinator:8080/v1/tickets/introspect
+      - -bandwidth-rate=${VIRTUAL_LAN_RELAY_RATE:-33554432}
+      - -bandwidth-burst=${VIRTUAL_LAN_RELAY_BURST:-4194304}
+    environment:
+      VIRTUAL_LAN_TOKEN_FILE: /run/secrets/deployment_token
+      VIRTUAL_LAN_TICKET_SECRET_FILE: /run/secrets/ticket_secret
+      VIRTUAL_LAN_INTERNAL_TOKEN_FILE: /run/secrets/internal_token
+    secrets:
+      - deployment_token
+      - ticket_secret
+      - internal_token
+    ports:
+      - "${VIRTUAL_LAN_RELAY_PORT:-3479}:3479/udp"
+    networks:
+      - edge
+      - backend
+    depends_on:
+      coordinator:
+        condition: service_healthy
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    environment:
+      VIRTUAL_LAN_DOMAIN: ${VIRTUAL_LAN_DOMAIN:?set VIRTUAL_LAN_DOMAIN in .env}
+    ports:
+      - "${VIRTUAL_LAN_HTTP_PORT:-80}:80/tcp"
+      - "${VIRTUAL_LAN_HTTPS_PORT:-443}:443/tcp"
+      - "${VIRTUAL_LAN_HTTPS_PORT:-443}:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - edge
+      - backend
+    depends_on:
+      coordinator:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  edge:
+  backend:
+    internal: true
+
+volumes:
+  server_data:
+    name: virtual-lan-server-data
+  caddy_data:
+    name: virtual-lan-caddy-data
+  caddy_config:
+    name: virtual-lan-caddy-config
+
+secrets:
+  deployment_token:
+    file: ./secrets/deployment_token
+  ticket_secret:
+    file: ./secrets/ticket_secret
+  internal_token:
+    file: ./secrets/internal_token
+  admin_token:
+    file: ./secrets/admin_token

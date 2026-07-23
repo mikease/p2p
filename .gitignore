@@ -3,3 +3,6 @@
 /*.log
 /.env
 /coordinator-social.json
+/deploy/docker/.env
+/deploy/docker/secrets/
+/deploy/docker/data/

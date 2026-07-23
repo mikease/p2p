@@ -327,3 +327,14 @@ Wails 窗口通过强类型 Go Binding 调用 loopback-only 本地服务，并�
 - 实际 Wails 窗口完成 1280×800 首次引导视觉检查，并修复桌面容器中引导图标被卡片裁切的问题。验证通过：根模块 `go test ./...` 与 `go vet ./...`、Wails 模块测试/vet、旧前端脚本语法检查、Vue `vue-tsc`/Vite 生产构建以及 Windows/amd64 完整 Wails 发布构建。最终发布目录为 `bin/release-final`。
 - 待完成验证：仍需要两台真实 Windows 设备检查全部大厅页面的真实多人状态、跨 NAT 直连/中继、语音双向音质和设备热插拔、大文件断点续传、窄窗口与不同 DPI、托盘长时间运行；Windows 主程序仍未代码签名，也尚未制作安装器和自动更新。当前语音断网会结束通话，没有 ICE Restart，仅支持一对一。
 - 下一步：先执行两台真机的联机、语音、文件与 UI 联合测试矩阵并修复实测问题，然后制作签名安装包、卸载流程、首次启动防火墙引导和自动更新；不扩展任何远程控制能力。
+
+### 2026-07-23：公网服务端 Docker Compose 部署
+
+- 新增多阶段 Linux Docker 镜像，只编译并打包 Coordinator、STUN 和 Relay 三个服务端程序，不包含 Windows 客户端、Wintun、桌面界面或用户文件。镜像以非 root 用户运行，业务容器启用只读根文件系统、临时 `/tmp`、`no-new-privileges` 并丢弃全部 Linux capabilities。
+- 新增完整 Compose：Coordinator 只连接内部网络且不直接映射 8080；STUN 发布 UDP 3478；Relay 发布 UDP 3479并通过内部网络访问 Coordinator 票据内省；Caddy 发布 80/443、自动管理 HTTPS/WSS，并在边缘层拒绝 `/v1/tickets/introspect` 与 `/v1/admin/*`。Caddy 同样使用只读根文件系统，只保留绑定低端口所需 capability。
+- Coordinator 状态和安全审计写入固定命名的持久卷，Caddy 证书使用独立持久卷。Compose 包含 Coordinator HTTP 健康检查、服务依赖顺序、自动重启、每节点中继限速以及 IP 池、端口、票据 TTL 和内省限流配置。
+- 服务端新增 `VIRTUAL_LAN_TOKEN_FILE`、`VIRTUAL_LAN_TICKET_SECRET_FILE`、`VIRTUAL_LAN_INTERNAL_TOKEN_FILE` 和 `VIRTUAL_LAN_ADMIN_TOKEN_FILE` 支持；环境值与文件不能同时配置，挂载文件不可读或为空时服务失败关闭。部署脚本生成四个互相独立的 256 位随机密钥且不会覆盖已有密钥。
+- 新增中文 Docker 部署手册，覆盖域名/DNS、防火墙、初始化、客户端地址、日志、升级回滚、固定卷备份恢复、安全要求和当前限制；`.dockerignore` 排除桌面构建产物、依赖、密钥和本地配置，`.gitignore` 防止部署密钥与环境文件被提交。
+- 验证：新增密钥环境/文件读取、冲突和空文件拒绝测试，以及 Compose 控制面隔离、Caddy 私有路由和镜像服务范围测试；`go test ./...`、`go vet ./...`、兼容前端脚本检查、Compose YAML/关键安全结构解析全部通过；Coordinator、STUN 和 Relay 均完成 Linux amd64、CGO 关闭的交叉编译。
+- 待完成验证：当前 Windows 开发环境未安装 Docker，因此未执行真实 `docker compose build/up`、容器网络、Docker secrets 挂载、Caddy ACME 证书申请和公网 UDP 端口验证。部署到安装 Docker 的 Linux 服务器后必须按 `doc/DOCKER_DEPLOYMENT.md` 完成 `docker compose ps`、HTTPS 健康检查、STUN/Relay 日志和两台 Windows 客户端跨 NAT 实测。
+- 下一步：在目标 Linux 服务器执行首次容器构建和公网冒烟，根据真实域名、云安全组和服务器带宽调整端口/中继限速；随后把构建与 Compose 配置检查加入 GitHub Actions。永久不开发远程控制能力。

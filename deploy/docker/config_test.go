@@ -1,0 +1,81 @@
+package dockerdeploy
+
+import (
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestComposeKeepsControlPlanePrivate(t *testing.T) {
+	data, err := os.ReadFile("compose.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	compose := string(data)
+	required := []string{
+		"VIRTUAL_LAN_TOKEN_FILE: /run/secrets/deployment_token",
+		"VIRTUAL_LAN_TICKET_SECRET_FILE: /run/secrets/ticket_secret",
+		"VIRTUAL_LAN_INTERNAL_TOKEN_FILE: /run/secrets/internal_token",
+		"- server_data:/data",
+		"internal: true",
+		"condition: service_healthy",
+		"3478/udp",
+		"3479/udp",
+	}
+	for _, value := range required {
+		if !strings.Contains(compose, value) {
+			t.Errorf("compose.yml must contain %q", value)
+		}
+	}
+	if strings.Contains(compose, "8080:8080") {
+		t.Fatal("coordinator port 8080 must not be published directly")
+	}
+}
+
+func TestCaddyBlocksInternalAndAdminRoutes(t *testing.T) {
+	data, err := os.ReadFile("Caddyfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := string(data)
+	for _, route := range []string{"/v1/tickets/introspect", "/v1/admin/*"} {
+		if !strings.Contains(config, route) {
+			t.Errorf("Caddyfile must block %s", route)
+		}
+	}
+	if !strings.Contains(config, "reverse_proxy coordinator:8080") {
+		t.Fatal("Caddyfile must proxy public API to the coordinator")
+	}
+}
+
+func TestDockerfileBuildsOnlyServerPrograms(t *testing.T) {
+	data, err := os.ReadFile("Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := string(data)
+	for _, program := range []string{"./cmd/coordinator", "./cmd/stun-server", "./cmd/relay-server"} {
+		if !strings.Contains(file, program) {
+			t.Errorf("Dockerfile must build %s", program)
+		}
+	}
+	for _, forbidden := range []string{"./cmd/client", "./cmd/desktop", "./cmd/wails-desktop"} {
+		if strings.Contains(file, forbidden) {
+			t.Errorf("Dockerfile must not build Windows/client program %s", forbidden)
+		}
+	}
+}
+
+func TestSecretInitializerSupportsNonRootContainers(t *testing.T) {
+	data, err := os.ReadFile("init-secrets.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(data)
+	if !strings.Contains(script, "chmod 700 \"$SECRET_DIR\"") {
+		t.Fatal("secret directory must be private on the host")
+	}
+	if !strings.Contains(script, "chmod 444 \"$path\"") {
+		t.Fatal("file-backed Compose secrets must be readable by the non-root container user")
+	}
+}

@@ -1,0 +1,14 @@
+.git
+.github
+.agents
+.codex
+.env
+bin
+dist
+cmd/wails-desktop/build/bin
+cmd/wails-desktop/frontend/dist
+cmd/wails-desktop/frontend/node_modules
+deploy/docker/.env
+deploy/docker/secrets
+deploy/docker/data
+*.log

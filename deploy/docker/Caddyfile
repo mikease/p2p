@@ -1,0 +1,14 @@
+{$VIRTUAL_LAN_DOMAIN} {
+	encode zstd gzip
+
+	@private path /v1/tickets/introspect /v1/admin/*
+	respond @private 404
+
+	header {
+		-Server
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+	}
+
+	reverse_proxy coordinator:8080
+}

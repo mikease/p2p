@@ -103,6 +103,10 @@ The desktop executable is a local launcher; a shared internet deployment still
 needs one coordinator, STUN service, and relay service. The server release
 folder and `START-SERVER.txt` contain those programs and port requirements.
 
+For a Linux server, the repository now includes a hardened Docker Compose stack
+for the coordinator, STUN, relay, automatic HTTPS, Docker secrets, and
+persistent state. See [`doc/DOCKER_DEPLOYMENT.md`](doc/DOCKER_DEPLOYMENT.md).
+
 ## Repository layout
 
 ```text

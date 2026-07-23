@@ -9,21 +9,34 @@ import (
 	"time"
 
 	"virtual-lan/control/ticket"
+	"virtual-lan/internal/serverconfig"
 	"virtual-lan/transport/packet"
 	"virtual-lan/transport/relay"
 )
 
 func main() {
+	deploymentToken, err := serverconfig.Secret("VIRTUAL_LAN_TOKEN")
+	if err != nil {
+		log.Fatal(err)
+	}
+	ticketSecretValue, err := serverconfig.Secret("VIRTUAL_LAN_TICKET_SECRET")
+	if err != nil {
+		log.Fatal(err)
+	}
+	internalTokenValue, err := serverconfig.Secret("VIRTUAL_LAN_INTERNAL_TOKEN")
+	if err != nil {
+		log.Fatal(err)
+	}
 	defaultIntrospectionURL := os.Getenv("VIRTUAL_LAN_TICKET_INTROSPECTION_URL")
 	if defaultIntrospectionURL == "" {
 		defaultIntrospectionURL = "http://127.0.0.1:8080/v1/tickets/introspect"
 	}
 	listen := flag.String("listen", ":3479", "UDP listen address")
-	token := flag.String("token", os.Getenv("VIRTUAL_LAN_TOKEN"), "shared relay token")
-	ticketSecret := flag.String("ticket-secret", os.Getenv("VIRTUAL_LAN_TICKET_SECRET"), "server-only room ticket signing secret (32+ characters)")
+	token := flag.String("token", deploymentToken, "shared relay token")
+	ticketSecret := flag.String("ticket-secret", ticketSecretValue, "server-only room ticket signing secret (32+ characters)")
 	ticketTTL := flag.Duration("ticket-ttl", 10*time.Minute, "maximum accepted room ticket duration")
 	introspectionURL := flag.String("ticket-introspection-url", defaultIntrospectionURL, "coordinator room ticket introspection endpoint")
-	internalToken := flag.String("internal-token", os.Getenv("VIRTUAL_LAN_INTERNAL_TOKEN"), "server-only introspection token (defaults to ticket secret)")
+	internalToken := flag.String("internal-token", internalTokenValue, "server-only introspection token (defaults to ticket secret)")
 	bandwidthRate := flag.Int64("bandwidth-rate", 32<<20, "per-node relayed payload bytes per second; 0 disables")
 	bandwidthBurst := flag.Int64("bandwidth-burst", 4<<20, "per-node relay burst bytes (minimum 65536)")
 	flag.Parse()

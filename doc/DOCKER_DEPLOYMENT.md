@@ -1,0 +1,190 @@
+# Virtual LAN Docker 公网服务器部署
+
+这套 Compose 同时运行 Virtual LAN 公网侧必需的三个服务：
+
+| 服务 | 公网端口 | 用途 |
+|---|---:|---|
+| Caddy + Coordinator | TCP 80、TCP/UDP 443 | HTTPS/WSS、账号、好友、房间、候选交换与票据签发 |
+| STUN | UDP 3478 | 获取客户端公网 UDP 映射 |
+| Relay | UDP 3479 | P2P 无法建立时转发端到端加密数据包 |
+
+Relay 与 Coordinator 的票据内省只通过 Docker 内部网络通信。公网 Caddy 会拒绝 `/v1/tickets/introspect` 和 `/v1/admin/*`，不会把内部令牌或管理入口暴露给客户端。
+
+## 1. 服务器准备
+
+服务器需要：
+
+- 一个具有公网 IPv4 的 Linux 服务器；建议至少 1 核 CPU、1 GiB 内存。
+- 已安装 Docker Engine 与 Docker Compose v2 插件。
+- 一个域名，例如 `lan.example.com`，其 A 记录指向服务器公网 IPv4；使用 IPv6 时再配置 AAAA。
+- 云厂商安全组和系统防火墙允许 TCP 80、TCP 443、UDP 3478、UDP 3479。UDP 443 只用于 Caddy HTTP/3，可选但建议开放。
+
+中继流量取决于玩家的游戏、文件和语音流量。P2P 直连成功时不会经过服务器；只有失败回退中继时才消耗服务器带宽。
+
+## 2. 准备配置和密钥
+
+在服务器上克隆仓库并进入部署目录：
+
+```bash
+git clone https://github.com/mikease/p2p.git
+cd p2p/deploy/docker
+cp .env.example .env
+```
+
+编辑 `.env`，至少把域名改为自己的真实域名：
+
+```dotenv
+VIRTUAL_LAN_DOMAIN=lan.example.com
+```
+
+生成四个互相独立的 256 位随机密钥：
+
+```bash
+sh init-secrets.sh
+```
+
+脚本不会覆盖已经存在的密钥。它把 `secrets/` 目录设为 `0700`，并把目录内文件设为 `0444`：Compose 的文件型 secret 是只读 bind mount，文件必须可由容器内 UID 65532 读取，而宿主机其他用户仍因无法进入 `0700` 目录而不能读取。`secrets/` 和 `.env` 已被 Git 忽略；不要把它们上传、发送给客户端或写进公开日志。删除 `ticket_secret`、`internal_token` 或 `deployment_token` 会导致现有会话和票据失效，因此升级时必须保留。
+
+允许注册的用户需要在客户端首次引导的“服务器口令”中填写部署口令。部署管理员可在服务器上读取它：
+
+```bash
+cat secrets/deployment_token
+```
+
+只通过可信渠道把这一项交给允许注册的用户。其余三个密钥永远只留在服务器。
+
+## 3. 构建并启动
+
+```bash
+docker compose up -d --build
+docker compose ps
+```
+
+首次启动时 Caddy 会自动申请 HTTPS 证书。DNS 尚未生效、80/443 被占用或防火墙未开放时，证书申请会失败。查看日志：
+
+```bash
+docker compose logs -f --tail=200
+```
+
+健康检查：
+
+```bash
+curl https://lan.example.com/healthz
+```
+
+正常响应：
+
+```json
+{"status":"ok"}
+```
+
+还应确认：
+
+```bash
+docker compose ps
+docker compose logs coordinator --tail=50
+docker compose logs stun --tail=50
+docker compose logs relay --tail=50
+```
+
+Coordinator 应为 `healthy`，STUN 和 Relay 日志应分别显示监听 `:3478` 与 `:3479`。
+
+## 4. 客户端填写
+
+所有玩家客户端使用同一组公网地址：
+
+- 协调服务器：`https://lan.example.com`
+- STUN：`lan.example.com:3478`
+- 中继：`lan.example.com:3479`
+
+客户端只使用 `deployment_token` 完成受控注册/登录。当前首次引导尚未单独提供令牌输入的部署说明时，可由服务运营者通过可信渠道发给获准用户；绝不能把 `ticket_secret`、`internal_token` 或 `admin_token` 发给客户端。
+
+## 5. 更新与回滚
+
+更新代码和镜像：
+
+```bash
+git pull --ff-only
+cd deploy/docker
+docker compose build --pull
+docker compose up -d
+docker image prune
+```
+
+Compose 使用固定名称的持久卷，重新创建容器不会删除账号、好友、房间和审计数据。不要执行 `docker compose down -v`，除非明确要永久删除服务器数据和证书。
+
+回滚时切换到已知可用的 Git 提交，再重新构建：
+
+```bash
+git checkout <commit>
+cd deploy/docker
+docker compose up -d --build
+```
+
+数据库格式升级目前只保证向前兼容，回滚前应先备份数据卷。
+
+## 6. 备份与恢复
+
+账号、好友、房间、加密聊天信封、文件邀请元数据和安全审计位于 `virtual-lan-server-data` 卷。停止协调器后备份可获得一致快照：
+
+```bash
+docker compose stop coordinator relay
+docker run --rm \
+  -v virtual-lan-server-data:/data:ro \
+  -v "$PWD":/backup \
+  alpine:3.20 sh -c 'tar czf /backup/virtual-lan-data-backup.tgz -C /data .'
+docker compose start coordinator relay
+```
+
+同时离线备份 `.env`、`secrets/` 和 `virtual-lan-data-backup.tgz`。恢复到空卷：
+
+```bash
+docker compose down
+docker volume create virtual-lan-server-data
+docker run --rm \
+  -v virtual-lan-server-data:/data \
+  -v "$PWD":/backup:ro \
+  alpine:3.20 sh -c 'tar xzf /backup/virtual-lan-data-backup.tgz -C /data'
+docker compose up -d
+```
+
+备份包含账号和房间元数据，必须按敏感数据加密保存。
+
+## 7. 常用运维
+
+查看资源和日志：
+
+```bash
+docker stats
+docker compose logs -f relay
+docker compose logs -f coordinator
+```
+
+重启单个服务：
+
+```bash
+docker compose restart relay
+```
+
+关闭服务但保留数据：
+
+```bash
+docker compose down
+```
+
+`VIRTUAL_LAN_RELAY_RATE` 默认是每个登记节点每秒 32 MiB，`VIRTUAL_LAN_RELAY_BURST` 默认 4 MiB。服务器带宽不足时可在 `.env` 中降低；设为 `0` 会关闭节点限速，不建议在公网服务器上这样做。
+
+## 8. 安全要求
+
+- 不要额外把 Coordinator 的容器端口 8080 映射到公网；客户端只通过 Caddy HTTPS 访问。
+- `secrets/` 权限应保持为仅部署管理员可读，定期离线备份并建立轮换计划。
+- 管理员接口默认只允许从 Docker 内部网络访问。需要管理账号时，使用受控的 SSH 会话进入服务器，再从 Coordinator 容器内部调用；不要修改 Caddyfile 将 `/v1/admin/*` 暴露到公网。
+- 定期检查 `coordinator-audit.jsonl`、容器重启次数、磁盘占用、出站流量和证书续期状态。
+- 公网开放前仍应验证云安全组、宿主机防火墙、备份恢复和两台真实 Windows 客户端的跨 NAT 直连/中继切换。
+
+## 9. 当前限制
+
+- Docker 镜像包含 Linux amd64/arm64 可构建的 Coordinator、STUN 和 Relay，不包含 Windows 客户端或 Wintun。
+- 当前单机 Compose 使用本地持久卷，不支持多 Coordinator 实例共享状态，也没有数据库集群或多中继全局配额。
+- UDP 服务没有应用层 Docker healthcheck；进程无法绑定端口时容器会直接退出并按策略重启。应通过日志和两台真实客户端进行外部 STUN/Relay 检查。
+- 本地开发环境没有安装 Docker，因此仓库内已完成 Compose YAML 解析、Linux 交叉编译和 Go 自动化验证，但镜像拉取、实际容器构建与公网证书申请必须在装有 Docker 的 Linux 服务器上完成。
