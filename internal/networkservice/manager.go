@@ -29,16 +29,17 @@ type StartRequest struct {
 }
 
 type State struct {
-	Running        bool      `json:"running"`
-	Status         string    `json:"status"`
-	RoomID         string    `json:"room_id,omitempty"`
-	VirtualIP      string    `json:"virtual_ip,omitempty"`
-	DirectPeers    int       `json:"direct_peers"`
-	RelayAvailable bool      `json:"relay_available"`
-	PID            int       `json:"pid,omitempty"`
-	StartedAt      time.Time `json:"started_at,omitempty"`
-	LastError      string    `json:"last_error,omitempty"`
-	Logs           []string  `json:"logs"`
+	Running         bool              `json:"running"`
+	Status          string            `json:"status"`
+	RoomID          string            `json:"room_id,omitempty"`
+	VirtualIP       string            `json:"virtual_ip,omitempty"`
+	DirectPeers     int               `json:"direct_peers"`
+	DirectEndpoints map[string]string `json:"direct_endpoints,omitempty"`
+	RelayAvailable  bool              `json:"relay_available"`
+	PID             int               `json:"pid,omitempty"`
+	StartedAt       time.Time         `json:"started_at,omitempty"`
+	LastError       string            `json:"last_error,omitempty"`
+	Logs            []string          `json:"logs"`
 }
 
 type Manager struct {
@@ -203,14 +204,20 @@ func (manager *Manager) State() State {
 	defer manager.mu.Unlock()
 	state := manager.state
 	state.Logs = append([]string(nil), manager.state.Logs...)
+	state.DirectEndpoints = copyStringMap(manager.state.DirectEndpoints)
 	if manager.command != nil {
 		if encoded, err := os.ReadFile(manager.statusFile); err == nil {
 			var status protocol.ClientStatus
 			if json.Unmarshal(encoded, &status) == nil && status.RoomID == state.RoomID && time.Since(status.UpdatedAt) <= 8*time.Second {
-				state.Status = "connected"
 				state.VirtualIP = status.VirtualIP
 				state.DirectPeers = len(status.DirectPeers)
+				state.DirectEndpoints = copyStringMap(status.DirectEndpoints)
 				state.RelayAvailable = status.RelayAvailable
+				if status.TunReady {
+					state.Status = "connected"
+				} else if state.Status == "error" && state.DirectPeers > 0 {
+					state.Status = "transport_only"
+				}
 			}
 		}
 	}
@@ -252,6 +259,7 @@ func (manager *Manager) wait(command *exec.Cmd) {
 	manager.state.Running = false
 	manager.state.PID = 0
 	manager.state.DirectPeers = 0
+	manager.state.DirectEndpoints = nil
 	manager.state.RelayAvailable = false
 	if err != nil && !wasStopping {
 		manager.state.Status = "error"
@@ -263,6 +271,17 @@ func (manager *Manager) wait(command *exec.Cmd) {
 	}
 	_ = os.Remove(manager.stopFile)
 	_ = os.Remove(manager.statusFile)
+}
+
+func copyStringMap(source map[string]string) map[string]string {
+	if len(source) == 0 {
+		return nil
+	}
+	result := make(map[string]string, len(source))
+	for key, value := range source {
+		result[key] = value
+	}
+	return result
 }
 
 func (manager *Manager) appendLogLocked(message string) {

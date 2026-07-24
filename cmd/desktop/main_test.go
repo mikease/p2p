@@ -578,6 +578,21 @@ func TestClientLogReportsAdapterFailure(t *testing.T) {
 	}
 }
 
+func TestClientLogReportsTransportOnlyWithDirectEndpoint(t *testing.T) {
+	desktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	desktop.scanClient(strings.NewReader(strings.Join([]string{
+		"client: start virtual adapter: configure Wintun: object already exists",
+		"direct path established: peer=bob addr=112.43.49.81:12390",
+	}, "\n")))
+	_, network := desktop.stateSnapshot()
+	if network.Status != "transport_only" || network.DirectPeers != 1 || network.DirectEndpoints["bob"] != "112.43.49.81:12390" {
+		t.Fatalf("unexpected transport-only state: %#v", network)
+	}
+}
+
 func TestRoomTicketFileCanBeAtomicallyReplaced(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "room-ticket.txt")
 	if err := writeRoomTicket(path, "first-ticket"); err != nil {

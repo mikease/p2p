@@ -171,18 +171,54 @@ func TestRelayVoiceSignalRequiresPresenceAndRateLimits(t *testing.T) {
 	}
 	now = now.Add(31 * time.Second)
 	_, _ = store.Authenticate(alice.Token)
-	if _, err := store.RelayVoiceSignal(aliceID, room.ID, bobID, "call_store_01", "signal_offline_01", "invite", envelope); !errors.Is(err, ErrVoiceRecipientOffline) {
+	if _, err := store.RelayVoiceSignal(aliceID, "device-alice-voice-store", room.ID, bobID, "device-bob-voice-store", "call_store_01", "signal_offline_01", "invite", envelope); !errors.Is(err, ErrVoiceRecipientOffline) {
 		t.Fatalf("offline recipient err=%v", err)
 	}
 	_, _ = store.Authenticate(bob.Token)
 	for index := 0; index < 30; index++ {
 		signalID := fmt.Sprintf("signal_rate_%02d", index)
-		if _, err := store.RelayVoiceSignal(aliceID, room.ID, bobID, "call_store_01", signalID, "invite", envelope); err != nil {
+		if _, err := store.RelayVoiceSignal(aliceID, "device-alice-voice-store", room.ID, bobID, "device-bob-voice-store", "call_store_01", signalID, "invite", envelope); err != nil {
 			t.Fatalf("signal %d: %v", index, err)
 		}
 	}
-	if _, err := store.RelayVoiceSignal(aliceID, room.ID, bobID, "call_store_01", "signal_rate_30", "invite", envelope); !errors.Is(err, ErrVoiceSignalRateLimited) {
+	if _, err := store.RelayVoiceSignal(aliceID, "device-alice-voice-store", room.ID, bobID, "device-bob-voice-store", "call_store_01", "signal_rate_30", "invite", envelope); !errors.Is(err, ErrVoiceSignalRateLimited) {
 		t.Fatalf("rate limit err=%v", err)
+	}
+}
+
+func TestRelayVoiceSignalRequiresTargetDevicePresence(t *testing.T) {
+	store, _ := NewStore("")
+	now := time.Date(2026, 7, 25, 12, 0, 0, 0, time.UTC)
+	store.now = func() time.Time { return now }
+	aliceRequest := registerRequest("alice_voice_devices", "Alice", "alice-voice-device", 84)
+	bobFirstRequest := registerRequest("bob_voice_devices", "Bob", "bob-voice-device-one", 85)
+	alice, _ := store.Register(aliceRequest)
+	bobFirst, _ := store.Register(bobFirstRequest)
+	aliceID, _ := store.Authenticate(alice.Token)
+	bobID, _ := store.Authenticate(bobFirst.Token)
+	bobSecondRequest := registerRequest("bob_voice_devices", "Bob", "bob-voice-device-two", 86)
+	bobSecond, err := store.Login(LoginRequest{
+		Username: bobSecondRequest.Username, Password: bobFirstRequest.Password,
+		Credential: bobSecondRequest.Credential, DeviceID: bobSecondRequest.DeviceID,
+		DevicePublicKey: bobSecondRequest.DevicePublicKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room, _ := store.CreateRoom(aliceID, "Voice Device Room")
+	_, _ = store.JoinRoom(bobID, room.InviteCode)
+	now = now.Add(31 * time.Second)
+	_, _ = store.Authenticate(alice.Token)
+	_, _, _ = store.AuthenticateDevice(bobSecond.Token)
+	envelope := protocol.VoiceEnvelope{
+		Version: protocol.VoiceEncryptionVersion, Algorithm: protocol.VoiceEncryptionAlgorithm,
+		Nonce: base64.RawStdEncoding.EncodeToString(make([]byte, 12)), Ciphertext: base64.RawStdEncoding.EncodeToString(make([]byte, 17)),
+	}
+	if _, err := store.RelayVoiceSignal(aliceID, aliceRequest.DeviceID, room.ID, bobID, bobFirstRequest.DeviceID, "call_devices_01", "signal_device_offline", "invite", envelope); !errors.Is(err, ErrVoiceRecipientOffline) {
+		t.Fatalf("offline target device err=%v", err)
+	}
+	if _, err := store.RelayVoiceSignal(aliceID, aliceRequest.DeviceID, room.ID, bobID, bobSecondRequest.DeviceID, "call_devices_01", "signal_device_online", "invite", envelope); err != nil {
+		t.Fatalf("online target device err=%v", err)
 	}
 }
 
@@ -341,6 +377,97 @@ func TestLoginPinsLegacyDevicePublicKeyAndRejectsReplacement(t *testing.T) {
 	}
 }
 
+func TestPasswordLoginRegistersAdditionalDevice(t *testing.T) {
+	store, err := NewStore(filepath.Join(t.TempDir(), "social.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := registerRequest("multi_device", "Multi Device", "device-one", 31)
+	first.Password = "correct horse battery staple"
+	session, err := store.Register(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID, _ := store.Authenticate(session.Token)
+
+	second := registerRequest("multi_device", "Multi Device", "device-two", 32)
+	login, err := store.Login(LoginRequest{
+		Username: second.Username, Password: first.Password, Credential: second.Credential,
+		DeviceID: second.DeviceID, DevicePublicKey: second.DevicePublicKey,
+	})
+	if err != nil {
+		t.Fatalf("register second device through password login: %v", err)
+	}
+	if _, err := store.Authenticate(login.Token); err != nil {
+		t.Fatalf("authenticate second device session: %v", err)
+	}
+	if _, ok := store.state.Users[userID].Devices[first.DeviceID]; !ok {
+		t.Fatal("first device was lost")
+	}
+	if device, ok := store.state.Users[userID].Devices[second.DeviceID]; !ok || device.PublicKey != second.DevicePublicKey {
+		t.Fatal("second device was not bound to account")
+	}
+}
+
+func TestMultiDeviceActionsUseAuthenticatedDevice(t *testing.T) {
+	store, _ := NewStore("")
+	aliceFirst := registerRequest("alice_multi_actions", "Alice", "alice-device-one", 33)
+	aliceFirst.Password = "correct horse battery staple"
+	aliceSession, _ := store.Register(aliceFirst)
+	aliceID, _ := store.Authenticate(aliceSession.Token)
+	aliceSecond := registerRequest("alice_multi_actions", "Alice", "alice-device-two", 34)
+	aliceSecondSession, err := store.Login(LoginRequest{Username: aliceSecond.Username, Password: aliceFirst.Password, Credential: aliceSecond.Credential, DeviceID: aliceSecond.DeviceID, DevicePublicKey: aliceSecond.DevicePublicKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, deviceID, err := store.AuthenticateDevice(aliceSecondSession.Token); err != nil || deviceID != aliceSecond.DeviceID {
+		t.Fatalf("second session device=%q err=%v", deviceID, err)
+	}
+	bobRegistration := registerRequest("bob_multi_actions", "Bob", "bob-device", 35)
+	bob, _ := store.Register(bobRegistration)
+	bobID, _ := store.Authenticate(bob.Token)
+	room, _ := store.CreateRoom(aliceID, "Multi Device Room")
+	_, _ = store.JoinRoom(bobID, room.InviteCode)
+	_, _ = store.Authenticate(bob.Token)
+	envelope := protocol.VoiceEnvelope{Version: protocol.VoiceEncryptionVersion, Algorithm: protocol.VoiceEncryptionAlgorithm, Nonce: base64.RawStdEncoding.EncodeToString(make([]byte, 12)), Ciphertext: base64.RawStdEncoding.EncodeToString(make([]byte, 17))}
+	signal, err := store.RelayVoiceSignal(aliceID, aliceSecond.DeviceID, room.ID, bobID, bobRegistration.DeviceID, "call_multi_01", "signal_multi_01", "invite", envelope)
+	if err != nil || signal.SenderDevicePublicKey != aliceSecond.DevicePublicKey || signal.SenderDeviceID != aliceSecond.DeviceID {
+		t.Fatalf("signal=%#v err=%v", signal, err)
+	}
+	legacyEnvelope := encryptedEnvelope(store, room.ID, 36)
+	if _, _, _, err := store.SendRoomMessage(aliceID, room.ID, "client_multi_legacy", legacyEnvelope); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("multi-device legacy envelope err=%v", err)
+	}
+	if err := store.RemoveDevice(aliceID, aliceSecond.DeviceID, aliceFirst.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Authenticate(aliceSession.Token); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("removed device session err=%v", err)
+	}
+}
+
+func TestFileAcceptPersistsRecipientDevice(t *testing.T) {
+	store, _ := NewStore("")
+	alice, _ := store.Register(registerRequest("alice_file_device", "Alice", "alice-file-device", 37))
+	bobFirst := registerRequest("bob_file_device", "Bob", "bob-file-one", 38)
+	bobFirst.Password = "correct horse battery staple"
+	bob, _ := store.Register(bobFirst)
+	bobSecond := registerRequest("bob_file_device", "Bob", "bob-file-two", 39)
+	_, _ = store.Login(LoginRequest{Username: bobSecond.Username, Password: bobFirst.Password, Credential: bobSecond.Credential, DeviceID: bobSecond.DeviceID, DevicePublicKey: bobSecond.DevicePublicKey})
+	aliceID, _ := store.Authenticate(alice.Token)
+	bobID, _ := store.Authenticate(bob.Token)
+	room, _ := store.CreateRoom(aliceID, "Device File Room")
+	_, _ = store.JoinRoom(bobID, room.InviteCode)
+	transfer, _, err := store.ProposeFile(aliceID, room.ID, FileProposal{RecipientID: bobID, SenderNodeID: "alice-file-device", FileName: "file.bin", Size: 1, SHA256: strings.Repeat("a", 64), ChunkSize: FileChunkSize, SenderPort: 32145, AccessToken: strings.Repeat("t", 43)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, _, err := store.UpdateFileTransferForDevice(bobID, bobSecond.DeviceID, transfer.ID, "accept")
+	if err != nil || accepted.RecipientNodeID != bobSecond.DeviceID {
+		t.Fatalf("accepted=%#v err=%v", accepted, err)
+	}
+}
+
 func TestPasswordLoginRotatesCredentialAndMigratesLegacyAccount(t *testing.T) {
 	store, _ := NewStore("")
 	registration := registerRequest("password_user", "Password User", "device-password", 12)
@@ -483,14 +610,14 @@ func TestFileTransferRequiresRoomConsentAndValidStateTransitions(t *testing.T) {
 		SenderPort: 32145, AccessToken: strings.Repeat("t", 43),
 	}
 	transfer, recipients, err := store.ProposeFile(aliceID, room.ID, proposal)
-	if err != nil || transfer.Status != "proposed" || transfer.TotalChunks != 2 || transfer.RecipientNodeID != "device-bob-files" || len(recipients) != 1 || recipients[0] != bobID {
+	if err != nil || transfer.Status != "proposed" || transfer.TotalChunks != 2 || transfer.RecipientNodeID != "" || len(recipients) != 1 || recipients[0] != bobID {
 		t.Fatalf("proposal=%#v recipients=%v err=%v", transfer, recipients, err)
 	}
 	if _, _, err := store.UpdateFileTransfer(aliceID, transfer.ID, "accept"); !errors.Is(err, ErrFileTransferConflict) {
 		t.Fatalf("sender accepted its own proposal: %v", err)
 	}
 	accepted, _, err := store.UpdateFileTransfer(bobID, transfer.ID, "accept")
-	if err != nil || accepted.Status != "accepted" {
+	if err != nil || accepted.Status != "accepted" || accepted.RecipientNodeID != "device-bob-files" {
 		t.Fatalf("accept=%#v err=%v", accepted, err)
 	}
 	if _, _, err := store.UpdateFileTransfer(aliceID, transfer.ID, "complete"); !errors.Is(err, ErrFileTransferConflict) {
@@ -535,6 +662,69 @@ func TestFileTransferRejectsUnsafeNamesAndWrongSenderDevice(t *testing.T) {
 	proposal.SenderNodeID = "device-other"
 	if _, _, err := store.ProposeFile(aliceID, room.ID, proposal); !errors.Is(err, ErrRoomAccessDenied) {
 		t.Fatalf("wrong sender device error=%v", err)
+	}
+}
+
+func TestPersistenceFailuresRollBackMultiDeviceMutations(t *testing.T) {
+	store, err := NewStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	failingPath := t.TempDir() // Renaming the state file over a directory must fail.
+	first := registerRequest("rollback_user", "Rollback", "device-rollback-1", 41)
+	store.path = failingPath
+	if _, err := store.Register(first); err == nil {
+		t.Fatal("registration unexpectedly succeeded with an unwritable state target")
+	}
+	if len(store.state.Users) != 0 || len(store.state.Usernames) != 0 || len(store.state.Sessions) != 0 || len(store.state.SessionDevices) != 0 {
+		t.Fatalf("failed registration leaked in-memory state: %#v", store.state)
+	}
+
+	store.path = ""
+	firstSession, err := store.Register(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID, err := store.Authenticate(firstSession.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := registerRequest(first.Username, first.DisplayName, "device-rollback-2", 42)
+	secondLogin := LoginRequest{
+		Username: first.Username, Password: first.Password, Credential: second.Credential,
+		DeviceID: second.DeviceID, DevicePublicKey: second.DevicePublicKey,
+	}
+	store.path = failingPath
+	if _, err := store.Login(secondLogin); err == nil {
+		t.Fatal("device login unexpectedly succeeded with an unwritable state target")
+	}
+	if len(store.state.Users[userID].Devices) != 1 || len(store.state.Sessions) != 1 {
+		t.Fatalf("failed login leaked device or session: user=%#v sessions=%#v", store.state.Users[userID], store.state.Sessions)
+	}
+
+	store.path = ""
+	secondSession, err := store.Login(secondLogin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	room, err := store.CreateRoom(userID, "Rollback Room")
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalVersion := store.state.Users[userID].SecurityVersion
+	originalEpoch := store.state.Rooms[room.ID].ChatKeyEpoch
+	store.path = failingPath
+	if err := store.RemoveDevice(userID, second.DeviceID, first.DeviceID); err == nil {
+		t.Fatal("device removal unexpectedly succeeded with an unwritable state target")
+	}
+	if len(store.state.Users[userID].Devices) != 2 || store.state.Users[userID].SecurityVersion != originalVersion || store.state.Rooms[room.ID].ChatKeyEpoch != originalEpoch {
+		t.Fatalf("failed removal was not rolled back: user=%#v room=%#v", store.state.Users[userID], store.state.Rooms[room.ID])
+	}
+	if _, _, err := store.AuthenticateDevice(firstSession.Token); err != nil {
+		t.Fatalf("failed removal revoked first device session: %v", err)
+	}
+	if _, deviceID, err := store.AuthenticateDevice(secondSession.Token); err != nil || deviceID != second.DeviceID {
+		t.Fatalf("second device session changed after rollback: device=%q err=%v", deviceID, err)
 	}
 }
 

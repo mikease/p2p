@@ -67,6 +67,28 @@ func TestHeartbeatRemovesExpiredPeers(t *testing.T) {
 	}
 }
 
+func TestHeartbeatReclaimsExpiredLease(t *testing.T) {
+	now := time.Date(2026, 7, 25, 0, 0, 0, 0, time.UTC)
+	store, err := NewStoreWithPrefix(time.Second, netip.MustParsePrefix("10.231.0.0/30"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.now = func() time.Time { return now }
+	store.leaseTTL = time.Second
+	first, err := store.Heartbeat(protocol.HeartbeatRequest{Room: "room", NodeID: "first", PublicKey: "key-first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Second)
+	second, err := store.Heartbeat(protocol.HeartbeatRequest{Room: "room", NodeID: "second", PublicKey: "key-second"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.VirtualIP != first.VirtualIP {
+		t.Fatalf("reclaimed IP=%s want %s", second.VirtualIP, first.VirtualIP)
+	}
+}
+
 func TestHeartbeatRejectsLiveNodeKeyChange(t *testing.T) {
 	s := NewStore(time.Minute)
 	_, _ = s.Heartbeat(protocol.HeartbeatRequest{Room: "r", NodeID: "a", PublicKey: "key-a"})

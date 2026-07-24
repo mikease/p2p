@@ -725,6 +725,11 @@ select { cursor: pointer; }
 .account-card p { margin: 3px 0 0; color: var(--muted); font-size: 9px; }
 .account-card header > i { width: 8px; height: 8px; border-radius: 50%; background: var(--success); box-shadow: 0 0 9px var(--success); }
 .account-card dl { padding-left: 0; padding-right: 0; }
+.account-devices { margin: 4px 0 14px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
+.account-devices h3 { margin: 0 0 8px; font-size: 10px; color: var(--muted); }
+.account-devices > div { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 0; }
+.account-devices span { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.account-devices small { overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
 .config-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .config-card p { color: var(--muted); font-size: 9px; line-height: 1.55; }
 .network-overview dl { padding: 0; }

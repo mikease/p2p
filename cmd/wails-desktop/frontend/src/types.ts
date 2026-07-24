@@ -43,11 +43,12 @@ export interface NetworkPeer {
 }
 
 export interface NetworkState {
-  status: 'stopped' | 'starting' | 'connected' | 'stopping' | 'error'
+  status: 'stopped' | 'starting' | 'connected' | 'transport_only' | 'stopping' | 'error'
   room_id?: string
   room_name?: string
   virtual_ip?: string
   direct_peers: number
+  direct_endpoints?: Record<string, string>
   relay_available: boolean
   peers: NetworkPeer[]
   last_error?: string
@@ -67,8 +68,16 @@ export interface BootstrapState {
   setup_required: boolean
   config: PublicConfig
   snapshot?: Snapshot
+  devices?: DeviceView[]
   network: NetworkState
   error?: string
+}
+
+export interface DeviceView {
+  id: string
+  public_key: string
+  created_at: string
+  current: boolean
 }
 
 export interface PreflightState {
@@ -127,6 +136,8 @@ export interface VoiceSignal {
   id: string
   room_id: string
   recipient_id: string
+  recipient_device_id: string
+  sender_device_id: string
   call_id: string
   kind: 'invite' | 'accept' | 'reject' | 'busy' | 'hangup'
   sender: UserView

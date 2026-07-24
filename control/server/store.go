@@ -17,13 +17,16 @@ var (
 )
 
 type Store struct {
-	mu     sync.Mutex
-	rooms  map[string]map[string]protocol.Peer
-	ttl    time.Duration
-	now    func() time.Time
-	prefix netip.Prefix
-	next   netip.Addr
-	leases map[string]netip.Addr
+	mu        sync.Mutex
+	rooms     map[string]map[string]protocol.Peer
+	ttl       time.Duration
+	now       func() time.Time
+	prefix    netip.Prefix
+	next      netip.Addr
+	leases    map[string]netip.Addr
+	leaseSeen map[string]time.Time
+	leaseTTL  time.Duration
+	free      []netip.Addr
 }
 
 func NewStore(ttl time.Duration) *Store {
@@ -42,6 +45,7 @@ func NewStoreWithPrefix(ttl time.Duration, prefix netip.Prefix) (*Store, error) 
 	return &Store{
 		rooms: make(map[string]map[string]protocol.Peer), ttl: ttl, now: time.Now,
 		prefix: prefix, next: prefix.Addr().Next(), leases: make(map[string]netip.Addr),
+		leaseSeen: make(map[string]time.Time), leaseTTL: 24 * time.Hour,
 	}, nil
 }
 
@@ -49,6 +53,7 @@ func (s *Store) Heartbeat(req protocol.HeartbeatRequest) (protocol.HeartbeatResp
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
+	s.reclaimLeases(now)
 	room := s.rooms[req.Room]
 	if room == nil {
 		room = make(map[string]protocol.Peer)
@@ -62,7 +67,7 @@ func (s *Store) Heartbeat(req protocol.HeartbeatRequest) (protocol.HeartbeatResp
 	if current, ok := room[req.NodeID]; ok && current.PublicKey != req.PublicKey {
 		return protocol.HeartbeatResponse{}, ErrPublicKeyConflict
 	}
-	virtualIP, err := s.virtualIP(req.Room, req.NodeID)
+	virtualIP, err := s.virtualIP(req.Room, req.NodeID, now)
 	if err != nil {
 		return protocol.HeartbeatResponse{}, err
 	}
@@ -82,9 +87,17 @@ func (s *Store) Heartbeat(req protocol.HeartbeatRequest) (protocol.HeartbeatResp
 	}, nil
 }
 
-func (s *Store) virtualIP(room, nodeID string) (netip.Addr, error) {
+func (s *Store) virtualIP(room, nodeID string, now time.Time) (netip.Addr, error) {
 	key := room + "\x00" + nodeID
 	if ip, ok := s.leases[key]; ok {
+		s.leaseSeen[key] = now
+		return ip, nil
+	}
+	if len(s.free) > 0 {
+		ip := s.free[len(s.free)-1]
+		s.free = s.free[:len(s.free)-1]
+		s.leases[key] = ip
+		s.leaseSeen[key] = now
 		return ip, nil
 	}
 	// The first and last IPv4 addresses in a prefix are not assigned so the
@@ -96,7 +109,21 @@ func (s *Store) virtualIP(room, nodeID string) (netip.Addr, error) {
 	ip := s.next
 	s.next = s.next.Next()
 	s.leases[key] = ip
+	s.leaseSeen[key] = now
 	return ip, nil
+}
+
+func (s *Store) reclaimLeases(now time.Time) {
+	for key, seen := range s.leaseSeen {
+		if now.Sub(seen) <= s.leaseTTL {
+			continue
+		}
+		if ip, exists := s.leases[key]; exists {
+			s.free = append(s.free, ip)
+			delete(s.leases, key)
+		}
+		delete(s.leaseSeen, key)
+	}
 }
 
 func lastAddress(prefix netip.Prefix) netip.Addr {

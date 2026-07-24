@@ -72,6 +72,7 @@ func (d *Desktop) listFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	status, _ := d.readClientStatus("")
 	result := make([]publicFileTransfer, 0, len(transfers))
+	roomID := strings.TrimSpace(r.URL.Query().Get("room_id"))
 	for _, transfer := range transfers {
 		d.applyFileEvent(transfer)
 		if transfer.Status == "accepted" {
@@ -80,7 +81,9 @@ func (d *Desktop) listFiles(w http.ResponseWriter, r *http.Request) {
 		if transfer.Status == "proposed" || transfer.Status == "accepted" {
 			d.syncFileCancellation(transfer.ID)
 		}
-		result = append(result, d.publicFileTransferWithStatus(transfer, status))
+		if roomID == "" || transfer.RoomID == roomID {
+			result = append(result, d.publicFileTransferWithStatus(transfer, status))
+		}
 	}
 	writeLocalJSON(w, http.StatusOK, map[string]any{"transfers": result})
 }

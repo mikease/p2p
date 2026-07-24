@@ -264,16 +264,21 @@ func (a *app) heartbeat(ctx context.Context) error {
 	a.peersMu.Unlock()
 	if a.statusFile != "" {
 		directPeers := make([]string, 0, len(validatedPeers))
+		directEndpoints := make(map[string]string)
 		for _, peer := range validatedPeers {
-			if _, direct := a.paths.Direct(peer.NodeID); direct {
+			if endpoint, direct := a.paths.Direct(peer.NodeID); direct {
 				directPeers = append(directPeers, peer.NodeID)
+				directEndpoints[peer.NodeID] = endpoint.String()
 			}
 		}
 		sort.Strings(directPeers)
+		a.tunMu.RLock()
+		tunReady := a.wgEngine != nil
+		a.tunMu.RUnlock()
 		status := protocol.ClientStatus{
 			RoomID: a.room, NodeID: a.nodeID, VirtualIP: result.VirtualIP, Network: result.Network,
-			Peers: append([]protocol.Peer(nil), validatedPeers...), DirectPeers: directPeers,
-			RelayAvailable: a.relayAvailable(), UpdatedAt: time.Now().UTC(),
+			Peers: append([]protocol.Peer(nil), validatedPeers...), DirectPeers: directPeers, DirectEndpoints: directEndpoints,
+			RelayAvailable: a.relayAvailable(), TunReady: tunReady, UpdatedAt: time.Now().UTC(),
 		}
 		if err := writeClientStatus(a.statusFile, status); err != nil {
 			a.logger.Printf("write client status: %v", err)
@@ -1008,11 +1013,28 @@ func (a *app) startTun(ctx context.Context) error {
 	if err != nil {
 		return failed(err)
 	}
-	packetDevice, err := virtualtun.OpenWintun(a.tunDLL, a.tunName)
+	// A unique adapter name avoids collisions with stale/hidden Wintun
+	// interfaces left behind by VPN clients, earlier crashes, or concurrent
+	// Virtual LAN processes on machines with complex networking setups.
+	adapterName := fmt.Sprintf("VirtualLAN-%d", time.Now().UnixNano())
+	packetDevice, err := virtualtun.OpenWintun(a.tunDLL, adapterName)
 	if err != nil {
 		return failed(fmt.Errorf("open Wintun: %w", err))
 	}
-	if err := virtualtun.ConfigureIPv4(ctx, a.tunName, address, network, mtu); err != nil {
+	// Windows can expose the adapter handle before the IP Helper/netsh layers
+	// have finished registering the interface. Give those layers time to catch
+	// up, while still allowing shutdown to cancel immediately.
+	registrationDelay := time.NewTimer(time.Second)
+	select {
+	case <-ctx.Done():
+		if !registrationDelay.Stop() {
+			<-registrationDelay.C
+		}
+		_ = packetDevice.Close()
+		return failed(ctx.Err())
+	case <-registrationDelay.C:
+	}
+	if err := virtualtun.ConfigureIPv4(ctx, adapterName, address, network, mtu); err != nil {
 		_ = packetDevice.Close()
 		return failed(fmt.Errorf("configure Wintun: %w", err))
 	}
@@ -1029,10 +1051,14 @@ func (a *app) startTun(ctx context.Context) error {
 		return true, nil
 	}
 	engine, err := overlaywg.NewEngine(
-		a.identity.PrivateKey(), packetDevice, a.tunName, mtu,
+		a.identity.PrivateKey(), packetDevice, adapterName, mtu,
 		a.sendWireGuard, intercept, a.logger.Printf,
 	)
 	if err != nil {
+		// NewEngine normally closes an adapter after a partial wireguard-go
+		// startup. Close defensively as well for validation failures that happen
+		// before ownership is transferred.
+		_ = packetDevice.Close()
 		return failed(fmt.Errorf("initialize WireGuard: %w", err))
 	}
 	a.tunMu.Lock()
@@ -1040,7 +1066,7 @@ func (a *app) startTun(ctx context.Context) error {
 	a.tunAddress = address
 	a.tunNetwork = network
 	a.tunMu.Unlock()
-	a.logger.Printf("WireGuard ready: adapter=%s address=%s network=%s mtu=%d", a.tunName, address, network, mtu)
+	a.logger.Printf("WireGuard ready: adapter=%s address=%s network=%s mtu=%d", adapterName, address, network, mtu)
 	return nil
 }
 
