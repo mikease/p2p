@@ -19,6 +19,7 @@ const storedPage = localStorage.getItem('activePage') as Page | null
 const previewParams = visualPreview ? new URLSearchParams(window.location.search) : null
 const previewPage = previewParams?.get('page') as Page | null
 const previewSetupStep = Math.min(4, Math.max(0, Number(previewParams?.get('setup') || 0)))
+const previewTheme = previewParams?.get('theme')
 
 const state = ref<BootstrapState | null>(null)
 const preflight = ref<PreflightState | null>(null)
@@ -29,7 +30,7 @@ const busy = ref(false)
 const serviceError = ref('')
 const toastMessage = ref('')
 const toastError = ref(false)
-const dark = ref(localStorage.getItem('theme') !== 'light')
+const dark = ref(previewTheme ? previewTheme !== 'light' : localStorage.getItem('theme') !== 'light')
 const setupStep = ref(previewSetupStep || 1)
 const setupMode = ref<'register' | 'login'>('register')
 const setupPassword = ref('')
@@ -581,6 +582,8 @@ onBeforeUnmount(() => {
       <main class="main-content">
         <div v-if="serviceError" class="error-banner" role="alert"><AppIcon name="alert" :size="16" /><span>{{ serviceError }}</span></div>
 
+        <Transition name="page" mode="out-in">
+        <div :key="activePage" class="page-stage">
         <section v-if="activePage === 'home'" class="page home-page">
           <header class="home-header"><div><p>{{ greeting }}</p><h1>现在能不能和朋友一起玩？</h1></div><span class="connection-chip" :class="network?.status"><i></i>{{ networkLabel }}</span></header>
           <div class="home-grid">
@@ -649,6 +652,8 @@ onBeforeUnmount(() => {
           <div v-else-if="settingsTab === 'network'" class="settings-grid"><article class="panel config-card"><h2>自动网络配置</h2><label>协调服务器 URL<input :value="state?.config.coordinator_url" readonly></label><div class="config-pair"><label>STUN 地址<input :value="state?.config.stun" readonly></label><label>中继地址<input :value="state?.config.relay" readonly></label></div><p>旧版默认地址会在启动时自动升级；只有自建部署才需要手工修改。</p></article><article class="panel network-overview"><h2>当前连接</h2><dl><div><dt>虚拟网卡状态</dt><dd :class="network?.status">{{ networkLabel }}</dd></div><div><dt>虚拟 IP</dt><dd>{{ network?.virtual_ip || '—' }}</dd></div><div><dt>P2P 直连数量</dt><dd>{{ network?.direct_peers || 0 }}</dd></div><div><dt>中继回退</dt><dd>{{ network?.relay_available ? '服务器已确认' : '未确认可达' }}</dd></div></dl></article></div>
           <div v-else class="logs-layout"><article class="panel diagnostics-summary"><h2>诊断摘要</h2><div><span>运行状态<strong>{{ network?.status }}</strong></span><span>虚拟 IP<strong>{{ network?.virtual_ip || '—' }}</strong></span><span>直连路径<strong>{{ network?.direct_peers || 0 }}</strong></span><span>中继状态<strong>{{ network?.relay_available ? '服务器已确认' : '未确认可达' }}</strong></span></div></article><article class="panel log-console"><header><h2>网络日志</h2><span>只用于排查连接问题</span></header><pre>{{ network?.logs?.join('\n') || '等待连接…' }}</pre></article></div>
         </section>
+        </div>
+        </Transition>
       </main>
 
       <footer class="statusbar"><span>Virtual LAN · {{ state?.error ? '服务异常' : '核心服务正常' }}</span><div><span>{{ selectedRoomConnected ? '虚拟网络已连接' : '虚拟网络未连接' }}</span><b>{{ network?.virtual_ip || '—' }}</b></div></footer>
