@@ -25,7 +25,6 @@ func TestSocialAPIRegistrationAndAuthenticatedSnapshot(t *testing.T) {
 
 	body, _ := json.Marshal(registerRequest("alice", "Alice", "device-alice", 9))
 	request := httptest.NewRequest(http.MethodPost, "/v1/social/register", bytes.NewReader(body))
-	request.Header.Set("X-Virtual-LAN-Token", "server-secret")
 	recorder := httptest.NewRecorder()
 	mux.ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusCreated {

@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
 	"virtual-lan/control/protocol"
 )
 
@@ -68,6 +69,7 @@ type User struct {
 	Disabled        bool      `json:"disabled,omitempty"`
 	SecurityVersion uint64    `json:"security_version"`
 	CredentialHash  string    `json:"credential_hash"`
+	PasswordHash    string    `json:"password_hash,omitempty"`
 	CreatedAt       time.Time `json:"created_at"`
 }
 
@@ -368,6 +370,7 @@ type RegisterRequest struct {
 	DeviceID        string `json:"device_id"`
 	DevicePublicKey string `json:"device_public_key"`
 	Credential      string `json:"credential"`
+	Password        string `json:"password,omitempty"`
 }
 
 type LoginRequest struct {
@@ -375,6 +378,7 @@ type LoginRequest struct {
 	Credential      string `json:"credential"`
 	DeviceID        string `json:"device_id"`
 	DevicePublicKey string `json:"device_public_key"`
+	Password        string `json:"password,omitempty"`
 }
 
 type Session struct {
@@ -402,6 +406,10 @@ func (s *Store) Register(req RegisterRequest) (Session, error) {
 	if err != nil {
 		return Session{}, err
 	}
+	passwordHash, err := hashPassword(req.Password)
+	if err != nil {
+		return Session{}, err
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -421,7 +429,7 @@ func (s *Store) Register(req RegisterRequest) (Session, error) {
 	user := &User{
 		ID: userID, Username: username, DisplayName: displayName, DeviceID: req.DeviceID,
 		DevicePublicKey: req.DevicePublicKey, SecurityVersion: 1,
-		CredentialHash: credentialHash, CreatedAt: now,
+		CredentialHash: credentialHash, PasswordHash: passwordHash, CreatedAt: now,
 	}
 	s.state.Users[userID] = user
 	s.state.Usernames[username] = userID
@@ -446,21 +454,67 @@ func (s *Store) Login(req LoginRequest) (Session, error) {
 		return Session{}, ErrUnauthorized
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	userID := s.state.Usernames[username]
 	user := s.state.Users[userID]
-	if user == nil || user.DeviceID != req.DeviceID || subtle.ConstantTimeCompare([]byte(user.CredentialHash), []byte(credentialHash)) != 1 {
+	if user == nil || user.DeviceID != req.DeviceID {
+		s.mu.Unlock()
 		return Session{}, ErrUnauthorized
 	}
 	if user.Disabled {
+		s.mu.Unlock()
 		return Session{}, ErrAccountDisabled
 	}
-	if user.DevicePublicKey == "" {
-		// Migrate accounts created before public-key pinning after both the
-		// local credential and registered node ID have been verified.
-		user.DevicePublicKey = req.DevicePublicKey
-	} else if subtle.ConstantTimeCompare([]byte(user.DevicePublicKey), []byte(req.DevicePublicKey)) != 1 {
+	userSnapshot := *user
+	s.mu.Unlock()
+	if userSnapshot.DevicePublicKey != "" && subtle.ConstantTimeCompare([]byte(userSnapshot.DevicePublicKey), []byte(req.DevicePublicKey)) != 1 {
 		return Session{}, ErrUnauthorized
+	}
+	credentialMatches := subtle.ConstantTimeCompare([]byte(userSnapshot.CredentialHash), []byte(credentialHash)) == 1
+	migratedPasswordHash := ""
+	if req.Password == "" {
+		if !credentialMatches {
+			return Session{}, ErrUnauthorized
+		}
+	} else if userSnapshot.PasswordHash == "" {
+		// Accounts created by older clients can opt into password login only
+		// after their existing device credential has also been verified.
+		if !credentialMatches {
+			return Session{}, ErrUnauthorized
+		}
+		passwordHash, hashErr := hashPassword(req.Password)
+		if hashErr != nil {
+			return Session{}, ErrUnauthorized
+		}
+		migratedPasswordHash = passwordHash
+	} else {
+		if !validPassword(req.Password) || bcrypt.CompareHashAndPassword([]byte(userSnapshot.PasswordHash), []byte(req.Password)) != nil {
+			return Session{}, ErrUnauthorized
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user = s.state.Users[userID]
+	if user == nil || user.DeviceID != req.DeviceID || user.Disabled || user.PasswordHash != userSnapshot.PasswordHash {
+		return Session{}, ErrUnauthorized
+	}
+	if user.DevicePublicKey != "" && subtle.ConstantTimeCompare([]byte(user.DevicePublicKey), []byte(req.DevicePublicKey)) != 1 {
+		return Session{}, ErrUnauthorized
+	}
+	if (req.Password == "" || userSnapshot.PasswordHash == "") && subtle.ConstantTimeCompare([]byte(user.CredentialHash), []byte(credentialHash)) != 1 {
+		return Session{}, ErrUnauthorized
+	}
+	if migratedPasswordHash != "" {
+		user.PasswordHash = migratedPasswordHash
+	} else if req.Password != "" {
+		// A verified password may restore a lost local data-plane credential,
+		// while the pinned device identity prevents another machine taking over.
+		user.CredentialHash = credentialHash
+	}
+	if user.DevicePublicKey == "" {
+		// Migrate accounts created before public-key pinning only after the
+		// local credential or password has also been verified.
+		user.DevicePublicKey = req.DevicePublicKey
 	}
 	token, err := s.issueSessionLocked(userID)
 	if err != nil {
@@ -497,6 +551,26 @@ func hashCredential(encoded string) (string, error) {
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+func validPassword(password string) bool {
+	length := len([]byte(password))
+	return length >= 8 && length <= 64 && !strings.ContainsAny(password, "\x00\r\n")
+}
+
+func hashPassword(password string) (string, error) {
+	if password == "" {
+		// Preserve compatibility with accounts created by older trusted clients.
+		return "", nil
+	}
+	if !validPassword(password) {
+		return "", ErrInvalidInput
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return "", ErrInvalidInput
+	}
+	return string(hash), nil
 }
 
 func (s *Store) issueSessionLocked(userID string) (string, error) {

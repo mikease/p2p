@@ -19,6 +19,8 @@ import (
 type API struct {
 	Store           *Store
 	DeploymentToken string
+	AllowRegister   func(string) bool
+	AllowLogin      func(string) bool
 	Logger          *log.Logger
 	Audit           *audit.Logger
 	Tickets         *ticket.Manager
@@ -48,12 +50,17 @@ func (a *API) Register(mux *http.ServeMux) {
 }
 
 func (a *API) register(w http.ResponseWriter, r *http.Request) {
-	if !a.authorizeDeployment(r) {
-		writeError(w, ErrUnauthorized)
+	if a.AllowRegister != nil && !a.AllowRegister(authRateKey(r)) {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "account registration rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
 	var request RegisterRequest
 	if !decodeJSON(w, r, &request) {
+		return
+	}
+	if request.Password == "" && !a.authorizeDeployment(r) {
+		writeError(w, ErrUnauthorized)
 		return
 	}
 	session, err := a.Store.Register(request)
@@ -67,12 +74,17 @@ func (a *API) register(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) login(w http.ResponseWriter, r *http.Request) {
-	if !a.authorizeDeployment(r) {
-		writeError(w, ErrUnauthorized)
+	if a.AllowLogin != nil && !a.AllowLogin(authRateKey(r)) {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "account login rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
 	var request LoginRequest
 	if !decodeJSON(w, r, &request) {
+		return
+	}
+	if request.Password == "" && !a.authorizeDeployment(r) {
+		writeError(w, ErrUnauthorized)
 		return
 	}
 	session, err := a.Store.Login(request)
@@ -416,6 +428,14 @@ func (a *API) authorizeDeployment(r *http.Request) bool {
 	}
 	got := r.Header.Get("X-Virtual-LAN-Token")
 	return subtle.ConstantTimeCompare([]byte(got), []byte(a.DeploymentToken)) == 1
+}
+
+func authRateKey(r *http.Request) string {
+	forwarded := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+	if address := strings.TrimSpace(forwarded[len(forwarded)-1]); address != "" {
+		return address
+	}
+	return r.RemoteAddr
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {

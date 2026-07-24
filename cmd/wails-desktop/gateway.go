@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -127,6 +128,12 @@ func (g *Gateway) Call(method, path, body string) (string, error) {
 		return "", err
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		var envelope struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(encoded, &envelope) == nil && strings.TrimSpace(envelope.Error) != "" {
+			return "", errors.New(strings.TrimSpace(envelope.Error))
+		}
 		return "", fmt.Errorf("desktop service returned %d: %s", response.StatusCode, strings.TrimSpace(string(encoded)))
 	}
 	return string(encoded), nil

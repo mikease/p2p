@@ -10,8 +10,8 @@ type rateBucket struct {
 	last   time.Time
 }
 
-// RateLimiter is a per-source token bucket used for the internal ticket
-// introspection endpoint. It is intentionally local to each coordinator.
+// RateLimiter is a per-source token bucket used by coordinator endpoints. It
+// is intentionally local to each coordinator process.
 type RateLimiter struct {
 	mu      sync.Mutex
 	rate    float64

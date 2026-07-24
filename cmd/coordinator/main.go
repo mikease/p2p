@@ -51,6 +51,10 @@ func main() {
 	adminToken := flag.String("admin-token", adminTokenValue, "server-only account administration token (32+ characters enables admin API)")
 	introspectionRate := flag.Int("introspection-rate", 200, "ticket introspection requests per second per source")
 	introspectionBurst := flag.Int("introspection-burst", 400, "ticket introspection burst per source")
+	registerRate := flag.Int("register-rate", 1, "account registrations per second per source")
+	registerBurst := flag.Int("register-burst", 3, "account registration burst per source")
+	loginRate := flag.Int("login-rate", 5, "account login attempts per second per source")
+	loginBurst := flag.Int("login-burst", 10, "account login burst per source")
 	ticketTTL := flag.Duration("ticket-ttl", 10*time.Minute, "short-lived room ticket duration")
 	flag.Parse()
 
@@ -87,9 +91,12 @@ func main() {
 	if err != nil {
 		logger.Fatalf("configure security audit: %v", err)
 	}
+	registerLimiter := controlserver.NewRateLimiter(*registerRate, *registerBurst)
+	loginLimiter := controlserver.NewRateLimiter(*loginRate, *loginBurst)
 	socialAPI := &social.API{
 		Store: socialStore, DeploymentToken: *token, Logger: logger,
 		Audit: auditLogger, Tickets: ticketManager, Events: social.NewEventHub(),
+		AllowRegister: registerLimiter.Allow, AllowLogin: loginLimiter.Allow,
 	}
 	api := &controlserver.HTTP{
 		Store: store, Token: *token, InternalToken: *internalToken, AdminToken: *adminToken,

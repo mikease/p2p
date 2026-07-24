@@ -92,16 +92,32 @@ func TestDesktopSetupCreateRoomAndBootstrap(t *testing.T) {
 	desktop.registerAPI(localMux)
 
 	setup := map[string]string{
-		"coordinator_url":  remote.URL,
-		"stun":             "stun.example.test:3478",
-		"relay":            "relay.example.test:3479",
-		"deployment_token": "server-secret",
-		"username":         "alice_player",
-		"tun_name":         "VirtualLAN-Test",
+		"coordinator_url": remote.URL,
+		"stun":            "stun.example.test:3478",
+		"relay":           "relay.example.test:3479",
+		"username":        "alice_player",
+		"mode":            "register",
+		"password":        "correct-horse-2026",
+		"tun_name":        "VirtualLAN-Test",
 	}
 	response := localJSONRequest(t, localMux, http.MethodPost, "/api/setup", setup)
 	if response.Code != http.StatusOK {
 		t.Fatalf("setup status=%d body=%s", response.Code, response.Body.String())
+	}
+	response = localJSONRequest(t, localMux, http.MethodPost, "/api/logout", map[string]string{})
+	if response.Code != http.StatusOK {
+		t.Fatalf("logout status=%d body=%s", response.Code, response.Body.String())
+	}
+	setup["mode"] = "login"
+	setup["password"] = "wrong-password"
+	response = localJSONRequest(t, localMux, http.MethodPost, "/api/setup", setup)
+	if response.Code != http.StatusBadGateway || !strings.Contains(response.Body.String(), "401 Unauthorized") {
+		t.Fatalf("wrong-password status=%d body=%s", response.Code, response.Body.String())
+	}
+	setup["password"] = "correct-horse-2026"
+	response = localJSONRequest(t, localMux, http.MethodPost, "/api/setup", setup)
+	if response.Code != http.StatusOK {
+		t.Fatalf("login status=%d body=%s", response.Code, response.Body.String())
 	}
 
 	response = localJSONRequest(t, localMux, http.MethodPost, "/api/rooms", map[string]string{"name": "Weekend Game"})

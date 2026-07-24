@@ -43,15 +43,15 @@ VIRTUAL_LAN_DOMAIN=lan.example.com
 sh init-secrets.sh
 ```
 
-脚本不会覆盖已经存在的密钥。它把 `secrets/` 目录设为 `0700`，并把目录内文件设为 `0444`：Compose 的文件型 secret 是只读 bind mount，文件必须可由容器内 UID 65532 读取，而宿主机其他用户仍因无法进入 `0700` 目录而不能读取。`secrets/` 和 `.env` 已被 Git 忽略；不要把它们上传、发送给客户端或写进公开日志。删除 `ticket_secret`、`internal_token` 或 `deployment_token` 会导致现有会话和票据失效，因此升级时必须保留。
+脚本不会覆盖已经存在的密钥。它把 `secrets/` 目录设为 `0700`，并把目录内文件设为 `0444`：Compose 的文件型 secret 是只读 bind mount，文件必须可由容器内 UID 65532 读取，而宿主机其他用户仍因无法进入 `0700` 目录而不能读取。`secrets/` 和 `.env` 已被 Git 忽略；不要把它们上传、发送给客户端或写进公开日志。删除 `ticket_secret` 或 `internal_token` 会使现有房间票据失效；`deployment_token` 只为旧版无密码客户端保留，升级时仍建议保留。
 
-允许注册的用户需要在客户端首次引导的“服务器口令”中填写部署口令。部署管理员可在服务器上读取它：
+新版 Wails 客户端使用用户名和密码公开注册/登录，不再要求普通用户填写部署口令。账号接口按来源地址执行注册和登录速率限制，密码使用 bcrypt 单向保存；`deployment_token` 仅兼容旧客户端，不应再分发给新用户。部署管理员如需排查旧客户端，可在服务器上读取它：
 
 ```bash
 cat secrets/deployment_token
 ```
 
-只通过可信渠道把这一项交给允许注册的用户。其余三个密钥永远只留在服务器。
+四个密钥都应只留在服务器；尤其不能把 `ticket_secret`、`internal_token` 或 `admin_token` 交给客户端。
 
 ## 3. 构建并启动
 
@@ -89,7 +89,7 @@ docker compose logs relay --tail=50
 
 Coordinator 应为 `healthy`，STUN 和 Relay 日志应分别显示监听 `:3478` 与 `:3479`。
 
-## 4. 客户端填写
+## 4. 客户端地址
 
 所有玩家客户端使用同一组公网地址：
 
@@ -97,7 +97,7 @@ Coordinator 应为 `healthy`，STUN 和 Relay 日志应分别显示监听 `:3478
 - STUN：`lan.example.com:3478`
 - 中继：`lan.example.com:3479`
 
-客户端只使用 `deployment_token` 完成受控注册/登录。当前首次引导尚未单独提供令牌输入的部署说明时，可由服务运营者通过可信渠道发给获准用户；绝不能把 `ticket_secret`、`internal_token` 或 `admin_token` 发给客户端。
+正式客户端会自动使用打包时设置的协调器、STUN、中继和虚拟网卡参数，首次引导只显示欢迎、账号、环境检测和进入大厅。自建发行版应在构建前替换客户端默认地址，不应要求普通用户手工填写网络参数或任何服务器密钥。
 
 ## 5. 更新与回滚
 

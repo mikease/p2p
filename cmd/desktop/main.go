@@ -415,6 +415,8 @@ type setupRequest struct {
 	DeploymentToken string `json:"deployment_token"`
 	Username        string `json:"username"`
 	DisplayName     string `json:"display_name"`
+	Mode            string `json:"mode,omitempty"`
+	Password        string `json:"password,omitempty"`
 	TunName         string `json:"tun_name"`
 }
 
@@ -436,6 +438,16 @@ func (d *Desktop) setup(w http.ResponseWriter, r *http.Request) {
 	coordinatorURL, urlErr := url.ParseRequestURI(temporary.CoordinatorURL)
 	if urlErr != nil || coordinatorURL.Host == "" || (coordinatorURL.Scheme != "http" && coordinatorURL.Scheme != "https") || request.Username == "" {
 		writeLocalError(w, http.StatusBadRequest, "请填写有效的服务器和用户名")
+		return
+	}
+	request.Mode = strings.ToLower(strings.TrimSpace(request.Mode))
+	if request.Mode != "" && request.Mode != "register" && request.Mode != "login" {
+		writeLocalError(w, http.StatusBadRequest, "请选择注册账号或登录账号")
+		return
+	}
+	passwordLength := len([]byte(request.Password))
+	if request.Mode != "" && (passwordLength < 8 || passwordLength > 64 || strings.ContainsAny(request.Password, "\x00\r\n")) {
+		writeLocalError(w, http.StatusBadRequest, "密码必须为 8–64 个字符且不能包含换行")
 		return
 	}
 	d.mu.Lock()
@@ -462,20 +474,36 @@ func (d *Desktop) setup(w http.ResponseWriter, r *http.Request) {
 	loginBody := social.LoginRequest{
 		Username: temporary.Username, Credential: credential,
 		DeviceID: identity.NodeID(), DevicePublicKey: identity.PublicKey(),
+		Password: request.Password,
 	}
-	if err := d.remoteJSONWithConfig(r.Context(), temporary, http.MethodPost, "/v1/social/login", loginBody, &session, false); err != nil {
-		var remoteErr *remoteAPIError
-		if !errors.As(err, &remoteErr) || remoteErr.StatusCode != http.StatusUnauthorized {
-			writeLocalError(w, http.StatusBadGateway, err.Error())
-			return
-		}
-		registerBody := social.RegisterRequest{
-			Username: temporary.Username, DisplayName: temporary.DisplayName,
-			DeviceID: identity.NodeID(), DevicePublicKey: identity.PublicKey(), Credential: credential,
-		}
+	registerBody := social.RegisterRequest{
+		Username: temporary.Username, DisplayName: temporary.DisplayName,
+		DeviceID: identity.NodeID(), DevicePublicKey: identity.PublicKey(), Credential: credential,
+		Password: request.Password,
+	}
+	switch request.Mode {
+	case "register":
 		if err := d.remoteJSONWithConfig(r.Context(), temporary, http.MethodPost, "/v1/social/register", registerBody, &session, false); err != nil {
 			writeLocalError(w, http.StatusBadGateway, err.Error())
 			return
+		}
+	case "login":
+		if err := d.remoteJSONWithConfig(r.Context(), temporary, http.MethodPost, "/v1/social/login", loginBody, &session, false); err != nil {
+			writeLocalError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+	default:
+		// Compatibility path for the previous trusted-client setup flow.
+		if err := d.remoteJSONWithConfig(r.Context(), temporary, http.MethodPost, "/v1/social/login", loginBody, &session, false); err != nil {
+			var remoteErr *remoteAPIError
+			if !errors.As(err, &remoteErr) || remoteErr.StatusCode != http.StatusUnauthorized {
+				writeLocalError(w, http.StatusBadGateway, err.Error())
+				return
+			}
+			if err := d.remoteJSONWithConfig(r.Context(), temporary, http.MethodPost, "/v1/social/register", registerBody, &session, false); err != nil {
+				writeLocalError(w, http.StatusBadGateway, err.Error())
+				return
+			}
 		}
 	}
 	temporary.SessionToken = session.Token

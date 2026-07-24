@@ -268,6 +268,56 @@ func TestLoginPinsLegacyDevicePublicKeyAndRejectsReplacement(t *testing.T) {
 	}
 }
 
+func TestPasswordLoginRotatesCredentialAndMigratesLegacyAccount(t *testing.T) {
+	store, _ := NewStore("")
+	registration := registerRequest("password_user", "Password User", "device-password", 12)
+	session, err := store.Register(registration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID, _ := store.Authenticate(session.Token)
+	store.mu.Lock()
+	passwordHash := store.state.Users[userID].PasswordHash
+	store.mu.Unlock()
+	if passwordHash == "" || strings.Contains(passwordHash, registration.Password) {
+		t.Fatal("password was not stored as a one-way hash")
+	}
+
+	rotatedRaw := make([]byte, 32)
+	for index := range rotatedRaw {
+		rotatedRaw[index] = 13
+	}
+	rotated := base64.RawURLEncoding.EncodeToString(rotatedRaw)
+	login := LoginRequest{
+		Username: registration.Username, Password: registration.Password, Credential: rotated,
+		DeviceID: registration.DeviceID, DevicePublicKey: registration.DevicePublicKey,
+	}
+	if _, err := store.Login(login); err != nil {
+		t.Fatalf("password login failed: %v", err)
+	}
+	login.Password = "wrong-password"
+	if _, err := store.Login(login); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("wrong password error=%v; want unauthorized", err)
+	}
+
+	legacy := registerRequest("legacy_password", "Legacy", "device-legacy-password", 14)
+	legacy.Password = ""
+	if _, err := store.Register(legacy); err != nil {
+		t.Fatal(err)
+	}
+	legacyLogin := LoginRequest{
+		Username: legacy.Username, Password: "new-password-2026", Credential: legacy.Credential,
+		DeviceID: legacy.DeviceID, DevicePublicKey: legacy.DevicePublicKey,
+	}
+	if _, err := store.Login(legacyLogin); err != nil {
+		t.Fatalf("legacy password migration failed: %v", err)
+	}
+	legacyLogin.Credential = rotated
+	if _, err := store.Login(legacyLogin); err != nil {
+		t.Fatalf("migrated password login failed: %v", err)
+	}
+}
+
 func TestAccountSessionRevocationAndDisableInvalidateDataPlane(t *testing.T) {
 	store, _ := NewStore("")
 	registration := registerRequest("alice_sec", "Alice", "device-alice", 10)
@@ -424,6 +474,7 @@ func registerRequest(username, displayName, deviceID string, fill byte) Register
 		Username: username, DisplayName: displayName, DeviceID: deviceID,
 		DevicePublicKey: base64.RawStdEncoding.EncodeToString(credential),
 		Credential:      base64.RawURLEncoding.EncodeToString(credential),
+		Password:        "test-password-" + username,
 	}
 }
 

@@ -30,6 +30,22 @@ func TestGatewayCallProxiesLocalJSON(t *testing.T) {
 	}
 }
 
+func TestGatewayCallReturnsDesktopErrorMessage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`{"error":"用户名或密码错误"}`))
+	}))
+	defer server.Close()
+
+	gateway := NewGateway()
+	gateway.baseURL, gateway.ready = server.URL, true
+	_, err := gateway.Call(http.MethodPost, "/api/setup", `{}`)
+	if err == nil || err.Error() != "用户名或密码错误" {
+		t.Fatalf("unexpected gateway error: %v", err)
+	}
+}
+
 func TestGatewayRejectsNonAPIAndUnsafeMethods(t *testing.T) {
 	gateway := NewGateway()
 	gateway.ready = true

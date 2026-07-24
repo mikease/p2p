@@ -16,7 +16,9 @@ const nav: { page: Page; label: string; icon: string }[] = [
 ]
 const validPages = new Set<Page>(nav.map(item => item.page))
 const storedPage = localStorage.getItem('activePage') as Page | null
-const previewPage = visualPreview ? new URLSearchParams(window.location.search).get('page') as Page | null : null
+const previewParams = visualPreview ? new URLSearchParams(window.location.search) : null
+const previewPage = previewParams?.get('page') as Page | null
+const previewSetupStep = Math.min(4, Math.max(0, Number(previewParams?.get('setup') || 0)))
 
 const state = ref<BootstrapState | null>(null)
 const preflight = ref<PreflightState | null>(null)
@@ -28,7 +30,10 @@ const serviceError = ref('')
 const toastMessage = ref('')
 const toastError = ref(false)
 const dark = ref(localStorage.getItem('theme') !== 'light')
-const setupStep = ref(1)
+const setupStep = ref(previewSetupStep || 1)
+const setupMode = ref<'register' | 'login'>('register')
+const setupPassword = ref('')
+const setupPasswordConfirm = ref('')
 const serverCheck = ref<CoordinatorCheck | null>(null)
 const checkingServer = ref(false)
 const setup = reactive({ coordinator_url: 'https://shuan.space', deployment_token: '', username: '', stun: '38.76.183.75:3478,stun.l.google.com:19302,global.stun.twilio.com:3478', relay: '38.76.183.75:3479', tun_name: 'VirtualLAN' })
@@ -69,6 +74,11 @@ const transferHistory = computed(() => transfers.value.filter(item => ['complete
 const unreadMessages = computed(() => rooms.value.reduce((sum, room) => sum + (room.unread_count || 0), 0))
 const pendingFiles = computed(() => transfers.value.filter(item => ['proposed', 'accepted', 'transferring', 'paused', 'failed'].includes(item.local?.status || item.status)).length)
 const setupUsernameValid = computed(() => /^[a-zA-Z0-9_]{3,24}$/.test(setup.username.trim()))
+const setupPasswordValid = computed(() => {
+  const length = new TextEncoder().encode(setupPassword.value).length
+  return length >= 8 && length <= 64 && !/[\r\n\0]/.test(setupPassword.value)
+})
+const setupAccountValid = computed(() => setupUsernameValid.value && setupPasswordValid.value && (setupMode.value === 'login' || setupPassword.value === setupPasswordConfirm.value))
 const networkLabel = computed(() => {
   if (selectedRoomConnected.value) return `已连接 · ${network.value?.virtual_ip || '正在分配地址'}`
   if (network.value?.status === 'starting') return '正在建立连接'
@@ -115,12 +125,18 @@ async function refresh(silent = true) {
   try {
     const nextState = await backend.bootstrap()
     if (request !== refreshSequence) return
+    if (previewSetupStep) {
+      nextState.setup_required = true
+      nextState.config.username = ''
+    }
     state.value = nextState
     if (state.value.setup_required && !setupHydrated) {
       setup.coordinator_url = state.value.config.coordinator_url
       setup.stun = state.value.config.stun
       setup.relay = state.value.config.relay
       setup.tun_name = state.value.config.tun_name || 'VirtualLAN'
+      setup.username = state.value.config.username || ''
+      setupMode.value = state.value.config.username ? 'login' : 'register'
       setupHydrated = true
     }
     serviceError.value = state.value.error || ''
@@ -279,9 +295,13 @@ async function completeSetup() {
   try {
     setup.username = setup.username.trim().toLowerCase()
     if (!setupUsernameValid.value) throw new Error('用户名只能包含 3–24 位英文字母、数字或下划线')
-    await backend.setup({ ...setup, display_name: setup.username.trim() })
+    if (!setupPasswordValid.value) throw new Error('密码必须为 8–64 个字符且不能包含换行')
+    if (setupMode.value === 'register' && setupPassword.value !== setupPasswordConfirm.value) throw new Error('两次输入的密码不一致')
+    await backend.setup({ ...setup, display_name: setup.username.trim(), mode: setupMode.value, password: setupPassword.value })
+    setupPassword.value = ''
+    setupPasswordConfirm.value = ''
     await refresh(false)
-    notify('欢迎进入联机大厅')
+    notify(setupMode.value === 'register' ? '账号创建成功，欢迎进入联机大厅' : '登录成功，欢迎回来')
   } catch (error) {
     serviceError.value = friendlySetupError(error)
     notify(serviceError.value, true)
@@ -289,11 +309,16 @@ async function completeSetup() {
 }
 
 async function advanceSetup() {
-  if (setupStep.value === 2 && !setupUsernameValid.value) {
-    notify('用户名只能包含 3–24 位英文字母、数字或下划线', true)
+  if (setupStep.value === 2 && !setupAccountValid.value) {
+    notify(!setupUsernameValid.value ? '用户名只能包含 3–24 位英文字母、数字或下划线' : !setupPasswordValid.value ? '密码必须为 8–64 个字符且不能包含换行' : '两次输入的密码不一致', true)
     return
   }
-  if (setupStep.value !== 1) { setupStep.value++; return }
+  if (setupStep.value === 2) {
+    preflight.value = null
+    setupStep.value = 3
+    return
+  }
+  if (setupStep.value !== 1 && setupStep.value !== 3) { setupStep.value++; return }
   checkingServer.value = true
   serviceError.value = ''
   try {
@@ -302,6 +327,12 @@ async function advanceSetup() {
       serviceError.value = serverCheck.value.message
       notify(serverCheck.value.message, true)
       return
+    }
+    if (setupStep.value === 3) {
+      preflight.value = await backend.preflight()
+      if (!preflight.value.runtime_ready) throw new Error(preflight.value.message || '联机核心或 Wintun 尚未就绪')
+      if (!preflight.value.administrator) throw new Error('需要管理员权限才能创建虚拟网卡，请以管理员身份重新启动程序')
+      notify('联机环境检测通过')
     }
     setupStep.value++
   } catch (error) {
@@ -316,6 +347,8 @@ async function reconfigure() {
     if (voice.active.value) await voice.hangup()
     await backend.logout()
     setupStep.value = 1
+    setupPassword.value = ''
+    setupPasswordConfirm.value = ''
     setupHydrated = false
     await refresh(false)
   } catch (error) { notify(errorText(error), true) }
@@ -378,10 +411,19 @@ function formatTime(value: string) { return new Date(value).toLocaleTimeString('
 function formatBytes(value = 0) { if (!value) return '0 B'; const units = ['B', 'KB', 'MB', 'GB']; const index = Math.min(Math.floor(Math.log(value) / Math.log(1024)), 3); return `${(value / 1024 ** index).toFixed(index ? 1 : 0)} ${units[index]}` }
 function fileProgress(item: FileTransfer) { return item.size ? Math.min(100, Math.round(((item.local?.transferred_bytes || 0) / item.size) * 100)) : 0 }
 function errorText(error: unknown) { return error instanceof Error ? error.message.replace(/^Error:\s*/, '') : String(error).replace(/^Error:\s*/, '') }
-function friendlySetupError(error: unknown) { const message = errorText(error); return /actively refused|connectex|无法连接协调服务器/i.test(message) ? '无法连接协调服务器。使用 127.0.0.1 时请先启动 coordinator.exe；跨设备联机请输入所有玩家都能访问的服务器地址。' : message }
+function friendlySetupError(error: unknown) {
+  const message = errorText(error)
+  if (/actively refused|connectex|无法连接协调服务器/i.test(message)) return '暂时无法连接联机服务，请检查网络后重试。'
+  if (/401 Unauthorized|unauthorized/i.test(message)) return '用户名或密码错误；旧账号请使用原用户名和本机保存的身份登录。'
+  if (/username is already taken/i.test(message)) return '这个用户名已经注册，请切换到“登录账号”。'
+  if (/device is already registered/i.test(message)) return '这台设备已经绑定过账号，请切换到“登录账号”并使用原用户名。'
+  if (/rate limit|429/i.test(message)) return '操作过于频繁，请稍等片刻再试。'
+  return message
+}
 
 watch(selectedRoom, room => { if (room && !fileRecipient.value) fileRecipient.value = room.members.find(member => member.user.id !== snapshot.value?.me.id)?.user.id || '' })
 watch(() => setup.coordinator_url, () => { serverCheck.value = null; serviceError.value = '' })
+watch(setupMode, () => { setupPasswordConfirm.value = ''; serviceError.value = '' })
 watch(dark, value => document.documentElement.dataset.theme = value ? 'dark' : 'light', { immediate: true })
 
 onMounted(async () => {
@@ -434,30 +476,31 @@ onBeforeUnmount(() => {
     <div v-if="loading" class="loading-screen"><span class="loader"></span><strong>正在启动联机核心</strong><small>准备房间、好友与安全网络…</small></div>
 
     <main v-else-if="state?.setup_required" class="setup-screen">
-      <div class="setup-progress"><span>第 {{ setupStep }} 步 / 共 4 步</span><strong>{{ ['连接服务', '创建身份', '环境检测', '进入大厅'][setupStep - 1] }}</strong><div><i v-for="step in 4" :key="step" :class="{ active: step <= setupStep }"></i></div></div>
+      <div class="setup-progress"><span>第 {{ setupStep }} 步 / 共 4 步</span><strong>{{ ['欢迎使用', setupMode === 'register' ? '注册账号' : '登录账号', '环境检测', '进入大厅'][setupStep - 1] }}</strong><div><i v-for="step in 4" :key="step" :class="{ active: step <= setupStep }"></i></div></div>
       <section class="setup-card">
         <div v-if="setupStep === 1" class="setup-content">
-          <span class="setup-icon"><AppIcon name="wifi" :size="28" /></span><h1>欢迎使用 Virtual LAN</h1><p>连接稳定的协调服务，然后就能和朋友创建虚拟局域网。</p>
-          <div class="setup-notice"><AppIcon name="check" :size="19" /><span><strong>联机服务已自动配置</strong><b>协调、STUN 与中继地址由客户端自动填充，普通用户无需修改网络参数。</b></span></div>
-          <label>协调服务器地址<input v-model="setup.coordinator_url" readonly></label>
-          <details><summary>自建服务器设置</summary><label>协调服务器地址<input v-model="setup.coordinator_url" placeholder="https://play.example.com"></label><label>服务器口令（可选）<input v-model="setup.deployment_token" type="password" placeholder="服务器未要求时留空"></label></details>
+          <span class="setup-icon"><AppIcon name="wifi" :size="28" /></span><h1>欢迎使用 Virtual LAN</h1><p>创建账号后，即可和好友组建安全的虚拟局域网。</p>
+          <div class="welcome-features"><article><AppIcon name="users" :size="21" /><span><strong>好友与房间</strong><small>创建房间、邀请好友，一键开始联机</small></span></article><article><AppIcon name="lock" :size="21" /><span><strong>安全连接</strong><small>聊天、文件与联机流量均经过加密保护</small></span></article></div>
           <p v-if="serverCheck" class="server-check" :class="{ ok: serverCheck.reachable }">{{ serverCheck.message }}</p>
         </div>
         <div v-else-if="setupStep === 2" class="setup-content identity-step">
-          <span class="setup-icon"><AppIcon name="users" :size="28" /></span><h1>创建身份</h1><p>这是你在好友搜索、房间成员和聊天中使用的唯一名称。</p>
-          <label>用户名<input v-model="setup.username" maxlength="24" pattern="[A-Za-z0-9_]{3,24}" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="输入你的玩家名称"></label><small class="field-help" :class="{ invalid: setup.username.length > 0 && !setupUsernameValid }">3–24 位英文字母、数字或下划线，保存后统一转为小写</small>
+          <span class="setup-icon"><AppIcon name="users" :size="28" /></span><h1>{{ setupMode === 'register' ? '创建玩家账号' : '登录玩家账号' }}</h1><p>{{ setupMode === 'register' ? '账号名称同时是好友看到的昵称。' : '使用已注册的用户名和密码继续。' }}</p>
+          <div class="auth-mode" role="tablist" aria-label="账号操作"><button :class="{ active: setupMode === 'register' }" role="tab" :aria-selected="setupMode === 'register'" @click="setupMode = 'register'">注册账号</button><button :class="{ active: setupMode === 'login' }" role="tab" :aria-selected="setupMode === 'login'" @click="setupMode = 'login'">登录账号</button></div>
+          <label>用户名<input v-model="setup.username" maxlength="24" pattern="[A-Za-z0-9_]{3,24}" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="输入账号名称"></label><small class="field-help" :class="{ invalid: setup.username.length > 0 && !setupUsernameValid }">3–24 位英文字母、数字或下划线，保存后统一转为小写</small>
+          <label>密码<input v-model="setupPassword" type="password" maxlength="64" :autocomplete="setupMode === 'register' ? 'new-password' : 'current-password'" placeholder="输入 8–64 位密码"></label><small class="field-help" :class="{ invalid: setupPassword.length > 0 && !setupPasswordValid }">密码长度为 8–64 个字符，请妥善保管</small>
+          <template v-if="setupMode === 'register'"><label>确认密码<input v-model="setupPasswordConfirm" type="password" maxlength="64" autocomplete="new-password" placeholder="再次输入密码" @keyup.enter="advanceSetup"></label><small class="field-help" :class="{ invalid: setupPasswordConfirm.length > 0 && setupPasswordConfirm !== setupPassword }">{{ setupPasswordConfirm && setupPasswordConfirm !== setupPassword ? '两次输入的密码不一致' : '再次输入密码以避免输错' }}</small></template>
         </div>
         <div v-else-if="setupStep === 3" class="setup-content">
           <span class="setup-icon"><AppIcon name="shield" :size="28" /></span><h1>检查联机环境</h1><p>确认网络核心、虚拟网卡组件和管理员权限。</p>
-          <div class="setup-checks"><article><i :class="{ ok: preflight?.runtime_ready }"></i><span><strong>Go 联机核心与 Wintun</strong><small>{{ preflight?.message || '正在检测…' }}</small></span></article><article><i :class="{ ok: preflight?.administrator }"></i><span><strong>管理员权限</strong><small>{{ preflight?.administrator ? '权限已就绪' : '连接虚拟网卡时需要管理员权限' }}</small></span></article></div>
-          <details><summary>高级网络设置</summary><label>STUN 地址（自动配置，可用逗号分隔多个）<input v-model="setup.stun"></label><small class="field-help">自建节点不可达时自动回退公共 STUN；每个域名同时尝试 IPv6 与 IPv4。</small><label>中继地址<input v-model="setup.relay"></label><label>虚拟网卡名称<input v-model="setup.tun_name"></label></details>
+          <div class="setup-checks"><article><i :class="{ ok: preflight?.runtime_ready }"></i><span><strong>Go 联机核心与 Wintun</strong><small>{{ preflight?.message || '点击下方按钮开始检测' }}</small></span></article><article><i :class="{ ok: preflight?.administrator }"></i><span><strong>管理员权限</strong><small>{{ preflight?.administrator ? '权限已就绪' : preflight ? '需要以管理员身份运行' : '等待检测' }}</small></span></article></div>
+          <div class="automatic-config-note"><AppIcon name="check" :size="18" /><span><strong>联机参数将自动配置</strong><small>无需填写服务器、STUN、中继或虚拟网卡参数。</small></span></div>
         </div>
         <div v-else class="setup-content">
-          <span class="setup-icon"><AppIcon name="check" :size="28" /></span><h1>准备进入联机大厅</h1><p>以后启动软件会直接进入首页，这些设置可在诊断页修改。</p>
-          <div class="setup-review"><span>服务器<strong>{{ setup.coordinator_url }}</strong></span><span>玩家名称<strong>@{{ setup.username }}</strong></span><span>虚拟网卡<strong>{{ setup.tun_name }}</strong></span></div>
+          <span class="setup-icon"><AppIcon name="check" :size="28" /></span><h1>准备进入联机大厅</h1><p>以后打开软件可以直接登录，不再显示连接配置。</p>
+          <div class="setup-review"><span>玩家账号<strong>@{{ setup.username.toLowerCase() }}</strong></span><span>账号操作<strong>{{ setupMode === 'register' ? '注册新账号' : '登录已有账号' }}</strong></span><span>联机环境<strong class="ready-text">检测通过</strong></span></div>
           <p v-if="serviceError" class="setup-error">{{ serviceError }}</p>
         </div>
-        <footer class="setup-actions"><button v-if="setupStep > 1" class="button secondary" @click="setupStep--">返回</button><button v-if="setupStep < 4" class="button primary" :disabled="checkingServer || (setupStep === 1 ? !setup.coordinator_url : setupStep === 2 ? !setupUsernameValid : false)" @click="advanceSetup">{{ setupStep === 1 && checkingServer ? '正在检测…' : setupStep === 1 ? '检测并继续' : '继续' }} <span>→</span></button><button v-else class="button primary" :disabled="busy" @click="completeSetup">进入联机大厅 <span>→</span></button></footer>
+        <footer class="setup-actions"><button v-if="setupStep > 1" class="button secondary" @click="setupStep--">返回</button><button v-if="setupStep < 4" class="button primary" :disabled="checkingServer || (setupStep === 2 && !setupAccountValid)" @click="advanceSetup">{{ checkingServer ? '正在检测…' : setupStep === 1 ? '开始使用' : setupStep === 3 ? '检测联机环境' : '继续' }} <span>→</span></button><button v-else class="button primary" :disabled="busy" @click="completeSetup">{{ busy ? (setupMode === 'register' ? '正在注册…' : '正在登录…') : '进入联机大厅' }} <span>→</span></button></footer>
       </section>
       <div class="setup-security"><span><AppIcon name="lock" :size="14" /> 端到端加密</span><span><AppIcon name="activity" :size="14" /> 低延迟架构</span></div>
     </main>
