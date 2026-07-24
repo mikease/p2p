@@ -21,6 +21,8 @@ func TestComposeKeepsControlPlanePrivate(t *testing.T) {
 		"condition: service_healthy",
 		"3478/udp",
 		"3479/udp",
+		"127.0.0.1:${VIRTUAL_LAN_RELAY_HTTP_PORT:-18081}:8081/tcp",
+		"- -http-listen=:8081",
 	}
 	for _, value := range required {
 		if !strings.Contains(compose, value) {
@@ -45,6 +47,9 @@ func TestCaddyBlocksInternalAndAdminRoutes(t *testing.T) {
 	}
 	if !strings.Contains(config, "reverse_proxy coordinator:8080") {
 		t.Fatal("Caddyfile must proxy public API to the coordinator")
+	}
+	if !strings.Contains(config, "@relay path /v1/relay") || !strings.Contains(config, "reverse_proxy @relay relay:8081") {
+		t.Fatal("Caddyfile must proxy the public WebSocket relay path to relay:8081")
 	}
 }
 

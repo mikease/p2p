@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/subtle"
 	"flag"
 	"log"
 	"net"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"time"
 
+	"golang.org/x/net/websocket"
 	"virtual-lan/control/ticket"
 	"virtual-lan/internal/serverconfig"
 	"virtual-lan/transport/packet"
@@ -32,6 +34,7 @@ func main() {
 		defaultIntrospectionURL = "http://127.0.0.1:8080/v1/tickets/introspect"
 	}
 	listen := flag.String("listen", ":3479", "UDP listen address")
+	httpListen := flag.String("http-listen", ":8081", "HTTP listen address for health checks and WebSocket relay")
 	token := flag.String("token", deploymentToken, "shared relay token")
 	ticketSecret := flag.String("ticket-secret", ticketSecretValue, "server-only room ticket signing secret (32+ characters)")
 	ticketTTL := flag.Duration("ticket-ttl", 10*time.Minute, "maximum accepted room ticket duration")
@@ -52,7 +55,7 @@ func main() {
 	defer conn.Close()
 	logger.Printf("listening on %s room-ticket-enforcement=%t", conn.LocalAddr(), *ticketSecret != "")
 
-	var registry *relay.Registry
+	var authorize func(room, source, credential string) bool
 	if *ticketSecret != "" {
 		manager, err := ticket.New(*ticketSecret, *ticketTTL)
 		if err != nil {
@@ -65,20 +68,43 @@ func main() {
 			URL: *introspectionURL, InternalToken: *internalToken,
 			Client: &http.Client{Timeout: 3 * time.Second},
 		}
-		registry = relay.NewAuthorizedRegistry(func(room, source, credential string) bool {
+		authorize = func(room, source, credential string) bool {
 			if _, err := manager.Verify(credential, room, source); err != nil {
 				return false
 			}
 			return introspector.Check(room, source, credential) == nil
-		}, 30*time.Second)
+		}
 	} else {
-		registry = relay.NewRegistry(*token, 30*time.Second)
+		authorize = func(_, _, credential string) bool {
+			return *token == "" || subtle.ConstantTimeCompare([]byte(credential), []byte(*token)) == 1
+		}
 	}
+	registry := relay.NewAuthorizedRegistry(authorize, 30*time.Second)
+	webSocketHub := relay.NewAuthorizedWebSocketHub(authorize, 30*time.Second)
 	if *bandwidthRate < 0 || *bandwidthBurst < 0 {
 		logger.Fatal("relay bandwidth values must not be negative")
 	}
 	registry.SetBandwidthLimit(*bandwidthRate, *bandwidthBurst)
+	webSocketHub.SetBandwidthLimit(*bandwidthRate, *bandwidthBurst)
 	logger.Printf("per-node bandwidth rate=%dB/s burst=%dB", *bandwidthRate, *bandwidthBurst)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(response http.ResponseWriter, _ *http.Request) {
+		response.Header().Set("Content-Type", "application/json")
+		_, _ = response.Write([]byte(`{"status":"ok"}`))
+	})
+	mux.Handle("/v1/relay", websocket.Handler(webSocketHub.Serve))
+	httpServer := &http.Server{
+		Addr:              *httpListen,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       45 * time.Second,
+	}
+	go func() {
+		logger.Printf("WebSocket relay listening on %s path=/v1/relay", *httpListen)
+		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			logger.Fatalf("WebSocket relay: %v", err)
+		}
+	}()
 	go func() {
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()

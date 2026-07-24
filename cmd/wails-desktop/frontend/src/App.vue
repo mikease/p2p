@@ -36,7 +36,7 @@ const setupPassword = ref('')
 const setupPasswordConfirm = ref('')
 const serverCheck = ref<CoordinatorCheck | null>(null)
 const checkingServer = ref(false)
-const setup = reactive({ coordinator_url: 'https://shuan.space', deployment_token: '', username: '', stun: '38.76.183.75:3478,stun.l.google.com:19302,global.stun.twilio.com:3478', relay: '38.76.183.75:3479', tun_name: 'VirtualLAN' })
+const setup = reactive({ coordinator_url: 'https://shuan.space', deployment_token: '', username: '', stun: '38.76.183.75:3478,stun.l.google.com:19302,global.stun.twilio.com:3478', relay: '38.76.183.75:3479,wss://shuan.space/v1/relay', tun_name: 'VirtualLAN' })
 let setupHydrated = false
 
 const showCreate = ref(false)

@@ -242,7 +242,7 @@ func TestRelayAvailabilityRequiresRecentAcknowledgement(t *testing.T) {
 	if a.relayAvailable() {
 		t.Fatal("configured relay was reported available before acknowledgement")
 	}
-	a.observeRelayAck()
+	a.observeRelayAck("udp")
 	if !a.relayAvailable() {
 		t.Fatal("recent relay acknowledgement was not reported available")
 	}
@@ -251,6 +251,27 @@ func TestRelayAvailabilityRequiresRecentAcknowledgement(t *testing.T) {
 	a.relayMu.Unlock()
 	if a.relayAvailable() {
 		t.Fatal("expired relay acknowledgement remained available")
+	}
+}
+
+func TestParseRelayServersSupportsUDPAndWebSocketFallback(t *testing.T) {
+	udpAddress, webSocketURL, err := parseRelayServers("192.0.2.50:3479, wss://relay.example.test/v1/relay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if udpAddress == nil || udpAddress.String() != "192.0.2.50:3479" || webSocketURL != "wss://relay.example.test/v1/relay" {
+		t.Fatalf("unexpected relay endpoints: udp=%v websocket=%q", udpAddress, webSocketURL)
+	}
+}
+
+func TestRelayAvailabilityAcceptsRecentWebSocketAcknowledgement(t *testing.T) {
+	a := &app{relayWSURL: "wss://relay.example.test/v1/relay"}
+	if a.relayAvailable() {
+		t.Fatal("configured WebSocket relay was reported available before acknowledgement")
+	}
+	a.observeRelayAck("wss")
+	if !a.relayAvailable() {
+		t.Fatal("recent WebSocket relay acknowledgement was not reported available")
 	}
 }
 

@@ -10,5 +10,7 @@
 		Referrer-Policy no-referrer
 	}
 
+	@relay path /v1/relay
+	reverse_proxy @relay relay:8081
 	reverse_proxy coordinator:8080
 }

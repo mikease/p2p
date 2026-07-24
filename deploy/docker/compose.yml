@@ -63,6 +63,7 @@ services:
     command:
       - /app/relay-server
       - -listen=:3479
+      - -http-listen=:8081
       - -ticket-ttl=${VIRTUAL_LAN_TICKET_TTL:-10m}
       - -ticket-introspection-url=http://coordinator:8080/v1/tickets/introspect
       - -bandwidth-rate=${VIRTUAL_LAN_RELAY_RATE:-33554432}
@@ -77,12 +78,21 @@ services:
       - internal_token
     ports:
       - "${VIRTUAL_LAN_RELAY_PORT:-3479}:3479/udp"
+      - "127.0.0.1:${VIRTUAL_LAN_RELAY_HTTP_PORT:-18081}:8081/tcp"
+    expose:
+      - "8081"
     networks:
       - edge
       - backend
     depends_on:
       coordinator:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8081/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 5s
 
   caddy:
     image: caddy:2-alpine
@@ -109,6 +119,8 @@ services:
       - backend
     depends_on:
       coordinator:
+        condition: service_healthy
+      relay:
         condition: service_healthy
     security_opt:
       - no-new-privileges:true

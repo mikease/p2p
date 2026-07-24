@@ -4,9 +4,9 @@
 
 | 服务 | 公网端口 | 用途 |
 |---|---:|---|
-| Caddy + Coordinator | TCP 80、TCP/UDP 443 | HTTPS/WSS、账号、好友、房间、候选交换与票据签发 |
+| Caddy + Coordinator | TCP 80、TCP/UDP 443 | HTTPS、账号、好友、房间、候选交换与票据签发 |
 | STUN | UDP 3478 | 获取客户端公网 UDP 映射 |
-| Relay | UDP 3479 | P2P 无法建立时转发端到端加密数据包 |
+| Relay | UDP 3479、经反代的 WSS 443 | P2P 无法建立时转发端到端加密数据包；UDP 不通时自动走 WSS |
 
 Relay 与 Coordinator 的票据内省只通过 Docker 内部网络通信。公网 Caddy 会拒绝 `/v1/tickets/introspect` 和 `/v1/admin/*`，不会把内部令牌或管理入口暴露给客户端。
 
@@ -17,7 +17,7 @@ Relay 与 Coordinator 的票据内省只通过 Docker 内部网络通信。公�
 - 一个具有公网 IPv4 的 Linux 服务器；建议至少 1 核 CPU、1 GiB 内存。
 - 已安装 Docker Engine 与 Docker Compose v2 插件。
 - 一个域名，例如 `lan.example.com`，其 A 记录指向服务器公网 IPv4；使用 IPv6 时再配置 AAAA。
-- 云厂商安全组和系统防火墙允许 TCP 80、TCP 443、UDP 3478、UDP 3479。UDP 443 只用于 Caddy HTTP/3，可选但建议开放。
+- 云厂商安全组和系统防火墙允许 TCP 80、TCP 443、UDP 3478、UDP 3479。WSS Relay 复用 TCP 443，不需要增加公网端口；UDP 443 只用于 Caddy HTTP/3，可选但建议开放。
 
 中继流量取决于玩家的游戏、文件和语音流量。P2P 直连成功时不会经过服务器；只有失败回退中继时才消耗服务器带宽。
 
@@ -70,6 +70,7 @@ docker compose logs -f --tail=200
 
 ```bash
 curl https://lan.example.com/healthz
+curl http://127.0.0.1:18081/healthz
 ```
 
 正常响应：
@@ -87,7 +88,36 @@ docker compose logs stun --tail=50
 docker compose logs relay --tail=50
 ```
 
-Coordinator 应为 `healthy`，STUN 和 Relay 日志应分别显示监听 `:3478` 与 `:3479`。
+Coordinator 和 Relay 应为 `healthy`，STUN 与 Relay 日志应分别显示监听 `:3478`、`:3479`，Relay 还应显示 `WebSocket relay listening on :8081 path=/v1/relay`。宿主机 `127.0.0.1:18081` 只供本机反向代理访问，不应在云安全组中开放。
+
+### 使用 1Panel/OpenResty（已占用 80/443）
+
+如果服务器已有 1Panel OpenResty，继续使用现有的 Compose 覆盖文件停用 Caddy。Relay 容器会把 WSS 内部端口映射到宿主机回环地址 `127.0.0.1:18081`。在站点 `server {}` 已包含的 `proxy/*.conf` 中加入一个不与现有 `location ^~ /` 冲突的精确路径：
+
+```nginx
+location = /v1/relay {
+    proxy_pass http://127.0.0.1:18081;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 75s;
+    proxy_send_timeout 75s;
+}
+```
+
+保留原有的 `location ^~ / { proxy_pass http://127.0.0.1:18080; ... }` 给 Coordinator。更新配置后验证并重载：
+
+```bash
+docker exec 1Panel-openresty-pd1c /usr/local/openresty/bin/openresty -t
+docker exec 1Panel-openresty-pd1c /usr/local/openresty/bin/openresty -s reload
+curl http://127.0.0.1:18081/healthz
+```
+
+Cloudflare 橙云可以代理这条 WSS 443 连接；`node.shuan.space` 的 STUN/UDP Relay 记录仍应保持“仅 DNS”。
 
 ## 4. 客户端地址
 
@@ -95,7 +125,7 @@ Coordinator 应为 `healthy`，STUN 和 Relay 日志应分别显示监听 `:3478
 
 - 协调服务器：`https://lan.example.com`
 - STUN：`lan.example.com:3478`
-- 中继：`lan.example.com:3479`
+- 中继：`lan.example.com:3479,wss://lan.example.com/v1/relay`
 
 正式客户端会自动使用打包时设置的协调器、STUN、中继和虚拟网卡参数，首次引导只显示欢迎、账号、环境检测和进入大厅。自建发行版应在构建前替换客户端默认地址，不应要求普通用户手工填写网络参数或任何服务器密钥。
 
@@ -186,5 +216,5 @@ docker compose down
 
 - Docker 镜像包含 Linux amd64/arm64 可构建的 Coordinator、STUN 和 Relay，不包含 Windows 客户端或 Wintun。
 - 当前单机 Compose 使用本地持久卷，不支持多 Coordinator 实例共享状态，也没有数据库集群或多中继全局配额。
-- UDP 服务没有应用层 Docker healthcheck；进程无法绑定端口时容器会直接退出并按策略重启。应通过日志和两台真实客户端进行外部 STUN/Relay 检查。
+- STUN 是纯 UDP 服务，没有应用层 Docker healthcheck；应通过日志和外部 STUN 探针检查。Relay 同时提供 HTTP 健康检查，但仍需用两台真实客户端分别验证直连、UDP Relay 与 WSS Relay。
 - 本地开发环境没有安装 Docker，因此仓库内已完成 Compose YAML 解析、Linux 交叉编译和 Go 自动化验证，但镜像拉取、实际容器构建与公网证书申请必须在装有 Docker 的 Linux 服务器上完成。

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -21,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/net/websocket"
 	"virtual-lan/client/device"
 	"virtual-lan/client/routing"
 	virtualtun "virtual-lan/client/tun"
@@ -41,6 +44,7 @@ type app struct {
 	coordURL      string
 	conn          *net.UDPConn
 	relay         *net.UDPAddr
+	relayWSURL    string
 	candidates    []protocol.Candidate
 	paths         *pathmanager.Manager
 	http          *http.Client
@@ -69,6 +73,9 @@ type app struct {
 	statusFile   string
 	relayMu      sync.RWMutex
 	relayLastAck time.Time
+	relayWS      *websocket.Conn
+	relayWSAck   time.Time
+	relayWSWrite sync.Mutex
 }
 
 func main() {
@@ -79,7 +86,7 @@ func main() {
 	statePath := flag.String("state", defaultIdentityPath(), "path to the persistent device identity")
 	listen := flag.String("listen", ":0", "shared UDP listen address")
 	stunServers := flag.String("stun", "", "comma-separated STUN UDP addresses, for example primary:3478,backup:19302")
-	relayServer := flag.String("relay", "", "relay UDP address, for example host:3479")
+	relayServer := flag.String("relay", "", "comma-separated relay addresses; supports host:3479 and wss://host/v1/relay")
 	disableDirect := flag.Bool("disable-direct", false, "disable direct probing to test relay fallback")
 	tunEnabled := flag.Bool("tun", false, "enable the Windows Wintun virtual adapter")
 	tunName := flag.String("tun-name", "VirtualLAN", "virtual adapter name")
@@ -122,12 +129,9 @@ func main() {
 	defer conn.Close()
 	logger := log.New(os.Stdout, fmt.Sprintf("client[%s]: ", *name), log.LstdFlags|log.Lmicroseconds)
 
-	var relayAddr *net.UDPAddr
-	if *relayServer != "" {
-		relayAddr, err = net.ResolveUDPAddr("udp", *relayServer)
-		if err != nil {
-			logger.Fatal(err)
-		}
+	relayAddr, relayWSURL, err := parseRelayServers(*relayServer)
+	if err != nil {
+		logger.Fatal(err)
 	}
 	localPort := conn.LocalAddr().(*net.UDPAddr).Port
 	localCandidates, err := candidates.Local(localPort)
@@ -147,7 +151,7 @@ func main() {
 
 	a := &app{
 		room: *room, nodeID: *nodeID, name: *name, token: *token,
-		coordURL: strings.TrimRight(*coordinator, "/"), conn: conn, relay: relayAddr,
+		coordURL: strings.TrimRight(*coordinator, "/"), conn: conn, relay: relayAddr, relayWSURL: relayWSURL,
 		candidates: localCandidates, paths: pathmanager.New(15 * time.Second),
 		http: &http.Client{Timeout: 5 * time.Second}, logger: logger, disableDirect: *disableDirect,
 		publicKey: identity.PublicKey(), identity: identity, crypto: cryptoManager,
@@ -176,6 +180,7 @@ func main() {
 	go a.readLoop(ctx)
 	go a.controlLoop(ctx)
 	go a.relayRegistrationLoop(ctx)
+	go a.relayWebSocketLoop(ctx)
 	go a.pathMaintenanceLoop(ctx)
 	if a.ticketFile != "" {
 		go a.ticketRefreshLoop(ctx)
@@ -315,7 +320,7 @@ func (a *app) pathMaintenanceLoop(ctx context.Context) {
 		case <-ticker.C:
 			for _, peerID := range a.paths.Prune() {
 				fallback := "unavailable"
-				if a.relay != nil {
+				if a.relay != nil || a.relayWSURL != "" {
 					fallback = "relay"
 				}
 				a.logger.Printf("direct path expired: peer=%s fallback=%s", peerID, fallback)
@@ -369,75 +374,83 @@ func (a *app) readLoop(ctx context.Context) {
 		}
 		if p.Type == packet.TypeRelayReady {
 			if p.Target == a.nodeID && sameUDPAddr(remote, a.relay) {
-				a.observeRelayAck()
+				a.observeRelayAck("udp")
 			}
 			continue
 		}
-		if p.Source == a.nodeID {
-			continue
+		a.handleInboundPacket(ctx, p, remote, sameUDPAddr(remote, a.relay))
+	}
+}
+
+func (a *app) handleInboundPacket(ctx context.Context, p packet.Packet, remote *net.UDPAddr, viaRelay bool) {
+	if p.Source == a.nodeID {
+		return
+	}
+	if p.Type == packet.TypeWireGuard {
+		a.peersMu.RLock()
+		_, knownPeer := a.peers[p.Source]
+		a.peersMu.RUnlock()
+		if !knownPeer {
+			return
 		}
-		if p.Type == packet.TypeWireGuard {
-			a.peersMu.RLock()
-			_, knownPeer := a.peers[p.Source]
-			a.peersMu.RUnlock()
-			if !knownPeer {
-				continue
+		a.tunMu.RLock()
+		engine := a.wgEngine
+		a.tunMu.RUnlock()
+		if engine != nil {
+			if err := engine.Inject(p.Source, p.Payload); err != nil {
+				a.logger.Printf("inject WireGuard packet from peer=%s: %v", p.Source, err)
 			}
-			a.tunMu.RLock()
-			engine := a.wgEngine
-			a.tunMu.RUnlock()
-			if engine != nil {
-				if err := engine.Inject(p.Source, p.Payload); err != nil {
-					a.logger.Printf("inject WireGuard packet from peer=%s: %v", p.Source, err)
-				}
-			}
-			continue
 		}
-		plaintext, err := a.crypto.Open(p.Source, p.Payload)
+		return
+	}
+	plaintext, err := a.crypto.Open(p.Source, p.Payload)
+	if err != nil {
+		return
+	}
+	if !viaRelay && !a.disableDirect && remote != nil {
+		if _, existed := a.paths.Direct(p.Source); !existed {
+			a.logger.Printf("direct path established: peer=%s addr=%s", p.Source, remote)
+		}
+		a.paths.Observe(p.Source, remote, 0)
+	}
+	switch p.Type {
+	case packet.TypePunch:
+		sealedAck, err := a.crypto.Seal(p.Source, []byte("punch_ack"))
 		if err != nil {
-			continue
+			return
 		}
-		viaRelay := sameUDPAddr(remote, a.relay)
-		if !viaRelay && !a.disableDirect {
-			if _, existed := a.paths.Direct(p.Source); !existed {
-				a.logger.Printf("direct path established: peer=%s addr=%s", p.Source, remote)
-			}
-			a.paths.Observe(p.Source, remote, 0)
+		if viaRelay {
+			_ = a.sendTransportPacket(p.Source, packet.TypePunchAck, sealedAck)
+			return
 		}
-		switch p.Type {
-		case packet.TypePunch:
-			sealedAck, err := a.crypto.Seal(p.Source, []byte("punch_ack"))
-			if err != nil {
-				continue
-			}
+		if remote != nil {
 			ack, err := packet.Encode(packet.Packet{
 				Type: packet.TypePunchAck, Room: a.room, Source: a.nodeID, Target: p.Source, Payload: sealedAck,
 			})
-			if err != nil {
-				continue
+			if err == nil {
+				_, _ = a.conn.WriteToUDP(ack, remote)
 			}
-			_, _ = a.conn.WriteToUDP(ack, remote)
-		case packet.TypeData:
-			path := "direct"
-			if viaRelay {
-				path = "relay"
-			}
-			a.logger.Printf("encrypted message via %s from %s: %s", path, p.Source, string(plaintext))
-		case packet.TypeIP:
-			if !a.routes.ValidateSource(p.Source, plaintext) {
-				continue
-			}
-			_, fanout, err := a.routes.FanoutTargets(plaintext)
-			if err != nil || !fanout {
-				continue
-			}
-			a.tunMu.RLock()
-			engine := a.wgEngine
-			a.tunMu.RUnlock()
-			if engine != nil {
-				if err := engine.WritePlaintext(ctx, plaintext); err != nil && ctx.Err() == nil {
-					a.logger.Printf("write inbound broadcast packet: %v", err)
-				}
+		}
+	case packet.TypeData:
+		path := "direct"
+		if viaRelay {
+			path = "relay"
+		}
+		a.logger.Printf("encrypted message via %s from %s: %s", path, p.Source, string(plaintext))
+	case packet.TypeIP:
+		if !a.routes.ValidateSource(p.Source, plaintext) {
+			return
+		}
+		_, fanout, err := a.routes.FanoutTargets(plaintext)
+		if err != nil || !fanout {
+			return
+		}
+		a.tunMu.RLock()
+		engine := a.wgEngine
+		a.tunMu.RUnlock()
+		if engine != nil {
+			if err := engine.WritePlaintext(ctx, plaintext); err != nil && ctx.Err() == nil {
+				a.logger.Printf("write inbound broadcast packet: %v", err)
 			}
 		}
 	}
@@ -464,25 +477,144 @@ func (a *app) relayRegistrationLoop(ctx context.Context) {
 	}
 }
 
-func (a *app) observeRelayAck() {
+func (a *app) relayWebSocketLoop(ctx context.Context) {
+	if a.relayWSURL == "" {
+		return
+	}
+	failures := 0
+	for ctx.Err() == nil {
+		config, err := websocket.NewConfig(a.relayWSURL, a.coordURL)
+		if err == nil && config.Location.Scheme == "wss" {
+			config.TlsConfig = &tls.Config{MinVersion: tls.VersionTLS12, ServerName: config.Location.Hostname()}
+		}
+		var conn *websocket.Conn
+		if err == nil {
+			dialContext, cancel := context.WithTimeout(ctx, 8*time.Second)
+			conn, err = config.DialContext(dialContext)
+			cancel()
+		}
+		if err != nil {
+			failures++
+			if failures == 1 || failures%5 == 0 {
+				a.logger.Printf("WebSocket relay unavailable: failures=%d error=%v", failures, err)
+			}
+			if !waitContext(ctx, 3*time.Second) {
+				return
+			}
+			continue
+		}
+		if failures > 0 {
+			a.logger.Printf("WebSocket relay connection restored: failures=%d", failures)
+		}
+		failures = 0
+		conn.PayloadType = websocket.BinaryFrame
+		conn.MaxPayloadBytes = 128 << 10
+		a.relayMu.Lock()
+		a.relayWS = conn
+		a.relayMu.Unlock()
+
+		sessionContext, cancelSession := context.WithCancel(ctx)
+		go a.relayWebSocketRegistrationLoop(sessionContext, conn)
+		for ctx.Err() == nil {
+			_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+			var datagram []byte
+			if err := websocket.Message.Receive(conn, &datagram); err != nil {
+				break
+			}
+			value, err := packet.Decode(datagram)
+			if err != nil || value.Room != a.room || (value.Target != "" && value.Target != a.nodeID) {
+				continue
+			}
+			if value.Type == packet.TypeRelayReady {
+				if value.Target == a.nodeID {
+					a.observeRelayAck("wss")
+				}
+				continue
+			}
+			a.handleInboundPacket(ctx, value, nil, true)
+		}
+		cancelSession()
+		a.relayMu.Lock()
+		if a.relayWS == conn {
+			a.relayWS = nil
+		}
+		a.relayMu.Unlock()
+		_ = conn.Close()
+		if !waitContext(ctx, 2*time.Second) {
+			return
+		}
+	}
+}
+
+func (a *app) relayWebSocketRegistrationLoop(ctx context.Context, conn *websocket.Conn) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		registration, err := packet.Encode(packet.Packet{
+			Type: packet.TypeRelayRegister, Room: a.room, Source: a.nodeID, Token: a.authCredential(),
+		})
+		if err != nil || a.writeRelayWebSocket(conn, registration) != nil {
+			_ = conn.Close()
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (a *app) writeRelayWebSocket(conn *websocket.Conn, datagram []byte) error {
+	a.relayWSWrite.Lock()
+	defer a.relayWSWrite.Unlock()
+	a.relayMu.RLock()
+	current := a.relayWS
+	a.relayMu.RUnlock()
+	if conn == nil || current != conn {
+		return errors.New("WebSocket relay is not connected")
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	return websocket.Message.Send(conn, datagram)
+}
+
+func waitContext(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (a *app) observeRelayAck(transport string) {
 	now := time.Now()
 	a.relayMu.Lock()
-	wasAvailable := !a.relayLastAck.IsZero() && now.Sub(a.relayLastAck) <= 12*time.Second
-	a.relayLastAck = now
+	var wasAvailable bool
+	var server any
+	if transport == "wss" {
+		wasAvailable = !a.relayWSAck.IsZero() && now.Sub(a.relayWSAck) <= 12*time.Second
+		a.relayWSAck = now
+		server = a.relayWSURL
+	} else {
+		wasAvailable = !a.relayLastAck.IsZero() && now.Sub(a.relayLastAck) <= 12*time.Second
+		a.relayLastAck = now
+		server = a.relay
+	}
 	a.relayMu.Unlock()
 	if !wasAvailable && a.logger != nil {
-		a.logger.Printf("relay path confirmed: server=%s", a.relay)
+		a.logger.Printf("relay path confirmed: transport=%s server=%v", transport, server)
 	}
 }
 
 func (a *app) relayAvailable() bool {
-	if a.relay == nil {
-		return false
-	}
 	a.relayMu.RLock()
-	lastAck := a.relayLastAck
+	udpAck, webSocketAck := a.relayLastAck, a.relayWSAck
 	a.relayMu.RUnlock()
-	return !lastAck.IsZero() && time.Since(lastAck) <= 12*time.Second
+	return (a.relay != nil && !udpAck.IsZero() && time.Since(udpAck) <= 12*time.Second) ||
+		(a.relayWSURL != "" && !webSocketAck.IsZero() && time.Since(webSocketAck) <= 12*time.Second)
 }
 
 func (a *app) sendToPeer(peerID string, payload []byte) {
@@ -514,7 +646,31 @@ func (a *app) sendTransportPacket(peerID, packetType string, payload []byte) err
 		_, err := a.conn.WriteToUDP(inner, direct)
 		return err
 	}
-	if a.relay != nil {
+	if a.udpRelayAvailable() {
+		outer, err := packet.Encode(packet.Packet{
+			Type: packet.TypeRelayData, Room: a.room, Source: a.nodeID, Target: peerID, Payload: inner,
+		})
+		if err != nil {
+			return err
+		}
+		_, err = a.conn.WriteToUDP(outer, a.relay)
+		return err
+	}
+	if a.relayWSURL != "" {
+		outer, err := packet.Encode(packet.Packet{
+			Type: packet.TypeRelayData, Room: a.room, Source: a.nodeID, Target: peerID, Payload: inner,
+		})
+		if err != nil {
+			return err
+		}
+		a.relayMu.RLock()
+		conn := a.relayWS
+		a.relayMu.RUnlock()
+		if conn != nil {
+			return a.writeRelayWebSocket(conn, outer)
+		}
+	}
+	if a.relay != nil || a.relayWSURL != "" {
 		outer, err := packet.Encode(packet.Packet{
 			Type: packet.TypeRelayData, Room: a.room, Source: a.nodeID, Target: peerID, Payload: inner,
 		})
@@ -526,6 +682,16 @@ func (a *app) sendTransportPacket(peerID, packetType string, payload []byte) err
 	}
 	a.logger.Printf("no validated path to peer=%s", peerID)
 	return nil
+}
+
+func (a *app) udpRelayAvailable() bool {
+	if a.relay == nil {
+		return false
+	}
+	a.relayMu.RLock()
+	lastAck := a.relayLastAck
+	a.relayMu.RUnlock()
+	return !lastAck.IsZero() && time.Since(lastAck) <= 12*time.Second
 }
 
 func (a *app) broadcast(payload []byte) {
@@ -684,6 +850,38 @@ func parseSTUNServers(value string) []string {
 		}
 	}
 	return servers
+}
+
+func parseRelayServers(value string) (*net.UDPAddr, string, error) {
+	var udpAddress *net.UDPAddr
+	var webSocketURL string
+	for _, entry := range strings.FieldsFunc(value, func(value rune) bool {
+		return value == ',' || value == ';' || value == '\n' || value == '\r' || value == '\t' || value == ' '
+	}) {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(entry), "ws://") || strings.HasPrefix(strings.ToLower(entry), "wss://") {
+			parsed, err := url.ParseRequestURI(entry)
+			if err != nil || parsed.Host == "" || parsed.Path == "" {
+				return nil, "", fmt.Errorf("invalid WebSocket relay URL %q", entry)
+			}
+			if webSocketURL == "" {
+				webSocketURL = parsed.String()
+			}
+			continue
+		}
+		entry = strings.TrimPrefix(strings.TrimPrefix(entry, "udp://"), "UDP://")
+		if udpAddress == nil {
+			resolved, err := net.ResolveUDPAddr("udp", entry)
+			if err != nil {
+				return nil, "", fmt.Errorf("resolve UDP relay %q: %w", entry, err)
+			}
+			udpAddress = resolved
+		}
+	}
+	return udpAddress, webSocketURL, nil
 }
 
 func resolveSTUNTargets(ctx context.Context, server string) ([]*net.UDPAddr, error) {

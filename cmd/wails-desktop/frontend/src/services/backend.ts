@@ -59,7 +59,7 @@ const previewState: BootstrapState = {
   config: {
     coordinator_url: 'https://shuan.space',
     stun: '38.76.183.75:3478,stun.l.google.com:19302',
-    relay: '38.76.183.75:3479',
+    relay: '38.76.183.75:3479,wss://shuan.space/v1/relay',
     username: 'player_one',
     display_name: 'player_one',
     tun_name: 'VirtualLAN',

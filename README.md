@@ -88,7 +88,9 @@ is started and stopped by the Wails process and is not exposed to the Vue layer.
 On the first run, the distributed client is preconfigured for the
 `shuan.space` deployment. Advanced settings accept a comma-separated STUN
 fallback list; each hostname is tried over IPv6 and IPv4 before the next
-server. A custom deployment can replace the coordinator, STUN, relay, and
+server. Relay settings accept UDP and WSS endpoints in the same comma-separated
+value; direct P2P remains preferred, and WSS over HTTPS 443 is used when the
+UDP relay cannot be confirmed. A custom deployment can replace the coordinator, STUN, relay, and
 deployment-token values. Known legacy localhost and single-node defaults are
 automatically migrated on startup while explicit custom deployments are
 preserved. Afterwards the normal flow is:
@@ -122,7 +124,7 @@ virtual-lan/
 │  ├─ wails-desktop/      Wails v2 + Vue 3 + TypeScript Windows application
 │  ├─ coordinator/        room and endpoint coordinator
 │  ├─ stun-server/        minimal STUN Binding server
-│  └─ relay-server/       UDP fallback relay
+│  └─ relay-server/       UDP + WebSocket fallback relay
 ├─ control/
 │  ├─ protocol/           coordinator data model
 │  ├─ server/             network-presence state and HTTP API
@@ -174,7 +176,7 @@ go run ./cmd/stun-server
 $env:VIRTUAL_LAN_TOKEN = 'local-development-only'
 $env:VIRTUAL_LAN_TICKET_SECRET = 'replace-with-a-server-only-32-character-secret'
 $env:VIRTUAL_LAN_INTERNAL_TOKEN = 'replace-with-another-server-only-secret'
-go run ./cmd/relay-server
+go run ./cmd/relay-server -http-listen :8081
 ```
 
 For the normal UI flow, build and run the desktop app:
@@ -208,7 +210,9 @@ Each client should log `direct path established`, followed by messages marked
 broadcast to all current peers.
 
 To verify relay fallback, add `-disable-direct` to both clients. Messages should
-then be logged as `encrypted message via relay`.
+then be logged as `encrypted message via relay`. To force the WebSocket path in
+local development, use `-relay ws://127.0.0.1:8081/v1/relay`; production uses
+`wss://your-domain/v1/relay` behind Caddy or OpenResty on TCP 443.
 
 ## Current security boundary
 
@@ -230,7 +234,8 @@ then be logged as `encrypted message via relay`.
   coordinator verifies the live membership and pinned public key on every
   heartbeat. The relay rechecks live membership through the coordinator on each
   five-second endpoint registration and removes an endpoint when authorization
-  fails; data is only forwarded from the registered source address.
+  fails; UDP data is only forwarded from the registered source address, while
+  WSS data is bound to the authenticated connection, room, and device identity.
 - The deployment-wide token remains only for account registration/login and
   legacy development mode. The ticket signing secret is server-only.
 - Removing a room member invalidates that membership version immediately in the

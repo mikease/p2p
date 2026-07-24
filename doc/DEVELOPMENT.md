@@ -394,3 +394,14 @@ Wails 窗口通过强类型 Go Binding 调用 loopback-only 本地服务，并�
 - 部署要求：客户端和 Coordinator 必须同步升级；旧 Coordinator 会因不认识 `password` 字段拒绝新客户端。服务器更新代码后必须执行 `docker compose up -d --build coordinator relay`（使用现有 Compose 覆盖文件时继续同时传入），确认 `/healthz` 后再分发 `bin/release-final/virtual-lan-wails-windows-amd64`。现有 `server_data`、`secrets/` 和账号状态卷必须保留。
 - 剩余限制：账号仍是一台固定设备对应一个用户，不支持同一设备同时注册多个账号，也尚未实现邮箱/短信找回、跨设备登录或管理员设备解绑。忘记密码且本地旧设备凭据也丢失时无法自助恢复；后续需要设计带审计、撤销旧密钥和房间密钥轮换的恢复流程。
 - 下一步：先在公网服务器部署新版 Coordinator，并用当前设备的原用户名完成旧账号密码迁移，再用第二台 Windows 设备注册新账号，验收登录、好友、房间、P2P/Relay、聊天、文件和语音；通过后进入安装器和代码签名阶段。
+
+### 2026-07-24：Relay HTTPS/WSS 443 自动回退
+
+- Relay 服务保留原有 `3479/UDP`，新增 `/v1/relay` WebSocket 数据面和 `8081/TCP` 容器内监听。WSS 复用现有二进制 Relay 包、短期房间票据、Coordinator 实时成员内省、每节点带宽令牌桶和端到端加密内层包；连接只允许绑定一个房间与设备身份，尝试在同一连接切换身份会被断开，慢连接写入设置 5 秒截止时间。
+- 网络核心的 `-relay` 参数现在接受逗号、分号或空白分隔的 UDP/WSS 地址。发送顺序为“已验证 P2P 直连 → 已确认 UDP Relay → 已确认或已连接的 WSS Relay → 尚未确认的 UDP 探测”，WSS 连接断开后自动重连；UDP 与 WSS 确认超过 12 秒都会失效，UI 的“服务器已确认”只在至少一条真实 Relay 往返链路可用时显示。
+- 正式桌面默认中继更新为 `38.76.183.75:3479,wss://shuan.space/v1/relay`。已保存的空值、localhost、`node.shuan.space:3479` 和旧版 `38.76.183.75:3479` 会自动迁移；明确配置的其他自建地址保持不变。普通用户仍不需要在首次引导中填写任何网络参数。
+- Docker Relay 新增健康检查，并把 WSS 端口仅发布到宿主机 `127.0.0.1:18081`；内置 Caddy 将 `/v1/relay` 转发到 `relay:8081`，其余 API 继续转发 Coordinator。部署文档补充 1Panel/OpenResty 的精确 `location = /v1/relay` Upgrade 配置，不与现有 `location ^~ /` 冲突；公网只复用 TCP 443，不需要开放 18081。
+- 真实本机端到端冒烟：启动一个 Coordinator、一个 WebSocket Relay 和两个带独立设备身份的 `client.exe`，双方均设置 `-disable-direct` 且只配置 `ws://127.0.0.1:18091/v1/relay`。Alice、Bob 均收到 `transport=wss` 的 Relay 确认；Alice 收到 Bob 的 12 条加密消息，Bob 收到 Alice 的 11 条，证明 WSS 路径实际承载双向应用数据。
+- 验证通过：WebSocket 注册、加密内层包转发、身份切换拒绝、UDP/WSS 地址解析和确认时效自动化测试；根模块 `go test ./...`/`go vet ./...`、Wails 模块 `go test ./...`/`go vet ./...`、Vue 类型检查与 Vite 生产构建、兼容前端语法检查、Compose YAML 解析和 Docker 路由安全测试全部通过，Coordinator/STUN/Relay 完成 Linux/amd64、CGO 关闭的交叉编译。Windows 客户端、Windows 服务端和完整 Wails 发布包已生成到 `bin/release-next`；原 `bin/release-final` 的 `virtual-lan.exe` 因用户正在运行而未强制覆盖。
+- 部署要求：服务器必须重建 `relay`，确认 `curl http://127.0.0.1:18081/healthz` 返回成功，再给 OpenResty 加 `/v1/relay` 精确反代并重载。客户端与服务端应同步升级；部署完成前 `wss://shuan.space/v1/relay` 尚不会工作，客户端仍会继续尝试现有 UDP/P2P 路径。
+- 待完成验证：本轮已解决代码层 UDP 不可达时缺少可靠兜底的问题，但尚未在公网 `shuan.space` 部署和执行两台不同 NAT Windows 设备的 WSS 强制中继、虚拟 IP 游戏流量、文件与语音长时间实测。下一步先部署本提交并验收公网 WSS，再进入 MSI 安装器、代码签名和自动更新阶段。

@@ -50,7 +50,7 @@ var (
 const (
 	defaultCoordinatorURL = "https://shuan.space"
 	defaultSTUNServers    = "38.76.183.75:3478,stun.l.google.com:19302,global.stun.twilio.com:3478"
-	defaultRelayAddress   = "38.76.183.75:3479"
+	defaultRelayAddress   = "38.76.183.75:3479,wss://shuan.space/v1/relay"
 )
 
 type Config struct {
@@ -1391,7 +1391,7 @@ func applyPackagedNetworkDefaults(config *Config) bool {
 	changed = migrateKnownValue(&config.STUN, defaultSTUNServers,
 		"", "127.0.0.1:3478", "localhost:3478", "38.76.183.75:3478", "node.shuan.space:3478") || changed
 	changed = migrateKnownValue(&config.Relay, defaultRelayAddress,
-		"", "127.0.0.1:3479", "localhost:3479", "node.shuan.space:3479") || changed
+		"", "127.0.0.1:3479", "localhost:3479", "node.shuan.space:3479", "38.76.183.75:3479") || changed
 	trimmedTunName := strings.TrimSpace(config.TunName)
 	if trimmedTunName == "" {
 		trimmedTunName = "VirtualLAN"
