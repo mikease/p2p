@@ -22,7 +22,7 @@ func main() {
 		MinWidth:          720,
 		MinHeight:         560,
 		Frameless:         true,
-		HideWindowOnClose: true,
+		HideWindowOnClose: false,
 		CSSDragProperty:   "--wails-draggable",
 		CSSDragValue:      "drag",
 		AssetServer:       &assetserver.Options{Assets: assets},

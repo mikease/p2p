@@ -12,7 +12,7 @@ export function useVoice(options: {
 }) {
   const state = reactive({
     status: 'idle' as VoiceStatus,
-    callID: '', roomID: '', peerID: '', peerName: '', muted: false, speakerMuted: false,
+    callID: '', roomID: '', peerID: '', peerDeviceID: '', peerName: '', muted: false, speakerMuted: false,
     startedAt: 0, duration: '00:00', quality: '等待媒体连接', speaking: false,
     pendingPayload: null as VoiceSignal['payload'] | null,
     microphoneID: localStorage.getItem('voiceMicrophone') || '',
@@ -128,10 +128,12 @@ export function useVoice(options: {
   }
 
   async function sendSignal(kind: VoiceSignal['kind'], payload: VoiceSignal['payload']) {
-    return backend.signalVoice({
+    const result = await backend.signalVoice({
       room_id: state.roomID, recipient_id: state.peerID, call_id: state.callID,
-      signal_id: newID('voice'), kind, payload,
+      recipient_device_id: state.peerDeviceID || undefined, signal_id: newID('voice'), kind, payload,
     })
+    if (result?.recipient_device_id) state.peerDeviceID = result.recipient_device_id
+    return result
   }
 
   async function startCall(user: UserView) {
@@ -143,7 +145,7 @@ export function useVoice(options: {
       return
     }
     if (!window.confirm(`呼叫 ${user.display_name}？\n\n继续后系统会请求麦克风权限，音频不会发送到协调服务器。`)) return
-    Object.assign(state, { status: 'connecting', callID: newID('call'), roomID: room.id, peerID: user.id, peerName: user.display_name, pendingPayload: null, muted: false, speakerMuted: false, startedAt: 0, quality: '正在准备麦克风' })
+    Object.assign(state, { status: 'connecting', callID: newID('call'), roomID: room.id, peerID: user.id, peerDeviceID: '', peerName: user.display_name, pendingPayload: null, muted: false, speakerMuted: false, startedAt: 0, quality: '正在准备麦克风' })
     const callID = state.callID
     try {
       const stream = await acquireStream()
@@ -207,16 +209,16 @@ export function useVoice(options: {
       if (!room || !member || app?.network.status !== 'connected' || app.network.room_id !== room.id) return
       if (state.status !== 'idle') {
         try {
-          await backend.signalVoice({ room_id: signal.room_id, recipient_id: signal.sender.id, call_id: signal.call_id, signal_id: newID('voice'), kind: 'busy', payload: { reason: 'busy' } })
+          await backend.signalVoice({ room_id: signal.room_id, recipient_id: signal.sender.id, recipient_device_id: signal.sender_device_id, call_id: signal.call_id, signal_id: newID('voice'), kind: 'busy', payload: { reason: 'busy' } })
         } catch { /* caller will time out */ }
         return
       }
-      Object.assign(state, { status: 'incoming', callID: signal.call_id, roomID: signal.room_id, peerID: signal.sender.id, peerName: signal.sender.display_name, pendingPayload: signal.payload, muted: false, speakerMuted: false, startedAt: 0, quality: '接听后才会申请麦克风权限' })
+      Object.assign(state, { status: 'incoming', callID: signal.call_id, roomID: signal.room_id, peerID: signal.sender.id, peerDeviceID: signal.sender_device_id, peerName: signal.sender.display_name, pendingPayload: signal.payload, muted: false, speakerMuted: false, startedAt: 0, quality: '接听后才会申请麦克风权限' })
       options.selectRoom(signal.room_id)
       callTimer = window.setTimeout(() => void rejectCall(), 30000)
       return
     }
-    if (signal.call_id !== state.callID || signal.sender.id !== state.peerID) return
+    if (signal.call_id !== state.callID || signal.sender.id !== state.peerID || (state.peerDeviceID && signal.sender_device_id !== state.peerDeviceID)) return
     if (signal.kind === 'accept' && state.status === 'outgoing' && signal.payload.description && peerConnection) {
       window.clearTimeout(callTimer)
       state.status = 'connecting'
@@ -242,7 +244,7 @@ export function useVoice(options: {
     localStream = null
     remoteStream = null
     if (remoteAudio.value) remoteAudio.value.srcObject = null
-    Object.assign(state, { status: 'idle', callID: '', roomID: '', peerID: '', peerName: '', pendingPayload: null, muted: false, speakerMuted: false, startedAt: 0, duration: '00:00', quality: '等待媒体连接', speaking: false })
+    Object.assign(state, { status: 'idle', callID: '', roomID: '', peerID: '', peerDeviceID: '', peerName: '', pendingPayload: null, muted: false, speakerMuted: false, startedAt: 0, duration: '00:00', quality: '等待媒体连接', speaking: false })
     if (message) options.notify(message)
   }
 

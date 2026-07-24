@@ -23,6 +23,9 @@ func (s *SettingsService) Setup(payload string) (string, error) {
 func (s *SettingsService) Logout() (string, error) {
 	return s.gateway.Call(http.MethodPost, "/api/logout", "{}")
 }
+func (s *SettingsService) RemoveDevice(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/devices/remove", payload)
+}
 
 type RoomService struct{ gateway *Gateway }
 

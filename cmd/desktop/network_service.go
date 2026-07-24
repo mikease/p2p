@@ -53,7 +53,7 @@ func (d *Desktop) restoreManagedNetwork() {
 	d.statusFile = filepath.Join(d.configDir, "network-status.json")
 	d.network = NetworkState{
 		Status: state.Status, RoomID: state.RoomID, VirtualIP: state.VirtualIP,
-		DirectPeers: state.DirectPeers, RelayAvailable: state.RelayAvailable,
+		DirectPeers: state.DirectPeers, DirectEndpoints: copyStringMap(state.DirectEndpoints), RelayAvailable: state.RelayAvailable,
 		StartedAt: state.StartedAt, LastError: state.LastError,
 		Logs: append([]string(nil), state.Logs...),
 	}

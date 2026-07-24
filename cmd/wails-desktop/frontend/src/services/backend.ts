@@ -1,5 +1,5 @@
 import { Status } from '../../wailsjs/go/main/App'
-import { Bootstrap, CheckCoordinator, Logout, Preflight, Setup } from '../../wailsjs/go/main/SettingsService'
+import { Bootstrap, CheckCoordinator, Logout, Preflight, RemoveDevice, Setup } from '../../wailsjs/go/main/SettingsService'
 import { Accept as AcceptFriend, Remove as RemoveFriend, RemoveRequest, Request as RequestFriend, Search as SearchFriends } from '../../wailsjs/go/main/PeerService'
 import { Create, Invite, Join, Leave, MarkRead, Messages, RemoveMember, SendMessage } from '../../wailsjs/go/main/RoomService'
 import { Connect, Disconnect } from '../../wailsjs/go/main/TunnelService'
@@ -26,6 +26,7 @@ const realBackend = {
   checkCoordinator: async (url: string) => decode<CoordinatorCheck>(await CheckCoordinator(url)),
   setup: async (payload: unknown) => decode<BootstrapState>(await Setup(encode(payload))),
   logout: async () => decode(await Logout()),
+  removeDevice: async (deviceId: string) => decode(await RemoveDevice(encode({ device_id: deviceId }))),
   createRoom: async (name: string) => decode<any>(await Create(encode({ name }))),
   joinRoom: async (inviteCode: string) => decode<any>(await Join(encode({ invite_code: inviteCode }))),
   requestFriend: async (username: string) => decode<any>(await RequestFriend(encode({ username }))),
@@ -124,7 +125,7 @@ const previewBackend = {
   inviteFriend: async () => ({}), removeMember: async () => ({}), leaveRoom: async () => ({}), connect: async () => ({}), disconnect: async () => ({}), signalVoice: async () => ({}),
   messages: async () => structuredClone(previewMessages), sendMessage: async () => ({}), markRead: async () => ({}),
   listFiles: async () => ({ transfers: structuredClone(previewTransfers) }),
-  pickFile: async () => ({ file_name: 'preview.zip', size: 1024, selection_id: 'preview' }), proposeFile: async () => ({}), fileAction: async () => ({}),
+  pickFile: async () => ({ file_name: 'preview.zip', size: 1024, selection_id: 'preview' }), proposeFile: async () => ({}), fileAction: async () => ({}), removeDevice: async () => ({}),
 }
 
 export const backend = visualPreview ? previewBackend : realBackend

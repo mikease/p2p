@@ -44,7 +44,7 @@ var webAssets embed.FS
 
 var (
 	virtualIPPattern      = regexp.MustCompile(`address=([0-9.]+)`)
-	directPathUpPattern   = regexp.MustCompile(`direct path established: peer=([^\s]+)`)
+	directPathUpPattern   = regexp.MustCompile(`direct path established: peer=([^\s]+) addr=([^\s]+)`)
 	directPathDownPattern = regexp.MustCompile(`direct path (?:expired|removed): peer=([^\s]+)`)
 )
 
@@ -79,17 +79,18 @@ type PublicConfig struct {
 }
 
 type NetworkState struct {
-	Status         string             `json:"status"`
-	RoomID         string             `json:"room_id,omitempty"`
-	RoomName       string             `json:"room_name,omitempty"`
-	VirtualIP      string             `json:"virtual_ip,omitempty"`
-	DirectPeers    int                `json:"direct_peers"`
-	RelayAvailable bool               `json:"relay_available"`
-	Peers          []NetworkPeerState `json:"peers"`
-	StartedAt      time.Time          `json:"started_at,omitempty"`
-	LastError      string             `json:"last_error,omitempty"`
-	AccessMode     string             `json:"access_mode,omitempty"`
-	Logs           []string           `json:"logs"`
+	Status          string             `json:"status"`
+	RoomID          string             `json:"room_id,omitempty"`
+	RoomName        string             `json:"room_name,omitempty"`
+	VirtualIP       string             `json:"virtual_ip,omitempty"`
+	DirectPeers     int                `json:"direct_peers"`
+	DirectEndpoints map[string]string  `json:"direct_endpoints,omitempty"`
+	RelayAvailable  bool               `json:"relay_available"`
+	Peers           []NetworkPeerState `json:"peers"`
+	StartedAt       time.Time          `json:"started_at,omitempty"`
+	LastError       string             `json:"last_error,omitempty"`
+	AccessMode      string             `json:"access_mode,omitempty"`
+	Logs            []string           `json:"logs"`
 }
 
 type NetworkPeerState struct {
@@ -125,11 +126,12 @@ type Desktop struct {
 }
 
 type bootstrapResponse struct {
-	SetupRequired bool             `json:"setup_required"`
-	Config        PublicConfig     `json:"config"`
-	Snapshot      *social.Snapshot `json:"snapshot,omitempty"`
-	Network       NetworkState     `json:"network"`
-	Error         string           `json:"error,omitempty"`
+	SetupRequired bool                `json:"setup_required"`
+	Config        PublicConfig        `json:"config"`
+	Snapshot      *social.Snapshot    `json:"snapshot,omitempty"`
+	Devices       []social.DeviceView `json:"devices,omitempty"`
+	Network       NetworkState        `json:"network"`
+	Error         string              `json:"error,omitempty"`
 }
 
 func main() {
@@ -253,6 +255,7 @@ func (d *Desktop) registerAPI(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/coordinator/check", d.checkCoordinator)
 	mux.HandleFunc("POST /api/setup", d.setup)
 	mux.HandleFunc("POST /api/logout", d.logout)
+	mux.HandleFunc("POST /api/devices/remove", d.removeDevice)
 	mux.HandleFunc("GET /api/users", d.searchUsers)
 	mux.HandleFunc("POST /api/friends/request", d.friendRequest)
 	mux.HandleFunc("POST /api/friends/accept", d.friendAccept)
@@ -317,6 +320,12 @@ func (d *Desktop) bootstrap(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			response.Snapshot = &snapshot
+			var devices struct {
+				Devices []social.DeviceView `json:"devices"`
+			}
+			if err := d.socialJSON(r.Context(), http.MethodGet, "/v1/social/devices", nil, &devices); err == nil {
+				response.Devices = devices.Devices
+			}
 			d.rememberUserID(snapshot.Me.ID)
 			if response.Network.RoomID != "" && response.Network.RoomName == "" {
 				for _, room := range snapshot.Rooms {
@@ -336,6 +345,22 @@ func (d *Desktop) bootstrap(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	writeLocalJSON(w, http.StatusOK, response)
+}
+
+func (d *Desktop) removeDevice(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		DeviceID string `json:"device_id"`
+	}
+	if !decodeLocalJSON(w, r, &request) || request.DeviceID == "" {
+		return
+	}
+	var response map[string]bool
+	if err := d.socialJSON(r.Context(), http.MethodDelete, "/v1/social/devices/"+url.PathEscape(request.DeviceID), nil, &response); err != nil {
+		writeLocalError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	d.stopNetworkAndWait(r.Context())
 	writeLocalJSON(w, http.StatusOK, response)
 }
 
@@ -402,9 +427,9 @@ func (d *Desktop) checkCoordinator(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (d *Desktop) logout(w http.ResponseWriter, _ *http.Request) {
+func (d *Desktop) logout(w http.ResponseWriter, r *http.Request) {
 	d.invalidateSession("用户选择重新配置账号，正在断开网络")
-	d.stopNetwork()
+	d.stopNetworkAndWait(r.Context())
 	writeLocalJSON(w, http.StatusOK, map[string]bool{"logged_out": true})
 }
 
@@ -641,7 +666,7 @@ func (d *Desktop) leaveOrDeleteRoom(w http.ResponseWriter, r *http.Request) {
 	connected := d.network.RoomID == request.RoomID && d.network.Status != "stopped"
 	d.mu.Unlock()
 	if connected {
-		d.stopNetwork()
+		d.stopNetworkAndWait(r.Context())
 	}
 	writeLocalJSON(w, http.StatusOK, result)
 }
@@ -703,7 +728,11 @@ func (d *Desktop) sendRoomMessage(w http.ResponseWriter, r *http.Request) {
 			writeLocalError(w, http.StatusConflict, "房间成员设备密钥尚未就绪，请让成员重新登录后再试")
 			return
 		}
-		recipients[member.User.ID] = member.DevicePublicKey
+		if member.DeviceID == "" {
+			writeLocalError(w, http.StatusConflict, "room member device id is missing")
+			return
+		}
+		recipients[member.DeviceID] = member.DevicePublicKey
 	}
 	envelope, err := chatcrypto.Encrypt(room.ID, snapshot.Me.ID, request.ClientID, room.ChatKeyEpoch, request.Text, recipients)
 	if err != nil {
@@ -739,12 +768,13 @@ func (d *Desktop) markRoomRead(w http.ResponseWriter, r *http.Request) {
 
 func (d *Desktop) relayVoiceSignal(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		RoomID      string          `json:"room_id"`
-		RecipientID string          `json:"recipient_id"`
-		CallID      string          `json:"call_id"`
-		SignalID    string          `json:"signal_id"`
-		Kind        string          `json:"kind"`
-		Payload     json.RawMessage `json:"payload"`
+		RoomID            string          `json:"room_id"`
+		RecipientID       string          `json:"recipient_id"`
+		RecipientDeviceID string          `json:"recipient_device_id,omitempty"`
+		CallID            string          `json:"call_id"`
+		SignalID          string          `json:"signal_id"`
+		Kind              string          `json:"kind"`
+		Payload           json.RawMessage `json:"payload"`
 	}
 	if !decodeLocalJSON(w, r, &request) {
 		return
@@ -758,10 +788,34 @@ func (d *Desktop) relayVoiceSignal(w http.ResponseWriter, r *http.Request) {
 		writeLocalError(w, http.StatusForbidden, err.Error())
 		return
 	}
-	recipientPublicKey := ""
+	status, statusErr := d.readClientStatus(request.RoomID)
+	online := make(map[string]bool, len(status.Peers))
+	direct := make(map[string]bool, len(status.DirectPeers))
+	for _, peer := range status.Peers {
+		online[peer.NodeID] = true
+	}
+	for _, nodeID := range status.DirectPeers {
+		direct[nodeID] = true
+	}
+	recipientDeviceID, recipientPublicKey := "", ""
+	matchingMembers := make([]social.RoomMemberView, 0)
 	for _, member := range room.Members {
-		if member.User.ID == request.RecipientID {
-			recipientPublicKey = member.DevicePublicKey
+		if member.User.ID == request.RecipientID && (request.RecipientDeviceID == "" || member.DeviceID == request.RecipientDeviceID) {
+			matchingMembers = append(matchingMembers, member)
+		}
+	}
+	if statusErr != nil && len(matchingMembers) == 1 {
+		recipientDeviceID, recipientPublicKey = matchingMembers[0].DeviceID, matchingMembers[0].DevicePublicKey
+	}
+	for pass := 0; pass < 2 && recipientDeviceID == ""; pass++ {
+		for _, member := range matchingMembers {
+			if !online[member.DeviceID] {
+				continue
+			}
+			if pass == 0 && !direct[member.DeviceID] {
+				continue
+			}
+			recipientDeviceID, recipientPublicKey = member.DeviceID, member.DevicePublicKey
 			break
 		}
 	}
@@ -781,7 +835,7 @@ func (d *Desktop) relayVoiceSignal(w http.ResponseWriter, r *http.Request) {
 	}
 	var confirmation map[string]any
 	err = d.socialJSON(r.Context(), http.MethodPost, "/v1/social/rooms/"+url.PathEscape(request.RoomID)+"/voice-signals", map[string]any{
-		"recipient_id": request.RecipientID, "call_id": request.CallID, "signal_id": request.SignalID,
+		"recipient_id": request.RecipientID, "recipient_device_id": recipientDeviceID, "call_id": request.CallID, "signal_id": request.SignalID,
 		"kind": request.Kind, "envelope": envelope,
 	}, &confirmation)
 	if err != nil {
@@ -864,6 +918,9 @@ func (d *Desktop) decryptVoiceSignal(signal *social.VoiceSignalView) error {
 	if err != nil {
 		return err
 	}
+	if signal.RecipientDeviceID != "" && signal.RecipientDeviceID != identity.NodeID() {
+		return errors.New("voice signal targets another account device")
+	}
 	payload, err := voicecrypto.Decrypt(identity.PrivateKey(), signal.SenderDevicePublicKey, signal.RoomID, signal.Sender.ID, recipientID, signal.CallID, signal.ID, signal.Kind, *signal.Envelope)
 	if err != nil || !json.Valid(payload) {
 		return voicecrypto.ErrInvalidEnvelope
@@ -901,7 +958,11 @@ func (d *Desktop) decryptChatMessageForUser(message social.ChatMessageView, user
 	}
 	identity, err := device.LoadOrCreate(filepath.Join(d.configDir, "identity.json"))
 	if err == nil {
-		message.Text, err = chatcrypto.Decrypt(identity.PrivateKey(), userID, message.RoomID, message.Sender.ID, message.ClientID, *message.Envelope)
+		message.Text, err = chatcrypto.Decrypt(identity.PrivateKey(), identity.NodeID(), message.RoomID, message.Sender.ID, message.ClientID, *message.Envelope)
+		if errors.Is(err, chatcrypto.ErrRecipientMissing) {
+			// Messages created before multi-device accounts keyed recipients by user ID.
+			message.Text, err = chatcrypto.Decrypt(identity.PrivateKey(), userID, message.RoomID, message.Sender.ID, message.ClientID, *message.Envelope)
+		}
 	}
 	message.Envelope = nil
 	if err != nil {
@@ -982,8 +1043,11 @@ func (d *Desktop) connectNetwork(w http.ResponseWriter, r *http.Request) {
 	writeLocalJSON(w, http.StatusAccepted, map[string]bool{"started": true})
 }
 
-func (d *Desktop) disconnectNetwork(w http.ResponseWriter, _ *http.Request) {
-	d.stopNetwork()
+func (d *Desktop) disconnectNetwork(w http.ResponseWriter, r *http.Request) {
+	if err := d.stopNetworkAndWait(r.Context()); err != nil {
+		writeLocalError(w, http.StatusGatewayTimeout, err.Error())
+		return
+	}
 	writeLocalJSON(w, http.StatusOK, map[string]bool{"stopped": true})
 }
 
@@ -1151,19 +1215,34 @@ func (d *Desktop) scanClient(reader io.Reader) {
 			becameConnected = true
 		}
 		if strings.Contains(line, "start virtual adapter:") {
-			d.network.Status = "error"
+			if len(d.directPeers) > 0 {
+				d.network.Status = "transport_only"
+			} else {
+				d.network.Status = "error"
+			}
 			d.network.LastError = line
 		}
 		if match := virtualIPPattern.FindStringSubmatch(line); len(match) == 2 {
 			d.network.VirtualIP = match[1]
 		}
-		if match := directPathUpPattern.FindStringSubmatch(line); len(match) == 2 {
+		if match := directPathUpPattern.FindStringSubmatch(line); len(match) == 3 {
 			d.directPeers[match[1]] = struct{}{}
+			if d.network.DirectEndpoints == nil {
+				d.network.DirectEndpoints = make(map[string]string)
+			}
+			d.network.DirectEndpoints[match[1]] = match[2]
 			d.network.DirectPeers = len(d.directPeers)
+			if d.network.Status == "error" || d.network.Status == "transport_only" {
+				d.network.Status = "transport_only"
+			}
 		}
 		if match := directPathDownPattern.FindStringSubmatch(line); len(match) == 2 {
 			delete(d.directPeers, match[1])
+			delete(d.network.DirectEndpoints, match[1])
 			d.network.DirectPeers = len(d.directPeers)
+			if d.network.Status == "transport_only" && len(d.directPeers) == 0 {
+				d.network.Status = "error"
+			}
 		}
 		d.mu.Unlock()
 		if becameConnected {
@@ -1184,6 +1263,7 @@ func (d *Desktop) waitClient(command *exec.Cmd) {
 	d.ticketFile = ""
 	d.directPeers = make(map[string]struct{})
 	d.network.DirectPeers = 0
+	d.network.DirectEndpoints = nil
 	unexpected := err != nil && d.network.Status != "stopping"
 	if unexpected {
 		d.network.LastError = err.Error()
@@ -1247,6 +1327,27 @@ func (d *Desktop) stopNetwork() {
 			_ = command.Process.Kill()
 		}
 	}()
+}
+
+func (d *Desktop) stopNetworkAndWait(parent context.Context) error {
+	d.stopNetwork()
+	ctx, cancel := context.WithTimeout(parent, 7*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		d.mu.Lock()
+		stopped := d.command == nil && !d.networkManaged
+		d.mu.Unlock()
+		if stopped {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return errors.New("等待网络核心停止超时；请从设置页查看后台服务状态")
+		case <-ticker.C:
+		}
+	}
 }
 
 func (d *Desktop) stopNetworkForProcessExit() {
@@ -1408,6 +1509,7 @@ func (d *Desktop) monitorManagedNetwork(generation uint64, service *networkServi
 		d.network.Status = state.Status
 		d.network.VirtualIP = state.VirtualIP
 		d.network.DirectPeers = state.DirectPeers
+		d.network.DirectEndpoints = copyStringMap(state.DirectEndpoints)
 		d.network.RelayAvailable = state.RelayAvailable
 		d.network.LastError = state.LastError
 		d.network.Logs = append([]string(nil), state.Logs...)
@@ -1600,13 +1702,15 @@ func (d *Desktop) stateSnapshot() (Config, NetworkState) {
 	config := d.config
 	network := d.network
 	network.Logs = append([]string(nil), d.network.Logs...)
+	network.DirectEndpoints = copyStringMap(d.network.DirectEndpoints)
 	statusPath := d.statusFile
 	d.mu.Unlock()
 	network.Peers = []NetworkPeerState{}
-	if network.Status == "connected" && statusPath != "" {
+	if (network.Status == "connected" || network.Status == "transport_only") && statusPath != "" {
 		if encoded, err := os.ReadFile(statusPath); err == nil {
 			var status protocol.ClientStatus
 			if json.Unmarshal(encoded, &status) == nil && status.RoomID == network.RoomID && time.Since(status.UpdatedAt) <= 8*time.Second {
+				network.DirectEndpoints = copyStringMap(status.DirectEndpoints)
 				direct := make(map[string]struct{}, len(status.DirectPeers))
 				for _, nodeID := range status.DirectPeers {
 					direct[nodeID] = struct{}{}
@@ -1625,6 +1729,17 @@ func (d *Desktop) stateSnapshot() (Config, NetworkState) {
 		}
 	}
 	return config, network
+}
+
+func copyStringMap(source map[string]string) map[string]string {
+	if len(source) == 0 {
+		return nil
+	}
+	result := make(map[string]string, len(source))
+	for key, value := range source {
+		result[key] = value
+	}
+	return result
 }
 
 func publicConfig(config Config) PublicConfig {

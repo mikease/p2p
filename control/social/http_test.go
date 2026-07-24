@@ -107,7 +107,7 @@ func TestSocialAPIRelaysEncryptedVoiceSignalWithoutPersistence(t *testing.T) {
 		Ciphertext: base64.RawStdEncoding.EncodeToString(make([]byte, 17)),
 	}
 	body, _ := json.Marshal(map[string]any{
-		"recipient_id": bobID, "call_id": "call_test_01", "signal_id": "signal_test_01", "kind": "invite", "envelope": envelope,
+		"recipient_id": bobID, "recipient_device_id": "device-bob-voice", "call_id": "call_test_01", "signal_id": "signal_test_01", "kind": "invite", "envelope": envelope,
 	})
 	request := httptest.NewRequest(http.MethodPost, "/v1/social/rooms/"+room.ID+"/voice-signals", bytes.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+alice.Token)

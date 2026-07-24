@@ -20,20 +20,24 @@ type Event struct {
 // after reconnecting or when an event is dropped.
 type EventHub struct {
 	mu          sync.Mutex
-	subscribers map[string]map[chan Event]struct{}
+	subscribers map[string]map[chan Event]string
 }
 
 func NewEventHub() *EventHub {
-	return &EventHub{subscribers: make(map[string]map[chan Event]struct{})}
+	return &EventHub{subscribers: make(map[string]map[chan Event]string)}
 }
 
 func (h *EventHub) Subscribe(userID string) (<-chan Event, func()) {
+	return h.SubscribeDevice(userID, "")
+}
+
+func (h *EventHub) SubscribeDevice(userID, deviceID string) (<-chan Event, func()) {
 	channel := make(chan Event, 64)
 	h.mu.Lock()
 	if h.subscribers[userID] == nil {
-		h.subscribers[userID] = make(map[chan Event]struct{})
+		h.subscribers[userID] = make(map[chan Event]string)
 	}
-	h.subscribers[userID][channel] = struct{}{}
+	h.subscribers[userID][channel] = deviceID
 	h.mu.Unlock()
 	return channel, func() {
 		h.mu.Lock()
@@ -51,13 +55,26 @@ func (h *EventHub) Subscribe(userID string) (<-chan Event, func()) {
 }
 
 func (h *EventHub) Publish(userIDs []string, event Event) {
+	h.publish(userIDs, "", event)
+}
+
+func (h *EventHub) PublishDevice(userID, deviceID string, event Event) {
+	h.publish([]string{userID}, deviceID, event)
+}
+
+func (h *EventHub) publish(userIDs []string, deviceID string, event Event) {
 	if h == nil {
 		return
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, userID := range userIDs {
-		for channel := range h.subscribers[userID] {
+		for channel, subscriberDeviceID := range h.subscribers[userID] {
+			// Empty subscriber IDs are legacy single-device connections and stay
+			// eligible during rolling upgrades. New sessions are device-bound.
+			if deviceID != "" && subscriberDeviceID != "" && subscriberDeviceID != deviceID {
+				continue
+			}
 			select {
 			case channel <- event:
 			default:

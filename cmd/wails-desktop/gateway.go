@@ -84,9 +84,14 @@ func (g *Gateway) Stop() {
 		command, cancel, baseURL := g.command, g.cancel, g.baseURL
 		g.mu.RUnlock()
 		if baseURL != "" {
-			request, _ := http.NewRequest(http.MethodPost, baseURL+"/api/network/release-ui", strings.NewReader("{}"))
+			// A tray/menu quit is an explicit application exit. Stop the managed
+			// network as well so client.exe and the virtual adapter are not left
+			// behind after the window and sidecar disappear.
+			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 8*time.Second)
+			request, _ := http.NewRequestWithContext(shutdownCtx, http.MethodPost, baseURL+"/api/network/disconnect", strings.NewReader("{}"))
 			request.Header.Set("Content-Type", "application/json")
 			response, err := g.client.Do(request)
+			shutdownCancel()
 			if err == nil {
 				_ = response.Body.Close()
 			}

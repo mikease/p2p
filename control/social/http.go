@@ -31,6 +31,8 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/social/register", a.register)
 	mux.HandleFunc("POST /v1/social/login", a.login)
 	mux.HandleFunc("GET /v1/social/snapshot", a.auth(a.snapshot))
+	mux.HandleFunc("GET /v1/social/devices", a.auth(a.listDevices))
+	mux.HandleFunc("DELETE /v1/social/devices/{deviceID}", a.auth(a.removeDevice))
 	mux.HandleFunc("GET /v1/social/users", a.auth(a.searchUsers))
 	mux.HandleFunc("POST /v1/social/friend-requests", a.auth(a.requestFriend))
 	mux.HandleFunc("POST /v1/social/friend-requests/{requestID}/accept", a.auth(a.acceptFriend))
@@ -50,6 +52,35 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/social/files/{transferID}/{action}", a.auth(a.updateFileTransfer))
 	mux.HandleFunc("POST /v1/social/rooms/{roomID}/voice-signals", a.auth(a.relayVoiceSignal))
 	mux.Handle("GET /v1/social/events", websocket.Handler(a.events))
+}
+
+func (a *API) listDevices(w http.ResponseWriter, r *http.Request, actorID string) {
+	credential := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	_, deviceID, err := a.Store.AuthenticateDevice(credential)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	devices, err := a.Store.ListDevices(actorID, deviceID)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": devices})
+}
+
+func (a *API) removeDevice(w http.ResponseWriter, r *http.Request, actorID string) {
+	credential := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	_, currentDeviceID, err := a.Store.AuthenticateDevice(credential)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := a.Store.RemoveDevice(actorID, currentDeviceID, r.PathValue("deviceID")); err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"removed": true})
 }
 
 func (a *API) register(w http.ResponseWriter, r *http.Request) {
@@ -355,7 +386,13 @@ func (a *API) proposeFile(w http.ResponseWriter, r *http.Request, actorID string
 
 func (a *API) updateFileTransfer(w http.ResponseWriter, r *http.Request, actorID string) {
 	action := r.PathValue("action")
-	transfer, recipients, err := a.Store.UpdateFileTransfer(actorID, r.PathValue("transferID"), action)
+	credential := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	_, actorDeviceID, authErr := a.Store.AuthenticateDevice(credential)
+	if authErr != nil {
+		writeError(w, authErr)
+		return
+	}
+	transfer, recipients, err := a.Store.UpdateFileTransferForDevice(actorID, actorDeviceID, r.PathValue("transferID"), action)
 	if err != nil {
 		a.recordAudit(audit.Event{Action: "file_" + action, Outcome: "denied", ActorID: actorID, TargetID: r.PathValue("transferID"), Remote: r.RemoteAddr, Detail: err.Error()})
 		writeError(w, err)
@@ -371,16 +408,23 @@ func (a *API) updateFileTransfer(w http.ResponseWriter, r *http.Request, actorID
 
 func (a *API) relayVoiceSignal(w http.ResponseWriter, r *http.Request, actorID string) {
 	var request struct {
-		RecipientID string                 `json:"recipient_id"`
-		CallID      string                 `json:"call_id"`
-		SignalID    string                 `json:"signal_id"`
-		Kind        string                 `json:"kind"`
-		Envelope    protocol.VoiceEnvelope `json:"envelope"`
+		RecipientID       string                 `json:"recipient_id"`
+		RecipientDeviceID string                 `json:"recipient_device_id"`
+		CallID            string                 `json:"call_id"`
+		SignalID          string                 `json:"signal_id"`
+		Kind              string                 `json:"kind"`
+		Envelope          protocol.VoiceEnvelope `json:"envelope"`
 	}
 	if !decodeJSON(w, r, &request) {
 		return
 	}
-	signal, err := a.Store.RelayVoiceSignal(actorID, r.PathValue("roomID"), request.RecipientID, request.CallID, request.SignalID, request.Kind, request.Envelope)
+	credential := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	_, senderDeviceID, authErr := a.Store.AuthenticateDevice(credential)
+	if authErr != nil {
+		writeError(w, authErr)
+		return
+	}
+	signal, err := a.Store.RelayVoiceSignal(actorID, senderDeviceID, r.PathValue("roomID"), request.RecipientID, request.RecipientDeviceID, request.CallID, request.SignalID, request.Kind, request.Envelope)
 	if err != nil {
 		a.recordAudit(audit.Event{Action: "voice_signal", Outcome: "denied", ActorID: actorID, TargetID: request.RecipientID, RoomID: r.PathValue("roomID"), Remote: r.RemoteAddr, Detail: err.Error()})
 		writeError(w, err)
@@ -388,10 +432,10 @@ func (a *API) relayVoiceSignal(w http.ResponseWriter, r *http.Request, actorID s
 	}
 	if a.Events != nil {
 		eventSignal := signal
-		a.Events.Publish([]string{request.RecipientID}, Event{ID: "evt_" + signal.ID, Type: "voice_signal", RoomID: signal.RoomID, Voice: &eventSignal, CreatedAt: signal.CreatedAt})
+		a.Events.PublishDevice(request.RecipientID, signal.RecipientDeviceID, Event{ID: "evt_" + signal.ID, Type: "voice_signal", RoomID: signal.RoomID, Voice: &eventSignal, CreatedAt: signal.CreatedAt})
 	}
 	a.recordAudit(audit.Event{Action: "voice_signal", Outcome: "success", ActorID: actorID, TargetID: request.RecipientID, RoomID: signal.RoomID, Remote: r.RemoteAddr, Detail: signal.Kind})
-	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "signal_id": signal.ID})
+	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "signal_id": signal.ID, "recipient_device_id": signal.RecipientDeviceID})
 }
 
 func (a *API) events(connection *websocket.Conn) {
@@ -404,12 +448,12 @@ func (a *API) events(connection *websocket.Conn) {
 		_ = connection.Close()
 		return
 	}
-	actorID, err := a.Store.Authenticate(credential)
+	actorID, deviceID, err := a.Store.AuthenticateDevice(credential)
 	if err != nil {
 		_ = connection.Close()
 		return
 	}
-	events, cancel := a.Events.Subscribe(actorID)
+	events, cancel := a.Events.SubscribeDevice(actorID, deviceID)
 	defer cancel()
 	keepalive := time.NewTicker(20 * time.Second)
 	defer keepalive.Stop()

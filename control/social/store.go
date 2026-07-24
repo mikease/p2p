@@ -62,16 +62,34 @@ const (
 )
 
 type User struct {
-	ID              string    `json:"id"`
-	Username        string    `json:"username"`
-	DisplayName     string    `json:"display_name"`
-	DeviceID        string    `json:"device_id"`
-	DevicePublicKey string    `json:"device_public_key,omitempty"`
-	Disabled        bool      `json:"disabled,omitempty"`
-	SecurityVersion uint64    `json:"security_version"`
-	CredentialHash  string    `json:"credential_hash"`
-	PasswordHash    string    `json:"password_hash,omitempty"`
-	CreatedAt       time.Time `json:"created_at"`
+	ID              string            `json:"id"`
+	Username        string            `json:"username"`
+	DisplayName     string            `json:"display_name"`
+	DeviceID        string            `json:"device_id"`
+	DevicePublicKey string            `json:"device_public_key,omitempty"`
+	Devices         map[string]Device `json:"devices,omitempty"`
+	Disabled        bool              `json:"disabled,omitempty"`
+	SecurityVersion uint64            `json:"security_version"`
+	CredentialHash  string            `json:"credential_hash"`
+	PasswordHash    string            `json:"password_hash,omitempty"`
+	CreatedAt       time.Time         `json:"created_at"`
+}
+
+// Device is one independently authenticated installation belonging to a user.
+// The legacy DeviceID/DevicePublicKey/CredentialHash fields above are retained
+// for backward-compatible state loading and mirror the first registered device.
+type Device struct {
+	ID             string    `json:"id"`
+	PublicKey      string    `json:"public_key"`
+	CredentialHash string    `json:"credential_hash"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+type DeviceView struct {
+	ID        string    `json:"id"`
+	PublicKey string    `json:"public_key"`
+	CreatedAt time.Time `json:"created_at"`
+	Current   bool      `json:"current"`
 }
 
 type UserView struct {
@@ -182,21 +200,22 @@ type Snapshot struct {
 }
 
 type FileTransfer struct {
-	ID           string    `json:"id"`
-	RoomID       string    `json:"room_id"`
-	SenderID     string    `json:"sender_id"`
-	RecipientID  string    `json:"recipient_id"`
-	SenderNodeID string    `json:"sender_node_id"`
-	FileName     string    `json:"file_name"`
-	Size         int64     `json:"size"`
-	SHA256       string    `json:"sha256"`
-	ChunkSize    int64     `json:"chunk_size"`
-	TotalChunks  int       `json:"total_chunks"`
-	SenderPort   int       `json:"sender_port"`
-	AccessToken  string    `json:"access_token"`
-	Status       string    `json:"status"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID              string    `json:"id"`
+	RoomID          string    `json:"room_id"`
+	SenderID        string    `json:"sender_id"`
+	RecipientID     string    `json:"recipient_id"`
+	SenderNodeID    string    `json:"sender_node_id"`
+	RecipientNodeID string    `json:"recipient_node_id,omitempty"`
+	FileName        string    `json:"file_name"`
+	Size            int64     `json:"size"`
+	SHA256          string    `json:"sha256"`
+	ChunkSize       int64     `json:"chunk_size"`
+	TotalChunks     int       `json:"total_chunks"`
+	SenderPort      int       `json:"sender_port"`
+	AccessToken     string    `json:"access_token"`
+	Status          string    `json:"status"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 type FileTransferView struct {
@@ -235,22 +254,25 @@ type VoiceSignalView struct {
 	RoomID                string                  `json:"room_id"`
 	Kind                  string                  `json:"kind"`
 	Sender                UserView                `json:"sender"`
+	SenderDeviceID        string                  `json:"sender_device_id"`
 	SenderDevicePublicKey string                  `json:"sender_device_public_key,omitempty"`
 	RecipientID           string                  `json:"recipient_id"`
+	RecipientDeviceID     string                  `json:"recipient_device_id"`
 	Envelope              *protocol.VoiceEnvelope `json:"envelope,omitempty"`
 	Payload               json.RawMessage         `json:"payload,omitempty"`
 	CreatedAt             time.Time               `json:"created_at"`
 }
 
 type persistentState struct {
-	Users         map[string]*User          `json:"users"`
-	Usernames     map[string]string         `json:"usernames"`
-	Sessions      map[string]string         `json:"sessions"`
-	Friendships   map[string]Friendship     `json:"friendships"`
-	Requests      map[string]*FriendRequest `json:"requests"`
-	Rooms         map[string]*Room          `json:"rooms"`
-	Invites       map[string]string         `json:"invites"`
-	FileTransfers map[string]*FileTransfer  `json:"file_transfers,omitempty"`
+	Users          map[string]*User          `json:"users"`
+	Usernames      map[string]string         `json:"usernames"`
+	Sessions       map[string]string         `json:"sessions"`
+	SessionDevices map[string]string         `json:"session_devices,omitempty"`
+	Friendships    map[string]Friendship     `json:"friendships"`
+	Requests       map[string]*FriendRequest `json:"requests"`
+	Rooms          map[string]*Room          `json:"rooms"`
+	Invites        map[string]string         `json:"invites"`
+	FileTransfers  map[string]*FileTransfer  `json:"file_transfers,omitempty"`
 }
 
 type Store struct {
@@ -258,13 +280,14 @@ type Store struct {
 	path             string
 	state            persistentState
 	lastSeen         map[string]time.Time
+	lastSeenDevices  map[string]time.Time
 	messageTimes     map[string][]time.Time
 	voiceSignalTimes map[string][]time.Time
 	now              func() time.Time
 }
 
 func NewStore(path string) (*Store, error) {
-	s := &Store{path: path, lastSeen: make(map[string]time.Time), messageTimes: make(map[string][]time.Time), voiceSignalTimes: make(map[string][]time.Time), now: time.Now}
+	s := &Store{path: path, lastSeen: make(map[string]time.Time), lastSeenDevices: make(map[string]time.Time), messageTimes: make(map[string][]time.Time), voiceSignalTimes: make(map[string][]time.Time), now: time.Now}
 	s.state = emptyState()
 	if path == "" {
 		return s, nil
@@ -286,7 +309,7 @@ func NewStore(path string) (*Store, error) {
 func emptyState() persistentState {
 	return persistentState{
 		Users: make(map[string]*User), Usernames: make(map[string]string),
-		Sessions: make(map[string]string), Friendships: make(map[string]Friendship),
+		Sessions: make(map[string]string), SessionDevices: make(map[string]string), Friendships: make(map[string]Friendship),
 		Requests: make(map[string]*FriendRequest), Rooms: make(map[string]*Room),
 		Invites:       make(map[string]string),
 		FileTransfers: make(map[string]*FileTransfer),
@@ -302,6 +325,9 @@ func (s *Store) normalize() {
 	}
 	if s.state.Sessions == nil {
 		s.state.Sessions = make(map[string]string)
+	}
+	if s.state.SessionDevices == nil {
+		s.state.SessionDevices = make(map[string]string)
 	}
 	if s.state.Friendships == nil {
 		s.state.Friendships = make(map[string]Friendship)
@@ -362,6 +388,12 @@ func (s *Store) normalize() {
 		if user.SecurityVersion == 0 {
 			user.SecurityVersion = 1
 		}
+		if user.Devices == nil {
+			user.Devices = make(map[string]Device)
+		}
+		if user.DeviceID != "" && user.Devices[user.DeviceID].ID == "" {
+			user.Devices[user.DeviceID] = Device{ID: user.DeviceID, PublicKey: user.DevicePublicKey, CredentialHash: user.CredentialHash, CreatedAt: user.CreatedAt}
+		}
 	}
 }
 
@@ -418,7 +450,7 @@ func (s *Store) Register(req RegisterRequest) (Session, error) {
 		return Session{}, ErrUsernameTaken
 	}
 	for _, user := range s.state.Users {
-		if user.DeviceID == req.DeviceID {
+		if _, exists := user.Devices[req.DeviceID]; exists || user.DeviceID == req.DeviceID {
 			return Session{}, ErrDeviceRegistered
 		}
 	}
@@ -431,15 +463,26 @@ func (s *Store) Register(req RegisterRequest) (Session, error) {
 		ID: userID, Username: username, DisplayName: displayName, DeviceID: req.DeviceID,
 		DevicePublicKey: req.DevicePublicKey, SecurityVersion: 1,
 		CredentialHash: credentialHash, PasswordHash: passwordHash, CreatedAt: now,
+		Devices: map[string]Device{req.DeviceID: {ID: req.DeviceID, PublicKey: req.DevicePublicKey, CredentialHash: credentialHash, CreatedAt: now}},
 	}
 	s.state.Users[userID] = user
 	s.state.Usernames[username] = userID
-	token, err := s.issueSessionLocked(userID)
+	token, err := s.issueSessionLocked(userID, req.DeviceID)
 	if err != nil {
+		delete(s.state.Users, userID)
+		delete(s.state.Usernames, username)
 		return Session{}, err
 	}
 	s.lastSeen[userID] = now
+	s.lastSeenDevices[devicePresenceKey(userID, req.DeviceID)] = now
 	if err := s.saveLocked(); err != nil {
+		hash := tokenHash(token)
+		delete(s.state.Sessions, hash)
+		delete(s.state.SessionDevices, hash)
+		delete(s.state.Users, userID)
+		delete(s.state.Usernames, username)
+		delete(s.lastSeen, userID)
+		delete(s.lastSeenDevices, devicePresenceKey(userID, req.DeviceID))
 		return Session{}, err
 	}
 	return Session{Token: token, User: s.userViewLocked(userID, now)}, nil
@@ -457,7 +500,7 @@ func (s *Store) Login(req LoginRequest) (Session, error) {
 	s.mu.Lock()
 	userID := s.state.Usernames[username]
 	user := s.state.Users[userID]
-	if user == nil || user.DeviceID != req.DeviceID {
+	if user == nil {
 		s.mu.Unlock()
 		return Session{}, ErrUnauthorized
 	}
@@ -466,11 +509,12 @@ func (s *Store) Login(req LoginRequest) (Session, error) {
 		return Session{}, ErrAccountDisabled
 	}
 	userSnapshot := *user
+	deviceSnapshot, deviceExists := userDevice(user, req.DeviceID)
 	s.mu.Unlock()
-	if userSnapshot.DevicePublicKey != "" && subtle.ConstantTimeCompare([]byte(userSnapshot.DevicePublicKey), []byte(req.DevicePublicKey)) != 1 {
+	if deviceExists && deviceSnapshot.PublicKey != "" && subtle.ConstantTimeCompare([]byte(deviceSnapshot.PublicKey), []byte(req.DevicePublicKey)) != 1 {
 		return Session{}, ErrUnauthorized
 	}
-	credentialMatches := subtle.ConstantTimeCompare([]byte(userSnapshot.CredentialHash), []byte(credentialHash)) == 1
+	credentialMatches := deviceExists && subtle.ConstantTimeCompare([]byte(deviceSnapshot.CredentialHash), []byte(credentialHash)) == 1
 	migratedPasswordHash := ""
 	if req.Password == "" {
 		if !credentialMatches {
@@ -496,34 +540,75 @@ func (s *Store) Login(req LoginRequest) (Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	user = s.state.Users[userID]
-	if user == nil || user.DeviceID != req.DeviceID || user.Disabled || user.PasswordHash != userSnapshot.PasswordHash {
+	if user == nil || user.Disabled || user.PasswordHash != userSnapshot.PasswordHash {
 		return Session{}, ErrUnauthorized
 	}
-	if user.DevicePublicKey != "" && subtle.ConstantTimeCompare([]byte(user.DevicePublicKey), []byte(req.DevicePublicKey)) != 1 {
+	originalUser := cloneUser(user)
+	previousSeen, hadPreviousSeen := s.lastSeen[userID]
+	deviceSeenKey := devicePresenceKey(userID, req.DeviceID)
+	previousDeviceSeen, hadPreviousDeviceSeen := s.lastSeenDevices[deviceSeenKey]
+	device, exists := userDevice(user, req.DeviceID)
+	if exists && device.PublicKey != "" && subtle.ConstantTimeCompare([]byte(device.PublicKey), []byte(req.DevicePublicKey)) != 1 {
 		return Session{}, ErrUnauthorized
 	}
-	if (req.Password == "" || userSnapshot.PasswordHash == "") && subtle.ConstantTimeCompare([]byte(user.CredentialHash), []byte(credentialHash)) != 1 {
+	if (req.Password == "" || userSnapshot.PasswordHash == "") && (!exists || subtle.ConstantTimeCompare([]byte(device.CredentialHash), []byte(credentialHash)) != 1) {
 		return Session{}, ErrUnauthorized
+	}
+	if !exists {
+		if req.Password == "" || userSnapshot.PasswordHash == "" {
+			return Session{}, ErrUnauthorized
+		}
+		for otherID, other := range s.state.Users {
+			if otherID != userID {
+				if _, taken := userDevice(other, req.DeviceID); taken {
+					return Session{}, ErrDeviceRegistered
+				}
+			}
+		}
+		if user.Devices == nil {
+			user.Devices = make(map[string]Device)
+		}
+		user.Devices[req.DeviceID] = Device{ID: req.DeviceID, PublicKey: req.DevicePublicKey, CredentialHash: credentialHash, CreatedAt: s.now()}
+		exists = true
+		device = user.Devices[req.DeviceID]
 	}
 	if migratedPasswordHash != "" {
 		user.PasswordHash = migratedPasswordHash
 	} else if req.Password != "" {
 		// A verified password may restore a lost local data-plane credential,
 		// while the pinned device identity prevents another machine taking over.
-		user.CredentialHash = credentialHash
+		device.CredentialHash = credentialHash
+		user.Devices[req.DeviceID] = device
 	}
-	if user.DevicePublicKey == "" {
+	if device.PublicKey == "" {
 		// Migrate accounts created before public-key pinning only after the
 		// local credential or password has also been verified.
-		user.DevicePublicKey = req.DevicePublicKey
+		device.PublicKey = req.DevicePublicKey
+		user.Devices[req.DeviceID] = device
 	}
-	token, err := s.issueSessionLocked(userID)
+	token, err := s.issueSessionLocked(userID, req.DeviceID)
 	if err != nil {
+		s.state.Users[userID] = originalUser
 		return Session{}, err
 	}
 	now := s.now()
 	s.lastSeen[userID] = now
+	s.lastSeenDevices[deviceSeenKey] = now
 	if err := s.saveLocked(); err != nil {
+		hash := tokenHash(token)
+		delete(s.state.Sessions, hash)
+		delete(s.state.SessionDevices, hash)
+		s.state.Users[userID] = originalUser
+		if hadPreviousSeen {
+			s.lastSeen[userID] = previousSeen
+		} else {
+			delete(s.lastSeen, userID)
+		}
+		if hadPreviousDeviceSeen {
+			s.lastSeenDevices[deviceSeenKey] = previousDeviceSeen
+		} else {
+			delete(s.lastSeenDevices, deviceSeenKey)
+		}
 		return Session{}, err
 	}
 	return Session{Token: token, User: s.userViewLocked(userID, now)}, nil
@@ -543,6 +628,106 @@ func validateRegistration(username, displayName, deviceID, devicePublicKey, cred
 func validDevicePublicKey(encoded string) bool {
 	raw, err := base64.RawStdEncoding.DecodeString(encoded)
 	return err == nil && len(raw) == 32
+}
+
+func userDevice(user *User, deviceID string) (Device, bool) {
+	if user == nil {
+		return Device{}, false
+	}
+	if device, ok := user.Devices[deviceID]; ok {
+		return device, true
+	}
+	if len(user.Devices) == 0 && user.DeviceID == deviceID {
+		return Device{ID: user.DeviceID, PublicKey: user.DevicePublicKey, CredentialHash: user.CredentialHash, CreatedAt: user.CreatedAt}, true
+	}
+	return Device{}, false
+}
+
+func devicePresenceKey(userID, deviceID string) string {
+	return userID + "\x00" + deviceID
+}
+
+func cloneUser(user *User) *User {
+	if user == nil {
+		return nil
+	}
+	clone := *user
+	clone.Devices = make(map[string]Device, len(user.Devices))
+	for id, device := range user.Devices {
+		clone.Devices[id] = device
+	}
+	return &clone
+}
+
+func cloneStringMap(source map[string]string) map[string]string {
+	clone := make(map[string]string, len(source))
+	for key, value := range source {
+		clone[key] = value
+	}
+	return clone
+}
+
+func (s *Store) ListDevices(actorID, currentDeviceID string) ([]DeviceView, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := s.state.Users[actorID]
+	if user == nil || user.Disabled {
+		return nil, ErrUnauthorized
+	}
+	result := make([]DeviceView, 0, len(user.Devices))
+	for _, device := range user.Devices {
+		result = append(result, DeviceView{ID: device.ID, PublicKey: device.PublicKey, CreatedAt: device.CreatedAt, Current: device.ID == currentDeviceID})
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].CreatedAt.Before(result[j].CreatedAt) })
+	return result, nil
+}
+
+func (s *Store) RemoveDevice(actorID, currentDeviceID, targetDeviceID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := s.state.Users[actorID]
+	if user == nil || user.Disabled {
+		return ErrUnauthorized
+	}
+	if targetDeviceID == "" || targetDeviceID == currentDeviceID || len(user.Devices) <= 1 {
+		return ErrInvalidInput
+	}
+	if _, exists := user.Devices[targetDeviceID]; !exists {
+		return ErrInvalidInput
+	}
+	previousUser := cloneUser(user)
+	previousSessions := cloneStringMap(s.state.Sessions)
+	previousSessionDevices := cloneStringMap(s.state.SessionDevices)
+	previousEpochs := make(map[string]uint64)
+	delete(user.Devices, targetDeviceID)
+	for tokenHash, sessionUserID := range s.state.Sessions {
+		boundDeviceID := s.state.SessionDevices[tokenHash]
+		legacyTargetSession := boundDeviceID == "" && previousUser.DeviceID == targetDeviceID
+		if sessionUserID == actorID && (boundDeviceID == targetDeviceID || legacyTargetSession) {
+			delete(s.state.Sessions, tokenHash)
+			delete(s.state.SessionDevices, tokenHash)
+		}
+	}
+	user.SecurityVersion = nextSecurityVersion(user.SecurityVersion)
+	for _, room := range s.state.Rooms {
+		if _, member := room.Members[actorID]; member {
+			previousEpochs[room.ID] = room.ChatKeyEpoch
+			s.rotateChatKeyLocked(room)
+		}
+	}
+	if err := s.saveLocked(); err != nil {
+		s.state.Users[actorID] = previousUser
+		s.state.Sessions = previousSessions
+		s.state.SessionDevices = previousSessionDevices
+		for roomID, epoch := range previousEpochs {
+			if room := s.state.Rooms[roomID]; room != nil {
+				room.ChatKeyEpoch = epoch
+			}
+		}
+		return err
+	}
+	delete(s.lastSeenDevices, devicePresenceKey(actorID, targetDeviceID))
+	return nil
 }
 
 func hashCredential(encoded string) (string, error) {
@@ -574,28 +759,45 @@ func hashPassword(password string) (string, error) {
 	return string(hash), nil
 }
 
-func (s *Store) issueSessionLocked(userID string) (string, error) {
+func (s *Store) issueSessionLocked(userID, deviceID string) (string, error) {
 	token, err := randomToken(32)
 	if err != nil {
 		return "", err
 	}
-	s.state.Sessions[tokenHash(token)] = userID
+	hash := tokenHash(token)
+	s.state.Sessions[hash] = userID
+	s.state.SessionDevices[hash] = deviceID
 	return token, nil
 }
 
 func (s *Store) Authenticate(token string) (string, error) {
+	userID, _, err := s.AuthenticateDevice(token)
+	return userID, err
+}
+
+func (s *Store) AuthenticateDevice(token string) (string, string, error) {
 	if token == "" {
-		return "", ErrUnauthorized
+		return "", "", ErrUnauthorized
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	userID := s.state.Sessions[tokenHash(token)]
+	hash := tokenHash(token)
+	userID := s.state.Sessions[hash]
 	user := s.state.Users[userID]
 	if user == nil || user.Disabled {
-		return "", ErrUnauthorized
+		return "", "", ErrUnauthorized
 	}
-	s.lastSeen[userID] = s.now()
-	return userID, nil
+	deviceID := s.state.SessionDevices[hash]
+	if deviceID == "" {
+		deviceID = user.DeviceID
+	}
+	if _, exists := userDevice(user, deviceID); !exists {
+		return "", "", ErrUnauthorized
+	}
+	now := s.now()
+	s.lastSeen[userID] = now
+	s.lastSeenDevices[devicePresenceKey(userID, deviceID)] = now
+	return userID, deviceID, nil
 }
 
 func (s *Store) SearchUsers(actorID, query string) []UserView {
@@ -875,16 +1077,24 @@ func (s *Store) RoomDeviceAccessWithIdentity(actorID, roomID, nodeID, publicKey,
 		return DataPlaneGrant{}, err
 	}
 	user := s.state.Users[actorID]
-	if user.DevicePublicKey == "" {
+	device, exists := userDevice(user, nodeID)
+	if !exists {
+		return DataPlaneGrant{}, ErrRoomAccessDenied
+	}
+	if device.PublicKey == "" {
 		credentialHash, hashErr := hashCredential(credential)
-		if hashErr != nil || subtle.ConstantTimeCompare([]byte(user.CredentialHash), []byte(credentialHash)) != 1 {
+		if hashErr != nil || subtle.ConstantTimeCompare([]byte(device.CredentialHash), []byte(credentialHash)) != 1 {
 			return DataPlaneGrant{}, ErrRoomAccessDenied
 		}
-		user.DevicePublicKey = publicKey
+		device.PublicKey = publicKey
+		if user.Devices == nil {
+			user.Devices = make(map[string]Device)
+		}
+		user.Devices[nodeID] = device
 		if err := s.saveLocked(); err != nil {
 			return DataPlaneGrant{}, err
 		}
-	} else if subtle.ConstantTimeCompare([]byte(user.DevicePublicKey), []byte(publicKey)) != 1 {
+	} else if subtle.ConstantTimeCompare([]byte(device.PublicKey), []byte(publicKey)) != 1 {
 		return DataPlaneGrant{}, ErrRoomAccessDenied
 	}
 	return DataPlaneGrant{AccessVersion: version, AccountVersion: user.SecurityVersion}, nil
@@ -900,7 +1110,7 @@ func (s *Store) roomDeviceAccessLocked(actorID, roomID, nodeID string) (uint64, 
 		return 0, ErrRoomNotFound
 	}
 	member, exists := room.Members[actorID]
-	if !exists || user.DeviceID != nodeID || member.AccessVersion == 0 {
+	if _, deviceExists := userDevice(user, nodeID); !exists || !deviceExists || member.AccessVersion == 0 {
 		return 0, ErrRoomAccessDenied
 	}
 	return member.AccessVersion, nil
@@ -1079,7 +1289,7 @@ func (s *Store) MarkRoomRead(actorID, roomID string, sequence uint64) (ChatHisto
 
 // RelayVoiceSignal authorizes and rate-limits an ephemeral, encrypted WebRTC
 // signaling message. It deliberately does not persist calls, SDP, or media.
-func (s *Store) RelayVoiceSignal(actorID, roomID, recipientID, callID, signalID, kind string, envelope protocol.VoiceEnvelope) (VoiceSignalView, error) {
+func (s *Store) RelayVoiceSignal(actorID, senderDeviceID, roomID, recipientID, recipientDeviceID, callID, signalID, kind string, envelope protocol.VoiceEnvelope) (VoiceSignalView, error) {
 	if !voiceIDPattern.MatchString(callID) || !voiceIDPattern.MatchString(signalID) || !validVoiceKind(kind) || validateVoiceEnvelope(envelope) != nil || actorID == recipientID {
 		return VoiceSignalView{}, ErrInvalidInput
 	}
@@ -1104,10 +1314,12 @@ func (s *Store) RelayVoiceSignal(actorID, roomID, recipientID, callID, signalID,
 	if _, exists := room.Members[recipientID]; !exists {
 		return VoiceSignalView{}, ErrRoomAccessDenied
 	}
-	if actor.DevicePublicKey == "" || recipient.DevicePublicKey == "" {
+	senderDevice, senderExists := userDevice(actor, senderDeviceID)
+	recipientDevice, recipientExists := userDevice(recipient, recipientDeviceID)
+	if !senderExists || !recipientExists || senderDevice.PublicKey == "" || recipientDevice.PublicKey == "" {
 		return VoiceSignalView{}, ErrRoomAccessDenied
 	}
-	seen := s.lastSeen[recipientID]
+	seen := s.lastSeenDevices[devicePresenceKey(recipientID, recipientDeviceID)]
 	// WebSocket presence refreshes every 20 seconds, so voice ringing uses a
 	// slightly wider window than the lobby badge to avoid a periodic false
 	// offline result between keepalives.
@@ -1128,8 +1340,8 @@ func (s *Store) RelayVoiceSignal(actorID, roomID, recipientID, callID, signalID,
 	s.voiceSignalTimes[actorID] = append(times, now)
 	return VoiceSignalView{
 		ID: signalID, CallID: callID, RoomID: roomID, Kind: kind,
-		Sender: s.userViewLocked(actorID, now), SenderDevicePublicKey: actor.DevicePublicKey,
-		RecipientID: recipientID, Envelope: &envelope, CreatedAt: now,
+		Sender: s.userViewLocked(actorID, now), SenderDeviceID: senderDeviceID, SenderDevicePublicKey: senderDevice.PublicKey,
+		RecipientID: recipientID, RecipientDeviceID: recipientDeviceID, Envelope: &envelope, CreatedAt: now,
 	}, nil
 }
 
@@ -1163,7 +1375,7 @@ func (s *Store) chatMessageViewLocked(message ChatMessage, now time.Time) ChatMe
 }
 
 func (s *Store) validateChatEnvelopeLocked(room *Room, envelope protocol.ChatEnvelope) error {
-	if envelope.Version != protocol.ChatEncryptionVersion || envelope.Algorithm != protocol.ChatEncryptionAlgorithm || envelope.KeyEpoch != room.ChatKeyEpoch || len(envelope.WrappedKeys) != len(room.Members) {
+	if envelope.Version != protocol.ChatEncryptionVersion || envelope.Algorithm != protocol.ChatEncryptionAlgorithm || envelope.KeyEpoch != room.ChatKeyEpoch {
 		return ErrInvalidInput
 	}
 	publicKey, err := base64.RawStdEncoding.DecodeString(envelope.EphemeralPublicKey)
@@ -1178,8 +1390,46 @@ func (s *Store) validateChatEnvelopeLocked(room *Room, envelope protocol.ChatEnv
 	if err != nil || len(ciphertext) <= 16 || len(ciphertext) > maxMessageBytes+16 {
 		return ErrInvalidInput
 	}
+	expectedDevices := make(map[string]struct{})
+	legacyEligible := true
 	for userID := range room.Members {
-		wrapped, exists := envelope.WrappedKeys[userID]
+		user := s.state.Users[userID]
+		if user == nil {
+			return ErrInvalidInput
+		}
+		if len(user.Devices) == 0 {
+			expectedDevices[user.DeviceID] = struct{}{}
+		} else {
+			if len(user.Devices) != 1 {
+				legacyEligible = false
+			}
+			for deviceID := range user.Devices {
+				expectedDevices[deviceID] = struct{}{}
+			}
+		}
+	}
+	// Accept old single-device envelopes during rolling upgrades.
+	legacy := legacyEligible && len(envelope.WrappedKeys) == len(room.Members)
+	if legacy {
+		for userID := range room.Members {
+			if _, exists := envelope.WrappedKeys[userID]; !exists {
+				legacy = false
+				break
+			}
+		}
+	}
+	expectedKeys := expectedDevices
+	if legacy {
+		expectedKeys = make(map[string]struct{}, len(room.Members))
+		for userID := range room.Members {
+			expectedKeys[userID] = struct{}{}
+		}
+	}
+	if len(envelope.WrappedKeys) != len(expectedKeys) {
+		return ErrInvalidInput
+	}
+	for deviceID := range expectedKeys {
+		wrapped, exists := envelope.WrappedKeys[deviceID]
 		if !exists {
 			return ErrInvalidInput
 		}
@@ -1228,7 +1478,8 @@ func (s *Store) ProposeFile(actorID, roomID string, proposal FileProposal) (File
 	if recipient == nil || recipient.Disabled {
 		return FileTransferView{}, nil, ErrUserNotFound
 	}
-	if _, exists := room.Members[proposal.RecipientID]; !exists || sender.DeviceID != proposal.SenderNodeID {
+	_, senderDeviceExists := userDevice(sender, proposal.SenderNodeID)
+	if _, exists := room.Members[proposal.RecipientID]; !exists || !senderDeviceExists {
 		return FileTransferView{}, nil, ErrRoomAccessDenied
 	}
 	active := 0
@@ -1291,6 +1542,10 @@ func (s *Store) ListFileTransfers(actorID string) ([]FileTransferView, error) {
 }
 
 func (s *Store) UpdateFileTransfer(actorID, transferID, action string) (FileTransferView, []string, error) {
+	return s.UpdateFileTransferForDevice(actorID, "", transferID, action)
+}
+
+func (s *Store) UpdateFileTransferForDevice(actorID, actorDeviceID, transferID, action string) (FileTransferView, []string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	user := s.state.Users[actorID]
@@ -1308,12 +1563,23 @@ func (s *Store) UpdateFileTransfer(actorID, transferID, action string) (FileTran
 	if _, member := room.Members[actorID]; !member || (actorID != transfer.SenderID && actorID != transfer.RecipientID) {
 		return FileTransferView{}, nil, ErrRoomAccessDenied
 	}
+	previousStatus := transfer.Status
+	previousToken := transfer.AccessToken
+	previousRecipientNodeID := transfer.RecipientNodeID
+	previousUpdatedAt := transfer.UpdatedAt
 	next := ""
 	switch action {
 	case "accept":
 		if actorID != transfer.RecipientID || transfer.Status != "proposed" {
 			return FileTransferView{}, nil, ErrFileTransferConflict
 		}
+		if actorDeviceID == "" {
+			actorDeviceID = user.DeviceID
+		}
+		if _, exists := userDevice(user, actorDeviceID); !exists {
+			return FileTransferView{}, nil, ErrRoomAccessDenied
+		}
+		transfer.RecipientNodeID = actorDeviceID
 		next = "accepted"
 	case "reject":
 		if actorID != transfer.RecipientID || transfer.Status != "proposed" {
@@ -1333,9 +1599,6 @@ func (s *Store) UpdateFileTransfer(actorID, transferID, action string) (FileTran
 	default:
 		return FileTransferView{}, nil, ErrInvalidInput
 	}
-	previousStatus := transfer.Status
-	previousToken := transfer.AccessToken
-	previousUpdatedAt := transfer.UpdatedAt
 	transfer.Status = next
 	if next == "rejected" || next == "cancelled" || next == "completed" {
 		transfer.AccessToken = ""
@@ -1344,6 +1607,7 @@ func (s *Store) UpdateFileTransfer(actorID, transferID, action string) (FileTran
 	if err := s.saveLocked(); err != nil {
 		transfer.Status = previousStatus
 		transfer.AccessToken = previousToken
+		transfer.RecipientNodeID = previousRecipientNodeID
 		transfer.UpdatedAt = previousUpdatedAt
 		return FileTransferView{}, nil, err
 	}
@@ -1355,14 +1619,10 @@ func (s *Store) UpdateFileTransfer(actorID, transferID, action string) (FileTran
 }
 
 func (s *Store) fileTransferViewLocked(transfer *FileTransfer, now time.Time) FileTransferView {
-	recipientNodeID := ""
-	if recipient := s.state.Users[transfer.RecipientID]; recipient != nil {
-		recipientNodeID = recipient.DeviceID
-	}
 	return FileTransferView{
 		ID: transfer.ID, RoomID: transfer.RoomID,
 		Sender: s.userViewLocked(transfer.SenderID, now), Recipient: s.userViewLocked(transfer.RecipientID, now),
-		SenderNodeID: transfer.SenderNodeID, RecipientNodeID: recipientNodeID, FileName: transfer.FileName, Size: transfer.Size,
+		SenderNodeID: transfer.SenderNodeID, RecipientNodeID: transfer.RecipientNodeID, FileName: transfer.FileName, Size: transfer.Size,
 		SHA256: transfer.SHA256, ChunkSize: transfer.ChunkSize, TotalChunks: transfer.TotalChunks,
 		SenderPort: transfer.SenderPort, AccessToken: transfer.AccessToken, Status: transfer.Status,
 		CreatedAt: transfer.CreatedAt, UpdatedAt: transfer.UpdatedAt,
@@ -1395,10 +1655,11 @@ func (s *Store) authorizeTicketLocked(userID, roomID, nodeID string, accessVersi
 		return ErrRoomAccessDenied
 	}
 	member, exists := room.Members[userID]
-	if !exists || user.DeviceID != nodeID || member.AccessVersion != accessVersion || user.SecurityVersion != accountVersion {
+	device, deviceExists := userDevice(user, nodeID)
+	if !exists || !deviceExists || member.AccessVersion != accessVersion || user.SecurityVersion != accountVersion {
 		return ErrRoomAccessDenied
 	}
-	if publicKey != "" && (user.DevicePublicKey == "" || subtle.ConstantTimeCompare([]byte(user.DevicePublicKey), []byte(publicKey)) != 1) {
+	if publicKey != "" && (device.PublicKey == "" || subtle.ConstantTimeCompare([]byte(device.PublicKey), []byte(publicKey)) != 1) {
 		return ErrRoomAccessDenied
 	}
 	return nil
@@ -1457,6 +1718,7 @@ func (s *Store) revokeUserSessionsLocked(userID string) int {
 	for tokenHash, sessionUserID := range s.state.Sessions {
 		if sessionUserID == userID {
 			delete(s.state.Sessions, tokenHash)
+			delete(s.state.SessionDevices, tokenHash)
 			revoked++
 		}
 	}
@@ -1526,15 +1788,17 @@ func (s *Store) userViewLocked(userID string, now time.Time) UserView {
 func (s *Store) roomViewLocked(room *Room, now time.Time) RoomView {
 	view := RoomView{ID: room.ID, Name: room.Name, OwnerID: room.OwnerID, InviteCode: room.InviteCode, Members: make([]RoomMemberView, 0, len(room.Members)), ChatKeyEpoch: room.ChatKeyEpoch, CreatedAt: room.CreatedAt}
 	for _, member := range room.Members {
-		devicePublicKey := ""
-		if user := s.state.Users[member.UserID]; user != nil {
-			devicePublicKey = user.DevicePublicKey
+		user := s.state.Users[member.UserID]
+		if user == nil {
+			continue
 		}
-		deviceID := ""
-		if user := s.state.Users[member.UserID]; user != nil {
-			deviceID = user.DeviceID
+		devices := user.Devices
+		if len(devices) == 0 {
+			devices = map[string]Device{user.DeviceID: {ID: user.DeviceID, PublicKey: user.DevicePublicKey}}
 		}
-		view.Members = append(view.Members, RoomMemberView{User: s.userViewLocked(member.UserID, now), Role: member.Role, DeviceID: deviceID, DevicePublicKey: devicePublicKey, JoinedAt: member.JoinedAt})
+		for _, device := range devices {
+			view.Members = append(view.Members, RoomMemberView{User: s.userViewLocked(member.UserID, now), Role: member.Role, DeviceID: device.ID, DevicePublicKey: device.PublicKey, JoinedAt: member.JoinedAt})
+		}
 	}
 	sort.Slice(view.Members, func(i, j int) bool {
 		if view.Members[i].Role != view.Members[j].Role {

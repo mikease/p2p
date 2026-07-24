@@ -28,3 +28,20 @@ func TestEventHubPublishesOnlyToRecipientsAndKeepsNewest(t *testing.T) {
 		t.Fatalf("newest buffered event=%q; want last published", newest.ID)
 	}
 }
+
+func TestEventHubTargetsVoiceSignalToOneAccountDevice(t *testing.T) {
+	hub := NewEventHub()
+	first, cancelFirst := hub.SubscribeDevice("alice", "device-1")
+	defer cancelFirst()
+	second, cancelSecond := hub.SubscribeDevice("alice", "device-2")
+	defer cancelSecond()
+	hub.PublishDevice("alice", "device-2", Event{ID: "voice-1", Type: "voice_signal"})
+	select {
+	case event := <-first:
+		t.Fatalf("non-target account device received voice signal: %#v", event)
+	default:
+	}
+	if event := <-second; event.ID != "voice-1" {
+		t.Fatalf("target device received unexpected event: %#v", event)
+	}
+}

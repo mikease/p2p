@@ -57,6 +57,23 @@ func TestGatewayRejectsNonAPIAndUnsafeMethods(t *testing.T) {
 	}
 }
 
+func TestGatewayStopDisconnectsManagedNetwork(t *testing.T) {
+	requests := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.Method + " " + r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"stopped":true}`))
+	}))
+	defer server.Close()
+
+	gateway := NewGateway()
+	gateway.baseURL = server.URL
+	gateway.Stop()
+	if got := <-requests; got != "POST /api/network/disconnect" {
+		t.Fatalf("quit used %q; expected an explicit network disconnect", got)
+	}
+}
+
 func TestWaitContextStopsOnCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

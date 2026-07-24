@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"os/exec"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -172,18 +173,49 @@ func ConfigureIPv4(ctx context.Context, adapterName string, address netip.Addr, 
 	}
 	mask := net.CIDRMask(prefix.Bits(), 32)
 	maskIP := net.IP(mask).String()
-	cmd := exec.CommandContext(ctx, "netsh", "interface", "ipv4", "set", "address",
-		"name="+adapterName, "source=static", "address="+address.String(), "mask="+maskIP,
-		"gateway=none", "store=active")
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("configure Wintun IPv4 address: %w: %s", err, string(output))
+	var lastErr error
+	for attempt := 0; attempt < 8; attempt++ {
+		cmd := exec.CommandContext(ctx, "netsh", "interface", "ipv4", "set", "address",
+			"name="+adapterName, "source=static", "address="+address.String(), "mask="+maskIP,
+			"gateway=none", "store=active")
+		output, err := cmd.CombinedOutput()
+		if err == nil || adapterHasIPv4(ctx, adapterName, address) {
+			lastErr = nil
+			break
+		}
+		lastErr = fmt.Errorf("%w: %s", err, strings.TrimSpace(string(output)))
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
-	cmd = exec.CommandContext(ctx, "netsh", "interface", "ipv4", "set", "subinterface",
+	if lastErr != nil {
+		return fmt.Errorf("configure Wintun IPv4 address after retries: %w", lastErr)
+	}
+	cmd := exec.CommandContext(ctx, "netsh", "interface", "ipv4", "set", "subinterface",
 		adapterName, "mtu="+fmt.Sprint(mtu), "store=active")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("configure Wintun MTU: %w: %s", err, string(output))
 	}
 	return nil
+}
+
+func adapterHasIPv4(ctx context.Context, adapterName string, address netip.Addr) bool {
+	cmd := exec.CommandContext(ctx, "netsh", "interface", "ipv4", "show", "addresses", "name="+adapterName)
+	output, err := cmd.CombinedOutput()
+	return err == nil && adapterOutputHasIPv4(output, address.String())
+}
+
+func adapterOutputHasIPv4(output []byte, address string) bool {
+	for _, field := range strings.FieldsFunc(string(output), func(value rune) bool {
+		return (value < '0' || value > '9') && value != '.'
+	}) {
+		if field == address {
+			return true
+		}
+	}
+	return false
 }
 
 func usefulCallError(err error) error {
