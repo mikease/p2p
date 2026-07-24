@@ -75,8 +75,17 @@ components):
 The Wails client folder contains `virtual-lan.exe`, `desktop-service.exe`,
 `client.exe`, and the official signed `wintun.dll`. Keep the four files together
 and double-click `virtual-lan.exe`.
-Administrator approval is requested automatically because Windows requires it
-to create and configure the virtual adapter.
+Without the optional background service, the compatibility launcher requires
+administrator approval to create and configure the virtual adapter.
+
+For the Tailscale-style background architecture, the release also includes
+`virtual-lan-network-service.exe` and installation scripts. Run
+`install-network-service.ps1` once as administrator: it installs the trusted
+network runtime under Program Files and registers the auto-starting
+`VirtualLANNetwork` service. Afterwards Wails runs as a normal user, closing
+the window does not tear down a service-managed adapter, and reopening the UI
+reattaches to the existing state. See
+[`doc/WINDOWS_SERVICE.md`](doc/WINDOWS_SERVICE.md).
 
 The UI calls typed Wails bindings (`RoomService`, `PeerService`,
 `DiscoveryService`, `TunnelService`, `FileTransferService`, and

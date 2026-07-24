@@ -405,3 +405,14 @@ Wails 窗口通过强类型 Go Binding 调用 loopback-only 本地服务，并�
 - 验证通过：WebSocket 注册、加密内层包转发、身份切换拒绝、UDP/WSS 地址解析和确认时效自动化测试；根模块 `go test ./...`/`go vet ./...`、Wails 模块 `go test ./...`/`go vet ./...`、Vue 类型检查与 Vite 生产构建、兼容前端语法检查、Compose YAML 解析和 Docker 路由安全测试全部通过，Coordinator/STUN/Relay 完成 Linux/amd64、CGO 关闭的交叉编译。Windows 客户端、Windows 服务端和完整 Wails 发布包已生成到 `bin/release-next`；原 `bin/release-final` 的 `virtual-lan.exe` 因用户正在运行而未强制覆盖。
 - 部署要求：服务器必须重建 `relay`，确认 `curl http://127.0.0.1:18081/healthz` 返回成功，再给 OpenResty 加 `/v1/relay` 精确反代并重载。客户端与服务端应同步升级；部署完成前 `wss://shuan.space/v1/relay` 尚不会工作，客户端仍会继续尝试现有 UDP/P2P 路径。
 - 待完成验证：本轮已解决代码层 UDP 不可达时缺少可靠兜底的问题，但尚未在公网 `shuan.space` 部署和执行两台不同 NAT Windows 设备的 WSS 强制中继、虚拟 IP 游戏流量、文件与语音长时间实测。下一步先部署本提交并验收公网 WSS，再进入 MSI 安装器、代码签名和自动更新阶段。
+
+### 2026-07-24：Windows 后台网络服务基础
+
+- 新增独立 `virtual-lan-network-service.exe`，使用 Windows Service Control Manager 运行并设置开机自启。服务只管理 `client.exe`、Wintun、P2P/Relay、状态文件和短期房间票据；Wails、托盘、文件对话框、聊天/语音加解密继续留在当前用户会话，避免 Windows Session 0 无法交互的问题。
+- 服务提供固定 `127.0.0.1:47821` 回环控制面，所有健康、状态、启动和停止请求都要求 256 位随机 Bearer Token；非回环请求和缺少/错误令牌的请求返回 401。启动请求是严格结构化网络参数，不能指定可执行文件、DLL、身份文件或任意写入路径。
+- 安装脚本会先把服务、网络核心和官方 Wintun 复制到管理员保护的 `%ProgramFiles%\Virtual LAN`，再以 LocalSystem 注册 `VirtualLANNetwork`，避免从普通用户可写的下载/发布目录执行 SYSTEM 进程。服务配置自动启动并设置三级失败重启；IPC 令牌仅允许当前用户、SYSTEM 和管理员读取。
+- 桌面服务会自动发现已安装服务。服务可用时，连接房间由 Windows 服务启动网络；旧的管理员直启路径只作为未安装服务的开发兼容回退。关闭 Wails 时调用“释放 UI”而不是断开网络，后台网卡继续运行；重新打开 Wails 会认领正在运行的服务会话、恢复房间 ID、虚拟 IP、直连数、Relay 状态和诊断日志。用户主动点击断开、退出账号或房间权限被撤销时仍会停止后台网络。
+- 房间票据续期支持后台托管会话：桌面端继续以固定设备身份向 Coordinator 申请新票据，通过同一状态目录原子更新，网络核心无需重启。设置与首次检查页会区分“后台服务已运行”“服务已安装但停止”和旧式管理员权限。
+- 构建脚本现在把服务可执行文件、安装脚本和卸载脚本放进 Windows/Wails 发布目录；卸载默认保留账号、设备身份和聊天记录。新增 `doc/WINDOWS_SERVICE.md` 记录安装、更新、卸载和安全边界。
+- 验证：服务鉴权、非回环拒绝、令牌校验、严格启动参数、受信运行文件存在性、原子票据写入、桌面服务客户端解码和现有桌面回归测试通过；根模块与 Wails 模块 `go test ./...`/`go vet ./...`、Vue 类型检查和 Vite 生产构建全部通过。真实启动 `virtual-lan-network-service.exe` 控制台模式后，无令牌 `/healthz` 返回 401，正确令牌返回 `ok`，状态接口返回 `stopped/running=false`；安装/卸载 PowerShell 脚本通过语法解析。包含服务程序和脚本的完整发布包已生成到 `bin/release-service/virtual-lan-wails-windows-amd64`。
+- 当前限制：本阶段建立的是可靠的系统服务边界，网络核心仍一次加入一个房间，尚未实现“登录后自动加入所有授权节点”的全局稳定虚拟 IP/ACL，也尚未把聊天数据面改为 P2P 优先。下一阶段将先设计全局设备网络与房间 ACL，再完善 QQ/微信式好友删除、房间退出/删除、会话列表、未读状态和 P2P 聊天加密存储转发。

@@ -36,6 +36,7 @@ import (
 	"virtual-lan/control/protocol"
 	"virtual-lan/control/social"
 	"virtual-lan/control/ticket"
+	"virtual-lan/internal/networkservice"
 )
 
 //go:embed web/*
@@ -99,25 +100,28 @@ type NetworkPeerState struct {
 }
 
 type Desktop struct {
-	mu           sync.Mutex
-	launchMu     sync.Mutex
-	configPath   string
-	configDir    string
-	config       Config
-	network      NetworkState
-	command      *exec.Cmd
-	stopFile     string
-	ticketFile   string
-	statusFile   string
-	directPeers  map[string]struct{}
-	chatHistory  *chatcrypto.HistoryStore
-	fileMu       sync.Mutex
-	fileServer   *filetransfer.Server
-	filePicks    map[string]pickedFile
-	fileJobs     map[string]*fileJob
-	fileJobStore *filetransfer.JobStore
-	logger       *log.Logger
-	http         *http.Client
+	mu                sync.Mutex
+	launchMu          sync.Mutex
+	configPath        string
+	configDir         string
+	config            Config
+	network           NetworkState
+	command           *exec.Cmd
+	networkService    *networkServiceClient
+	networkManaged    bool
+	networkGeneration uint64
+	stopFile          string
+	ticketFile        string
+	statusFile        string
+	directPeers       map[string]struct{}
+	chatHistory       *chatcrypto.HistoryStore
+	fileMu            sync.Mutex
+	fileServer        *filetransfer.Server
+	filePicks         map[string]pickedFile
+	fileJobs          map[string]*fileJob
+	fileJobStore      *filetransfer.JobStore
+	logger            *log.Logger
+	http              *http.Client
 }
 
 type bootstrapResponse struct {
@@ -193,7 +197,7 @@ func main() {
 		<-ctx.Done()
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutdownCancel()
-		desktop.stopNetwork()
+		desktop.stopNetworkForProcessExit()
 		_ = server.Shutdown(shutdownCtx)
 	}()
 	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -211,6 +215,7 @@ func newDesktop(configDir string, logger *log.Logger) (*Desktop, error) {
 		filePicks:   make(map[string]pickedFile),
 		fileJobs:    make(map[string]*fileJob),
 	}
+	d.networkService = discoverNetworkService(configDir)
 	data, err := os.ReadFile(d.configPath)
 	hadConfig := err == nil
 	if err == nil {
@@ -238,6 +243,7 @@ func newDesktop(configDir string, logger *log.Logger) (*Desktop, error) {
 		return nil, fmt.Errorf("open encrypted file jobs: %w", err)
 	}
 	d.restoreFileJobs(d.fileJobStore.Records())
+	d.restoreManagedNetwork()
 	return d, nil
 }
 
@@ -269,6 +275,7 @@ func (d *Desktop) registerAPI(mux *http.ServeMux) {
 	mux.Handle("GET /api/events", websocket.Handler(d.events))
 	mux.HandleFunc("POST /api/network/connect", d.connectNetwork)
 	mux.HandleFunc("POST /api/network/disconnect", d.disconnectNetwork)
+	mux.HandleFunc("POST /api/network/release-ui", d.releaseNetworkForUI)
 }
 
 func (d *Desktop) localOnly(next http.Handler) http.Handler {
@@ -308,6 +315,17 @@ func (d *Desktop) bootstrap(w http.ResponseWriter, r *http.Request) {
 		} else {
 			response.Snapshot = &snapshot
 			d.rememberUserID(snapshot.Me.ID)
+			if response.Network.RoomID != "" && response.Network.RoomName == "" {
+				for _, room := range snapshot.Rooms {
+					if room.ID == response.Network.RoomID {
+						response.Network.RoomName = room.Name
+						d.mu.Lock()
+						d.network.RoomName = room.Name
+						d.mu.Unlock()
+						break
+					}
+				}
+			}
 			if network.RoomID != "" && network.Status != "stopped" && !snapshotHasRoom(snapshot, network.RoomID) {
 				d.appendRevocationLog(network.RoomID)
 				d.stopNetwork()
@@ -319,6 +337,10 @@ func (d *Desktop) bootstrap(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Desktop) preflight(w http.ResponseWriter, _ *http.Request) {
+	service := d.configuredNetworkService()
+	serviceContext, serviceCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	serviceReady := service != nil && service.Available(serviceContext)
+	serviceCancel()
 	d.mu.Lock()
 	clientPath, wintunPath, err := d.resolveRuntimeLocked()
 	d.mu.Unlock()
@@ -326,9 +348,15 @@ func (d *Desktop) preflight(w http.ResponseWriter, _ *http.Request) {
 	if err != nil {
 		message = err.Error()
 	}
+	if serviceReady {
+		message = "Windows 后台网络服务、联机核心与 Wintun 已就绪"
+	} else if service != nil {
+		message = "Windows 后台网络服务已安装但未运行，请在服务管理器中启动 VirtualLANNetwork"
+	}
 	writeLocalJSON(w, http.StatusOK, map[string]any{
-		"runtime_ready": err == nil, "administrator": isAdministrator(),
+		"runtime_ready": serviceReady || err == nil, "administrator": serviceReady || isAdministrator(),
 		"client_ready": clientPath != "", "wintun_ready": wintunPath != "", "message": message,
+		"service_installed": service != nil, "service_ready": serviceReady,
 	})
 }
 
@@ -915,13 +943,23 @@ func (d *Desktop) disconnectNetwork(w http.ResponseWriter, _ *http.Request) {
 	writeLocalJSON(w, http.StatusOK, map[string]bool{"stopped": true})
 }
 
+func (d *Desktop) releaseNetworkForUI(w http.ResponseWriter, _ *http.Request) {
+	d.mu.Lock()
+	managed := d.networkManaged
+	d.mu.Unlock()
+	if !managed {
+		d.stopNetwork()
+	}
+	writeLocalJSON(w, http.StatusOK, map[string]bool{"retained_by_service": managed})
+}
+
 func (d *Desktop) startNetwork(ctx context.Context, room social.RoomView) error {
 	d.launchMu.Lock()
 	defer d.launchMu.Unlock()
 	d.mu.Lock()
-	if d.command != nil {
+	if d.command != nil || d.networkManaged {
 		d.mu.Unlock()
-		return errors.New("已有房间正在连接，请先断开")
+		return errors.New("虚拟网络已经在运行")
 	}
 	d.mu.Unlock()
 	identity, err := device.LoadOrCreate(filepath.Join(d.configDir, "identity.json"))
@@ -939,10 +977,56 @@ func (d *Desktop) startNetwork(ctx context.Context, room social.RoomView) error 
 			return fmt.Errorf("保存房间票据失败: %w", err)
 		}
 	}
+	if service := d.configuredNetworkService(); service != nil {
+		serviceContext, serviceCancel := context.WithTimeout(ctx, 3*time.Second)
+		serviceReady := service.Available(serviceContext)
+		serviceCancel()
+		if !serviceReady {
+			return errors.New("Windows 后台网络服务已安装但未运行，请启动 VirtualLANNetwork 服务")
+		}
+		d.mu.Lock()
+		config := d.config
+		d.mu.Unlock()
+		request := networkservice.StartRequest{
+			Coordinator: config.CoordinatorURL, RoomID: room.ID, Name: config.DisplayName,
+			TunName: config.TunName, STUN: config.STUN, Relay: config.Relay,
+		}
+		accessMode := "legacy-token"
+		if ticketSupported {
+			request.RoomTicket = signedTicket.Token
+			accessMode = "scoped-ticket"
+		} else {
+			request.LegacyToken = config.DeploymentToken
+		}
+		startContext, startCancel := context.WithTimeout(ctx, 8*time.Second)
+		serviceState, err := service.Start(startContext, request)
+		startCancel()
+		if err != nil {
+			return fmt.Errorf("启动 Windows 后台网络服务: %w", err)
+		}
+		d.mu.Lock()
+		d.networkManaged = true
+		d.networkGeneration++
+		generation := d.networkGeneration
+		d.ticketFile = ticketFile
+		d.statusFile = filepath.Join(d.configDir, "network-status.json")
+		d.directPeers = make(map[string]struct{})
+		d.network = NetworkState{
+			Status: serviceState.Status, RoomID: room.ID, RoomName: room.Name,
+			StartedAt: serviceState.StartedAt, AccessMode: accessMode,
+			Logs: append([]string(nil), serviceState.Logs...),
+		}
+		d.mu.Unlock()
+		go d.monitorManagedNetwork(generation, service)
+		if ticketSupported {
+			go d.refreshManagedRoomTicket(generation, room.ID, identity.NodeID(), identity.PublicKey(), signedTicket.ExpiresAt)
+		}
+		return nil
+	}
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.command != nil {
+	if d.command != nil || d.networkManaged {
 		return errors.New("已有房间正在连接，请先断开")
 	}
 	clientPath, wintunDLL, err := d.resolveRuntimeLocked()
@@ -1074,6 +1158,30 @@ func (d *Desktop) stopNetwork() {
 	d.mu.Lock()
 	command := d.command
 	stopFile := d.stopFile
+	managed := d.networkManaged
+	service := d.networkService
+	if managed {
+		d.network.Status = "stopping"
+		d.network.Logs = append(d.network.Logs, "正在请求 Windows 后台服务安全断开…")
+		d.mu.Unlock()
+		d.pauseFileTransfersForNetwork()
+		if service != nil {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+				defer cancel()
+				if err := service.Stop(ctx); err != nil {
+					d.mu.Lock()
+					if d.networkManaged {
+						d.network.Status = "error"
+						d.network.LastError = err.Error()
+						d.network.Logs = append(d.network.Logs, "停止后台网络失败: "+err.Error())
+					}
+					d.mu.Unlock()
+				}
+			}()
+		}
+		return
+	}
 	if command == nil {
 		d.mu.Unlock()
 		d.pauseFileTransfersForNetwork()
@@ -1095,6 +1203,15 @@ func (d *Desktop) stopNetwork() {
 			_ = command.Process.Kill()
 		}
 	}()
+}
+
+func (d *Desktop) stopNetworkForProcessExit() {
+	d.mu.Lock()
+	managed := d.networkManaged
+	d.mu.Unlock()
+	if !managed {
+		d.stopNetwork()
+	}
 }
 
 func (d *Desktop) resolveRuntimeLocked() (string, string, error) {
@@ -1214,6 +1331,102 @@ func (d *Desktop) refreshRoomTicket(command *exec.Cmd, roomID, nodeID, publicKey
 		}
 		expiresAt = signed.ExpiresAt
 		renewAt = roomTicketRenewalTime(expiresAt)
+	}
+}
+
+func (d *Desktop) monitorManagedNetwork(generation uint64, service *networkServiceClient) {
+	ticker := time.NewTicker(600 * time.Millisecond)
+	defer ticker.Stop()
+	failures := 0
+	for range ticker.C {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		state, err := service.State(ctx)
+		cancel()
+		if err != nil {
+			failures++
+			if failures < 3 {
+				continue
+			}
+			d.mu.Lock()
+			if d.networkGeneration == generation && d.networkManaged {
+				d.network.Status = "error"
+				d.network.LastError = "无法读取 Windows 后台网络服务状态: " + err.Error()
+			}
+			d.mu.Unlock()
+			continue
+		}
+		failures = 0
+		d.mu.Lock()
+		if d.networkGeneration != generation || !d.networkManaged {
+			d.mu.Unlock()
+			return
+		}
+		d.network.Status = state.Status
+		d.network.VirtualIP = state.VirtualIP
+		d.network.DirectPeers = state.DirectPeers
+		d.network.RelayAvailable = state.RelayAvailable
+		d.network.LastError = state.LastError
+		d.network.Logs = append([]string(nil), state.Logs...)
+		if !state.Running {
+			d.networkManaged = false
+			d.ticketFile = ""
+			d.directPeers = make(map[string]struct{})
+			d.mu.Unlock()
+			_ = os.Remove(filepath.Join(d.configDir, "room-ticket.txt"))
+			return
+		}
+		d.mu.Unlock()
+	}
+}
+
+func (d *Desktop) refreshManagedRoomTicket(generation uint64, roomID, nodeID, publicKey string, expiresAt time.Time) {
+	renewAt := roomTicketRenewalTime(expiresAt)
+	for {
+		d.mu.Lock()
+		running := d.networkManaged && d.networkGeneration == generation
+		ticketPath := d.ticketFile
+		d.mu.Unlock()
+		if !running {
+			return
+		}
+		delay := 15 * time.Second
+		if untilRenewal := time.Until(renewAt); untilRenewal <= 0 {
+			delay = 0
+		} else if untilRenewal < delay {
+			delay = untilRenewal
+		}
+		timer := time.NewTimer(delay)
+		<-timer.C
+		timer.Stop()
+		if time.Now().Before(renewAt) {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		signed, supported, err := d.issueRoomTicket(ctx, roomID, nodeID, publicKey)
+		cancel()
+		if err != nil || !supported {
+			message := "后台网络房间票据续期失败"
+			if err != nil {
+				message += ": " + err.Error()
+			}
+			d.mu.Lock()
+			if d.networkManaged && d.networkGeneration == generation {
+				d.network.Logs = append(d.network.Logs, message)
+			}
+			d.mu.Unlock()
+			renewAt = time.Now().Add(15 * time.Second)
+			continue
+		}
+		if err := writeRoomTicket(ticketPath, signed.Token); err != nil {
+			renewAt = time.Now().Add(15 * time.Second)
+			continue
+		}
+		d.mu.Lock()
+		if d.networkManaged && d.networkGeneration == generation {
+			d.network.Logs = append(d.network.Logs, "Windows 后台网络房间票据已自动续期")
+		}
+		d.mu.Unlock()
+		renewAt = roomTicketRenewalTime(signed.ExpiresAt)
 	}
 }
 

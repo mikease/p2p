@@ -112,7 +112,7 @@ const previewTransfers: FileTransfer[] = [
 const previewBackend = {
   status: async () => ({ ready: true, error: undefined as string | undefined }),
   bootstrap: async () => structuredClone(previewState),
-  preflight: async () => ({ runtime_ready: true, administrator: true, client_ready: true, wintun_ready: true, message: '联机核心与 Wintun 已就绪' }),
+  preflight: async () => ({ runtime_ready: true, administrator: true, client_ready: true, wintun_ready: true, service_installed: true, service_ready: true, message: 'Windows 后台网络服务、联机核心与 Wintun 已就绪' }),
   checkCoordinator: async () => ({ reachable: true, message: '协调服务连接正常' }),
   setup: async () => structuredClone(previewState), logout: async () => ({}),
   createRoom: async () => previewState.snapshot!.rooms[0], joinRoom: async () => previewState.snapshot!.rooms[0],

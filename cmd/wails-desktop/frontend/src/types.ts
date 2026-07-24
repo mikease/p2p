@@ -77,6 +77,8 @@ export interface PreflightState {
   client_ready: boolean
   wintun_ready: boolean
   message: string
+  service_installed?: boolean
+  service_ready?: boolean
 }
 
 export interface CoordinatorCheck {

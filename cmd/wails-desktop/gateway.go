@@ -84,7 +84,7 @@ func (g *Gateway) Stop() {
 		command, cancel, baseURL := g.command, g.cancel, g.baseURL
 		g.mu.RUnlock()
 		if baseURL != "" {
-			request, _ := http.NewRequest(http.MethodPost, baseURL+"/api/network/disconnect", strings.NewReader("{}"))
+			request, _ := http.NewRequest(http.MethodPost, baseURL+"/api/network/release-ui", strings.NewReader("{}"))
 			request.Header.Set("Content-Type", "application/json")
 			response, err := g.client.Do(request)
 			if err == nil {
