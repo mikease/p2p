@@ -12,7 +12,7 @@ export function useVoice(options: {
 }) {
   const state = reactive({
     status: 'idle' as VoiceStatus,
-    callID: '', roomID: '', peerID: '', peerName: '', muted: false,
+    callID: '', roomID: '', peerID: '', peerName: '', muted: false, speakerMuted: false,
     startedAt: 0, duration: '00:00', quality: '等待媒体连接', speaking: false,
     pendingPayload: null as VoiceSignal['payload'] | null,
     microphoneID: localStorage.getItem('voiceMicrophone') || '',
@@ -143,7 +143,7 @@ export function useVoice(options: {
       return
     }
     if (!window.confirm(`呼叫 ${user.display_name}？\n\n继续后系统会请求麦克风权限，音频不会发送到协调服务器。`)) return
-    Object.assign(state, { status: 'connecting', callID: newID('call'), roomID: room.id, peerID: user.id, peerName: user.display_name, pendingPayload: null, muted: false, startedAt: 0, quality: '正在准备麦克风' })
+    Object.assign(state, { status: 'connecting', callID: newID('call'), roomID: room.id, peerID: user.id, peerName: user.display_name, pendingPayload: null, muted: false, speakerMuted: false, startedAt: 0, quality: '正在准备麦克风' })
     const callID = state.callID
     try {
       const stream = await acquireStream()
@@ -211,7 +211,7 @@ export function useVoice(options: {
         } catch { /* caller will time out */ }
         return
       }
-      Object.assign(state, { status: 'incoming', callID: signal.call_id, roomID: signal.room_id, peerID: signal.sender.id, peerName: signal.sender.display_name, pendingPayload: signal.payload, muted: false, startedAt: 0, quality: '接听后才会申请麦克风权限' })
+      Object.assign(state, { status: 'incoming', callID: signal.call_id, roomID: signal.room_id, peerID: signal.sender.id, peerName: signal.sender.display_name, pendingPayload: signal.payload, muted: false, speakerMuted: false, startedAt: 0, quality: '接听后才会申请麦克风权限' })
       options.selectRoom(signal.room_id)
       callTimer = window.setTimeout(() => void rejectCall(), 30000)
       return
@@ -242,7 +242,7 @@ export function useVoice(options: {
     localStream = null
     remoteStream = null
     if (remoteAudio.value) remoteAudio.value.srcObject = null
-    Object.assign(state, { status: 'idle', callID: '', roomID: '', peerID: '', peerName: '', pendingPayload: null, muted: false, startedAt: 0, duration: '00:00', quality: '等待媒体连接', speaking: false })
+    Object.assign(state, { status: 'idle', callID: '', roomID: '', peerID: '', peerName: '', pendingPayload: null, muted: false, speakerMuted: false, startedAt: 0, duration: '00:00', quality: '等待媒体连接', speaking: false })
     if (message) options.notify(message)
   }
 
@@ -281,6 +281,11 @@ export function useVoice(options: {
     localStream?.getAudioTracks().forEach(track => { track.enabled = !state.muted })
   }
 
+  function toggleSpeaker() {
+    state.speakerMuted = !state.speakerMuted
+    if (remoteAudio.value) remoteAudio.value.muted = state.speakerMuted
+  }
+
   async function changeMicrophone() {
     localStorage.setItem('voiceMicrophone', state.microphoneID)
     if (!localStream || !peerConnection) return
@@ -313,7 +318,7 @@ export function useVoice(options: {
     finish('', false)
   }
 
-  return { state, active, connected, incoming, statusLabel, microphones, speakers, remoteAudio, refreshDevices, startCall, acceptCall, rejectCall, hangup, handleSignal, toggleMute, changeMicrophone, applySpeaker, validateNetwork, dispose }
+  return { state, active, connected, incoming, statusLabel, microphones, speakers, remoteAudio, refreshDevices, startCall, acceptCall, rejectCall, hangup, handleSignal, toggleMute, toggleSpeaker, changeMicrophone, applySpeaker, validateNetwork, dispose }
 }
 
 function errorMessage(error: unknown) {

@@ -19,7 +19,7 @@ import type { BootstrapState, ChatHistory, CoordinatorCheck, FileTransfer, Prefl
 const decode = <T>(payload: string): T => JSON.parse(payload) as T
 const encode = (payload: unknown): string => JSON.stringify(payload)
 
-export const backend = {
+const realBackend = {
   status: () => Status(),
   bootstrap: async () => decode<BootstrapState>(await Bootstrap()),
   preflight: async () => decode<PreflightState>(await Preflight()),
@@ -51,3 +51,77 @@ export const backend = {
     return decode<any>(await calls[action](payload))
   },
 }
+
+export const visualPreview = import.meta.env.DEV && new URLSearchParams(window.location.search).get('preview') === '1'
+
+const previewState: BootstrapState = {
+  setup_required: false,
+  config: {
+    coordinator_url: 'https://shuan.space',
+    stun: '38.76.183.75:3478,stun.l.google.com:19302',
+    relay: '38.76.183.75:3479',
+    username: 'player_one',
+    display_name: 'player_one',
+    tun_name: 'VirtualLAN',
+  },
+  snapshot: {
+    me: { id: 'me', username: 'player_one', display_name: 'player_one', online: true },
+    friends: [
+      { id: 'friend-1', username: 'cloud_striker', display_name: 'CloudStriker', online: true },
+      { id: 'friend-2', username: 'neon_shadow', display_name: 'NeonShadow', online: true },
+      { id: 'friend-3', username: 'silent_slayer', display_name: 'SilentSlayer', online: false },
+    ],
+    incoming: [{ id: 'request-1', user: { id: 'friend-4', username: 'void_walker', display_name: 'VoidWalker', online: true } }],
+    outgoing: [],
+    rooms: [{
+      id: 'room-1', name: '周末生存联机', owner_id: 'me', invite_code: 'VL8K2M7Q', unread_count: 2,
+      members: [
+        { user: { id: 'me', username: 'player_one', display_name: 'player_one', online: true }, role: 'owner', device_id: 'node-me' },
+        { user: { id: 'friend-1', username: 'cloud_striker', display_name: 'CloudStriker', online: true }, role: 'member', device_id: 'node-1' },
+        { user: { id: 'friend-2', username: 'neon_shadow', display_name: 'NeonShadow', online: true }, role: 'member', device_id: 'node-2' },
+        { user: { id: 'friend-3', username: 'silent_slayer', display_name: 'SilentSlayer', online: false }, role: 'member', device_id: 'node-3' },
+      ],
+    }],
+  },
+  network: {
+    status: 'connected', room_id: 'room-1', room_name: '周末生存联机', virtual_ip: '10.231.0.1',
+    direct_peers: 1, relay_available: true,
+    peers: [
+      { node_id: 'node-1', name: 'CloudStriker', virtual_ip: '10.231.0.2', path: 'direct' },
+      { node_id: 'node-2', name: 'NeonShadow', virtual_ip: '10.231.0.3', path: 'relay' },
+    ],
+    logs: ['网络核心已启动', 'P2P 直连已建立：CloudStriker', 'Relay 服务器已确认可达'],
+  },
+}
+
+const previewMessages: ChatHistory = {
+  latest_sequence: 3, unread_count: 0,
+  messages: [
+    { id: 'm1', room_id: 'room-1', sender: previewState.snapshot!.friends[0], client_id: 'c1', text: '今晚八点开服，大家直接进房间。', sequence: 1, created_at: new Date(Date.now() - 120000).toISOString() },
+    { id: 'm2', room_id: 'room-1', sender: previewState.snapshot!.me, client_id: 'c2', text: '收到，我已经连上虚拟局域网了。', sequence: 2, created_at: new Date(Date.now() - 60000).toISOString() },
+    { id: 'm3', room_id: 'room-1', sender: previewState.snapshot!.friends[1], client_id: 'c3', text: '我这里走加密中继，延迟也正常。', sequence: 3, created_at: new Date().toISOString() },
+  ],
+}
+
+const previewTransfers: FileTransfer[] = [
+  { id: 'f1', room_id: 'room-1', sender_id: 'me', recipient_id: 'friend-1', file_name: 'modpack-v2.zip', size: 734003200, status: 'transferring', transport_path: 'direct', local: { status: 'transferring', transferred_bytes: 469762048, speed_bytes_per_second: 12582912, eta_seconds: 21 } },
+  { id: 'f2', room_id: 'room-1', sender_id: 'friend-2', recipient_id: 'me', file_name: 'server-config.zip', size: 18874368, status: 'proposed', transport_path: 'relay' },
+  { id: 'f3', room_id: 'room-1', sender_id: 'me', recipient_id: 'friend-2', file_name: 'readme.pdf', size: 2516582, status: 'completed', transport_path: 'relay', local: { status: 'completed', transferred_bytes: 2516582, speed_bytes_per_second: 0, eta_seconds: 0 } },
+]
+
+const previewBackend = {
+  status: async () => ({ ready: true, error: undefined as string | undefined }),
+  bootstrap: async () => structuredClone(previewState),
+  preflight: async () => ({ runtime_ready: true, administrator: true, client_ready: true, wintun_ready: true, message: '联机核心与 Wintun 已就绪' }),
+  checkCoordinator: async () => ({ reachable: true, message: '协调服务连接正常' }),
+  setup: async () => structuredClone(previewState), logout: async () => ({}),
+  createRoom: async () => previewState.snapshot!.rooms[0], joinRoom: async () => previewState.snapshot!.rooms[0],
+  requestFriend: async () => ({}), acceptFriend: async () => ({}),
+  searchFriends: async () => ({ users: previewState.snapshot!.friends }),
+  inviteFriend: async () => ({}), removeMember: async () => ({}), connect: async () => ({}), disconnect: async () => ({}), signalVoice: async () => ({}),
+  messages: async () => structuredClone(previewMessages), sendMessage: async () => ({}), markRead: async () => ({}),
+  listFiles: async () => ({ transfers: structuredClone(previewTransfers) }),
+  pickFile: async () => ({ file_name: 'preview.zip', size: 1024, selection_id: 'preview' }), proposeFile: async () => ({}), fileAction: async () => ({}),
+}
+
+export const backend = visualPreview ? previewBackend : realBackend
