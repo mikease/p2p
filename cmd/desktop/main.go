@@ -47,6 +47,12 @@ var (
 	directPathDownPattern = regexp.MustCompile(`direct path (?:expired|removed): peer=([^\s]+)`)
 )
 
+const (
+	defaultCoordinatorURL = "https://shuan.space"
+	defaultSTUNServers    = "38.76.183.75:3478,stun.l.google.com:19302,global.stun.twilio.com:3478"
+	defaultRelayAddress   = "38.76.183.75:3479"
+)
+
 type Config struct {
 	CoordinatorURL  string `json:"coordinator_url"`
 	STUN            string `json:"stun"`
@@ -206,6 +212,7 @@ func newDesktop(configDir string, logger *log.Logger) (*Desktop, error) {
 		fileJobs:    make(map[string]*fileJob),
 	}
 	data, err := os.ReadFile(d.configPath)
+	hadConfig := err == nil
 	if err == nil {
 		if err := json.Unmarshal(data, &d.config); err != nil {
 			return nil, fmt.Errorf("decode desktop config: %w", err)
@@ -213,17 +220,10 @@ func newDesktop(configDir string, logger *log.Logger) (*Desktop, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	if d.config.CoordinatorURL == "" {
-		d.config.CoordinatorURL = "http://127.0.0.1:8080"
-	}
-	if d.config.STUN == "" {
-		d.config.STUN = "127.0.0.1:3478"
-	}
-	if d.config.Relay == "" {
-		d.config.Relay = "127.0.0.1:3479"
-	}
-	if d.config.TunName == "" {
-		d.config.TunName = "VirtualLAN"
+	if applyPackagedNetworkDefaults(&d.config) && hadConfig {
+		if err := d.saveConfigLocked(); err != nil {
+			return nil, fmt.Errorf("save automatic network configuration: %w", err)
+		}
 	}
 	identity, err := device.LoadOrCreate(filepath.Join(configDir, "identity.json"))
 	if err != nil {
@@ -423,10 +423,17 @@ func (d *Desktop) setup(w http.ResponseWriter, r *http.Request) {
 	if !decodeLocalJSON(w, r, &request) {
 		return
 	}
-	request.CoordinatorURL = strings.TrimRight(strings.TrimSpace(request.CoordinatorURL), "/")
 	request.Username = strings.ToLower(strings.TrimSpace(request.Username))
 	request.DisplayName = request.Username
-	coordinatorURL, urlErr := url.ParseRequestURI(request.CoordinatorURL)
+	temporary := Config{
+		CoordinatorURL: strings.TrimRight(strings.TrimSpace(request.CoordinatorURL), "/"),
+		STUN:           strings.TrimSpace(request.STUN), Relay: strings.TrimSpace(request.Relay),
+		DeploymentToken: request.DeploymentToken,
+		Username:        request.Username, DisplayName: request.DisplayName,
+		TunName: strings.TrimSpace(request.TunName),
+	}
+	applyPackagedNetworkDefaults(&temporary)
+	coordinatorURL, urlErr := url.ParseRequestURI(temporary.CoordinatorURL)
 	if urlErr != nil || coordinatorURL.Host == "" || (coordinatorURL.Scheme != "http" && coordinatorURL.Scheme != "https") || request.Username == "" {
 		writeLocalError(w, http.StatusBadRequest, "请填写有效的服务器和用户名")
 		return
@@ -450,15 +457,7 @@ func (d *Desktop) setup(w http.ResponseWriter, r *http.Request) {
 		writeLocalError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	temporary := Config{
-		CoordinatorURL: request.CoordinatorURL, STUN: strings.TrimSpace(request.STUN), Relay: strings.TrimSpace(request.Relay),
-		DeploymentToken: request.DeploymentToken, Credential: credential,
-		Username: request.Username, DisplayName: request.DisplayName,
-		TunName: strings.TrimSpace(request.TunName),
-	}
-	if temporary.TunName == "" {
-		temporary.TunName = "VirtualLAN"
-	}
+	temporary.Credential = credential
 	var session social.Session
 	loginBody := social.LoginRequest{
 		Username: temporary.Username, Credential: credential,
@@ -1353,6 +1352,45 @@ func (d *Desktop) saveConfigLocked() error {
 		return err
 	}
 	return os.WriteFile(d.configPath, data, 0o600)
+}
+
+func applyPackagedNetworkDefaults(config *Config) bool {
+	if config == nil {
+		return false
+	}
+	changed := migrateKnownValue(&config.CoordinatorURL, defaultCoordinatorURL,
+		"", "http://127.0.0.1:8080", "http://localhost:8080")
+	changed = migrateKnownValue(&config.STUN, defaultSTUNServers,
+		"", "127.0.0.1:3478", "localhost:3478", "38.76.183.75:3478", "node.shuan.space:3478") || changed
+	changed = migrateKnownValue(&config.Relay, defaultRelayAddress,
+		"", "127.0.0.1:3479", "localhost:3479", "node.shuan.space:3479") || changed
+	trimmedTunName := strings.TrimSpace(config.TunName)
+	if trimmedTunName == "" {
+		trimmedTunName = "VirtualLAN"
+	}
+	if config.TunName != trimmedTunName {
+		config.TunName = trimmedTunName
+		changed = true
+	}
+	return changed
+}
+
+func migrateKnownValue(target *string, packaged string, legacy ...string) bool {
+	current := strings.TrimSpace(*target)
+	for _, value := range legacy {
+		if strings.EqualFold(current, value) {
+			if *target == packaged {
+				return false
+			}
+			*target = packaged
+			return true
+		}
+	}
+	if *target != current {
+		*target = current
+		return true
+	}
+	return false
 }
 
 func applicationConfigDir() (string, error) {

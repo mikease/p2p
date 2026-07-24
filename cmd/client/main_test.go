@@ -12,9 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"virtual-lan/client/routing"
 	"virtual-lan/control/protocol"
 	"virtual-lan/transport/packet"
 	"virtual-lan/transport/pathmanager"
+	"virtual-lan/transport/stun"
 )
 
 func TestWireGuardMTUFitsRelayedDatagramBudget(t *testing.T) {
@@ -168,6 +170,87 @@ func TestExpiredDirectPathFallsBackToRelay(t *testing.T) {
 	outer := readTestPacket(t, relay)
 	if outer.Type != packet.TypeRelayData || outer.Target != "bob" {
 		t.Fatalf("unexpected fallback packet: %#v", outer)
+	}
+}
+
+func TestClassifyTUNPacketDiscardsNonIPv4WithoutClosingWireGuard(t *testing.T) {
+	table := routing.New()
+	if err := table.Update("10.231.0.1", "10.231.0.0/24", []protocol.Peer{{NodeID: "bob", VirtualIP: "10.231.0.2"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, packet := range [][]byte{
+		{0x60, 0, 0, 0}, // IPv6 traffic emitted by Windows on the adapter.
+		{0x45},          // Truncated IPv4 packet.
+	} {
+		targets, fanout, discard, err := classifyTUNPacket(table, packet)
+		if err != nil || !discard || fanout || len(targets) != 0 {
+			t.Fatalf("targets=%v fanout=%v discard=%v err=%v", targets, fanout, discard, err)
+		}
+	}
+}
+
+func TestDiscoverSTUNServersFallsBackWithoutWaitingForEveryTarget(t *testing.T) {
+	server := listenTestUDP(t)
+	go func() {
+		buffer := make([]byte, 1500)
+		n, remote, err := server.ReadFromUDP(buffer)
+		if err != nil {
+			return
+		}
+		observed, ok := stun.AddrPortFromUDP(remote)
+		if !ok {
+			return
+		}
+		response, err := stun.BindingResponse(buffer[:n], observed)
+		if err == nil {
+			_, _ = server.WriteToUDP(response, remote)
+		}
+	}()
+
+	client := listenTestUDP(t)
+	dead := "127.0.0.1:1"
+	value := dead + ", " + server.LocalAddr().String()
+	started := time.Now()
+	results, err := discoverSTUNServers(client, value, 120*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 1 || results[0].Server != server.LocalAddr().String() {
+		t.Fatalf("unexpected discoveries: %#v", results)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("fallback took too long: %v", elapsed)
+	}
+}
+
+func TestParseSTUNServersDeduplicatesCommaSemicolonAndWhitespace(t *testing.T) {
+	got := parseSTUNServers("one.example:3478, two.example:19302;one.example:3478\n[2001:db8::1]:3478")
+	want := []string{"one.example:3478", "two.example:19302", "[2001:db8::1]:3478"}
+	if len(got) != len(want) {
+		t.Fatalf("servers=%v; want %v", got, want)
+	}
+	for index := range want {
+		if got[index] != want[index] {
+			t.Fatalf("servers=%v; want %v", got, want)
+		}
+	}
+}
+
+func TestRelayAvailabilityRequiresRecentAcknowledgement(t *testing.T) {
+	a := &app{relay: &net.UDPAddr{IP: net.ParseIP("192.0.2.50"), Port: 3479}}
+	if a.relayAvailable() {
+		t.Fatal("configured relay was reported available before acknowledgement")
+	}
+	a.observeRelayAck()
+	if !a.relayAvailable() {
+		t.Fatal("recent relay acknowledgement was not reported available")
+	}
+	a.relayMu.Lock()
+	a.relayLastAck = time.Now().Add(-13 * time.Second)
+	a.relayMu.Unlock()
+	if a.relayAvailable() {
+		t.Fatal("expired relay acknowledgement remained available")
 	}
 }
 

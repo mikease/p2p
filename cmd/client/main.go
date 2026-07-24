@@ -67,6 +67,8 @@ type app struct {
 	roomTicket   string
 	ticketFile   string
 	statusFile   string
+	relayMu      sync.RWMutex
+	relayLastAck time.Time
 }
 
 func main() {
@@ -76,7 +78,7 @@ func main() {
 	nodeID := flag.String("node-id", "", "stable node ID; derived from the device key when empty")
 	statePath := flag.String("state", defaultIdentityPath(), "path to the persistent device identity")
 	listen := flag.String("listen", ":0", "shared UDP listen address")
-	stunServer := flag.String("stun", "", "STUN UDP address, for example host:3478")
+	stunServers := flag.String("stun", "", "comma-separated STUN UDP addresses, for example primary:3478,backup:19302")
 	relayServer := flag.String("relay", "", "relay UDP address, for example host:3479")
 	disableDirect := flag.Bool("disable-direct", false, "disable direct probing to test relay fallback")
 	tunEnabled := flag.Bool("tun", false, "enable the Windows Wintun virtual adapter")
@@ -132,12 +134,14 @@ func main() {
 	if err != nil {
 		logger.Fatal(err)
 	}
-	if *stunServer != "" {
-		if mapped, err := discoverSTUN(conn, *stunServer); err != nil {
+	if *stunServers != "" {
+		if discovered, err := discoverSTUNServers(conn, *stunServers, 1500*time.Millisecond); err != nil {
 			logger.Printf("STUN discovery failed: %v", err)
 		} else {
-			localCandidates = append(localCandidates, protocol.Candidate{Type: "srflx", Addr: mapped.String()})
-			logger.Printf("STUN mapped address: %s", mapped)
+			for _, result := range discovered {
+				localCandidates = appendUniqueCandidate(localCandidates, protocol.Candidate{Type: "srflx", Addr: result.Addr.String()})
+				logger.Printf("STUN mapped address via %s: %s", result.Server, result.Addr)
+			}
 		}
 	}
 
@@ -264,7 +268,7 @@ func (a *app) heartbeat(ctx context.Context) error {
 		status := protocol.ClientStatus{
 			RoomID: a.room, NodeID: a.nodeID, VirtualIP: result.VirtualIP, Network: result.Network,
 			Peers: append([]protocol.Peer(nil), validatedPeers...), DirectPeers: directPeers,
-			RelayAvailable: a.relay != nil, UpdatedAt: time.Now().UTC(),
+			RelayAvailable: a.relayAvailable(), UpdatedAt: time.Now().UTC(),
 		}
 		if err := writeClientStatus(a.statusFile, status); err != nil {
 			a.logger.Printf("write client status: %v", err)
@@ -360,7 +364,16 @@ func (a *app) readLoop(ctx context.Context) {
 			continue
 		}
 		p, err := packet.Decode(buf[:n])
-		if err != nil || p.Room != a.room || p.Source == a.nodeID || (p.Target != "" && p.Target != a.nodeID) {
+		if err != nil || p.Room != a.room || (p.Target != "" && p.Target != a.nodeID) {
+			continue
+		}
+		if p.Type == packet.TypeRelayReady {
+			if p.Target == a.nodeID && sameUDPAddr(remote, a.relay) {
+				a.observeRelayAck()
+			}
+			continue
+		}
+		if p.Source == a.nodeID {
 			continue
 		}
 		if p.Type == packet.TypeWireGuard {
@@ -451,6 +464,27 @@ func (a *app) relayRegistrationLoop(ctx context.Context) {
 	}
 }
 
+func (a *app) observeRelayAck() {
+	now := time.Now()
+	a.relayMu.Lock()
+	wasAvailable := !a.relayLastAck.IsZero() && now.Sub(a.relayLastAck) <= 12*time.Second
+	a.relayLastAck = now
+	a.relayMu.Unlock()
+	if !wasAvailable && a.logger != nil {
+		a.logger.Printf("relay path confirmed: server=%s", a.relay)
+	}
+}
+
+func (a *app) relayAvailable() bool {
+	if a.relay == nil {
+		return false
+	}
+	a.relayMu.RLock()
+	lastAck := a.relayLastAck
+	a.relayMu.RUnlock()
+	return !lastAck.IsZero() && time.Since(lastAck) <= 12*time.Second
+}
+
 func (a *app) sendToPeer(peerID string, payload []byte) {
 	if err := a.sendPayload(peerID, packet.TypeData, payload); err != nil {
 		a.logger.Printf("send to peer=%s: %v", peerID, err)
@@ -534,32 +568,171 @@ func (a *app) automaticMessageLoop(ctx context.Context, message string, interval
 	}
 }
 
-func discoverSTUN(conn *net.UDPConn, server string) (*net.UDPAddr, error) {
-	addr, err := net.ResolveUDPAddr("udp", server)
+type stunDiscovery struct {
+	Server string
+	Addr   *net.UDPAddr
+}
+
+func discoverSTUNServers(conn *net.UDPConn, value string, timeout time.Duration) ([]stunDiscovery, error) {
+	servers := parseSTUNServers(value)
+	if len(servers) == 0 {
+		return nil, errors.New("no STUN server configured")
+	}
+	if timeout <= 0 {
+		timeout = 1500 * time.Millisecond
+	}
+	var failures []string
+	for _, server := range servers {
+		results, err := discoverSTUNServer(conn, server, timeout)
+		if err == nil && len(results) > 0 {
+			return results, nil
+		}
+		failures = append(failures, fmt.Sprintf("%s: %v", server, err))
+	}
+	return nil, fmt.Errorf("all STUN servers failed (%s)", strings.Join(failures, "; "))
+}
+
+func discoverSTUNServer(conn *net.UDPConn, server string, timeout time.Duration) ([]stunDiscovery, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	targets, err := resolveSTUNTargets(ctx, server)
 	if err != nil {
 		return nil, err
 	}
-	req, tx, err := stun.NewBindingRequest()
-	if err != nil {
-		return nil, err
-	}
-	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+	deadline := time.Now().Add(timeout)
+	if err := conn.SetDeadline(deadline); err != nil {
 		return nil, err
 	}
 	defer conn.SetDeadline(time.Time{})
-	if _, err := conn.WriteToUDP(req, addr); err != nil {
-		return nil, err
+
+	pending := make(map[[12]byte]*net.UDPAddr, len(targets))
+	var sendErrors []string
+	for _, target := range targets {
+		req, tx, err := stun.NewBindingRequest()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := conn.WriteToUDP(req, target); err != nil {
+			sendErrors = append(sendErrors, fmt.Sprintf("%s: %v", target, err))
+			continue
+		}
+		pending[tx] = target
 	}
+	if len(pending) == 0 {
+		return nil, fmt.Errorf("send binding request: %s", strings.Join(sendErrors, "; "))
+	}
+
+	seen := make(map[string]bool)
+	var results []stunDiscovery
 	buf := make([]byte, 1500)
-	n, _, err := conn.ReadFromUDP(buf)
-	if err != nil {
-		return nil, err
+	for len(pending) > 0 {
+		n, remote, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			if len(results) > 0 {
+				break
+			}
+			return nil, err
+		}
+		if n < 20 {
+			continue
+		}
+		var tx [12]byte
+		copy(tx[:], buf[8:20])
+		target, ok := pending[tx]
+		if !ok || !sameUDPAddr(remote, target) {
+			continue
+		}
+		delete(pending, tx)
+		mapped, err := stun.ParseBindingResponse(buf[:n], tx)
+		if err != nil {
+			continue
+		}
+		addr := net.UDPAddrFromAddrPort(mapped)
+		if !seen[addr.String()] {
+			seen[addr.String()] = true
+			results = append(results, stunDiscovery{Server: server, Addr: addr})
+		}
+		if len(results) == 1 && len(pending) > 0 {
+			graceDeadline := time.Now().Add(250 * time.Millisecond)
+			if graceDeadline.Before(deadline) {
+				_ = conn.SetDeadline(graceDeadline)
+			}
+		}
 	}
-	mapped, err := stun.ParseBindingResponse(buf[:n], tx)
-	if err != nil {
-		return nil, err
+	if len(results) == 0 {
+		return nil, errors.New("no valid binding response")
 	}
-	return net.UDPAddrFromAddrPort(mapped), nil
+	sort.Slice(results, func(i, j int) bool {
+		leftV6 := results[i].Addr.IP.To4() == nil
+		rightV6 := results[j].Addr.IP.To4() == nil
+		if leftV6 != rightV6 {
+			return leftV6
+		}
+		return results[i].Addr.String() < results[j].Addr.String()
+	})
+	return results, nil
+}
+
+func parseSTUNServers(value string) []string {
+	normalized := strings.NewReplacer(",", " ", ";", " ").Replace(value)
+	seen := make(map[string]bool)
+	var servers []string
+	for _, server := range strings.Fields(normalized) {
+		if !seen[server] {
+			seen[server] = true
+			servers = append(servers, server)
+		}
+	}
+	return servers
+}
+
+func resolveSTUNTargets(ctx context.Context, server string) ([]*net.UDPAddr, error) {
+	host, portText, err := net.SplitHostPort(strings.TrimSpace(server))
+	if err != nil {
+		return nil, fmt.Errorf("invalid STUN address: %w", err)
+	}
+	port, err := net.LookupPort("udp", portText)
+	if err != nil {
+		return nil, fmt.Errorf("invalid STUN port: %w", err)
+	}
+	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+	var addresses []netip.Addr
+	if literal, err := netip.ParseAddr(host); err == nil {
+		addresses = []netip.Addr{literal}
+	} else {
+		addresses, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return nil, fmt.Errorf("resolve STUN host: %w", err)
+		}
+	}
+	sort.SliceStable(addresses, func(i, j int) bool {
+		return addresses[i].Is6() && !addresses[j].Is6()
+	})
+	seen := make(map[string]bool)
+	var targets []*net.UDPAddr
+	for _, address := range addresses {
+		if !address.IsValid() || address.IsUnspecified() || address.IsMulticast() || address.IsLinkLocalUnicast() {
+			continue
+		}
+		target := net.UDPAddrFromAddrPort(netip.AddrPortFrom(address, uint16(port)))
+		if !seen[target.String()] {
+			seen[target.String()] = true
+			targets = append(targets, target)
+		}
+	}
+	if len(targets) == 0 {
+		return nil, errors.New("STUN host has no usable IPv4 or IPv6 address")
+	}
+	return targets, nil
+}
+
+func appendUniqueCandidate(existing []protocol.Candidate, candidate protocol.Candidate) []protocol.Candidate {
+	for _, item := range existing {
+		if item.Addr == candidate.Addr {
+			return existing
+		}
+	}
+	return append(existing, candidate)
 }
 
 func hostname() string {
@@ -646,9 +819,9 @@ func (a *app) startTun(ctx context.Context) error {
 		return failed(fmt.Errorf("configure Wintun: %w", err))
 	}
 	intercept := func(ipPacket []byte) (bool, error) {
-		targets, fanout, err := a.routes.FanoutTargets(ipPacket)
-		if err != nil || !fanout {
-			return false, err
+		targets, fanout, discard, err := classifyTUNPacket(a.routes, ipPacket)
+		if err != nil || discard || !fanout {
+			return discard, err
 		}
 		for _, peerID := range targets {
 			if err := a.sendPayload(peerID, packet.TypeIP, ipPacket); err != nil {
@@ -671,6 +844,20 @@ func (a *app) startTun(ctx context.Context) error {
 	a.tunMu.Unlock()
 	a.logger.Printf("WireGuard ready: adapter=%s address=%s network=%s mtu=%d", a.tunName, address, network, mtu)
 	return nil
+}
+
+// classifyTUNPacket discards non-IPv4 and malformed packets without returning
+// a fatal TUN read error to wireguard-go. Windows may emit IPv6 control traffic
+// on a Wintun adapter even though Virtual LAN configures only IPv4.
+func classifyTUNPacket(routes *routing.Table, ipPacket []byte) (targets []string, fanout, discard bool, err error) {
+	targets, fanout, err = routes.FanoutTargets(ipPacket)
+	if errors.Is(err, routing.ErrInvalidIPv4Packet) {
+		return nil, false, true, nil
+	}
+	if err != nil {
+		return nil, false, false, err
+	}
+	return targets, fanout, false, nil
 }
 
 func (a *app) ensureTun(ctx context.Context) error {

@@ -101,7 +101,12 @@ func main() {
 			case registrationSlots <- struct{}{}:
 				go func() {
 					defer func() { <-registrationSlots }()
-					registry.Handle(datagram, &remoteCopy)
+					ack, accepted := registry.Handle(datagram, &remoteCopy)
+					if accepted {
+						if _, err := conn.WriteToUDP(ack.Payload, ack.Target); err != nil {
+							logger.Printf("acknowledge registration to %s: %v", ack.Target, err)
+						}
+					}
 				}()
 			default:
 				// Drop excess registration work instead of letting external

@@ -25,8 +25,8 @@
       </div>
       <form id="setupForm" class="setup-form setup-main">
         <div class="setup-step" data-setup-step="1">
-          <p class="eyebrow">STEP 01 · SERVER</p><h1>先连接你的联机服务</h1><p class="setup-copy">使用 127.0.0.1 前需要先运行 coordinator.exe；跨设备联机请填写双方都能访问的服务器地址。</p>
-          <label>协调服务器<input name="coordinator_url" value="http://127.0.0.1:8080" placeholder="https://play.example.com" required></label>
+          <p class="eyebrow">STEP 01 · SERVER</p><h1>联机服务已自动配置</h1><p class="setup-copy">普通用户无需填写协调、STUN 或中继地址；自建部署时才需要展开后续高级设置。</p>
+          <label>协调服务器<input name="coordinator_url" value="https://shuan.space" placeholder="https://play.example.com" required></label>
           <label>服务器口令（如服务器要求）<input name="deployment_token" type="password" placeholder="留空表示无需口令"></label>
           <div class="setup-actions"><span></span><button class="primary-button" type="button" data-setup-next>下一步</button></div>
         </div>
@@ -42,7 +42,7 @@
             <div><i id="setupAdminDot"></i><span><strong>管理员权限</strong><small id="setupAdminText">正在检测…</small></span></div>
             <div><i class="ready"></i><span><strong>防火墙提示</strong><small>Windows 弹出联网提示时请选择“允许访问”</small></span></div>
           </div>
-          <details class="advanced-setup"><summary>高级网络设置</summary><div class="field-row"><label>STUN 地址<input name="stun" value="127.0.0.1:3478"></label><label>中继地址<input name="relay" value="127.0.0.1:3479"></label></div><label>虚拟网卡名称<input name="tun_name" value="VirtualLAN"></label></details>
+          <details class="advanced-setup"><summary>高级网络设置</summary><div class="field-row"><label>STUN 地址（逗号分隔）<input name="stun" value="38.76.183.75:3478,stun.l.google.com:19302,global.stun.twilio.com:3478"></label><label>中继地址<input name="relay" value="38.76.183.75:3479"></label></div><label>虚拟网卡名称<input name="tun_name" value="VirtualLAN"></label></details>
           <div class="setup-actions"><button class="ghost-button" type="button" data-setup-back>返回</button><div><button id="setupRecheckButton" class="ghost-button" type="button">重新检测</button><button class="primary-button" type="button" data-setup-next>下一步</button></div></div>
         </div>
         <div class="setup-step hidden" data-setup-step="4">

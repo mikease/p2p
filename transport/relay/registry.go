@@ -78,9 +78,9 @@ func (r *Registry) SetBandwidthLimit(bytesPerSecond, burstBytes int64) {
 	r.buckets = make(map[string]bandwidthBucket)
 }
 
-// Handle consumes one outer relay datagram. Registration packets update the
-// source endpoint and return no forward. Relay data is accepted only from the
-// endpoint most recently registered for that room and source.
+// Handle consumes one outer relay datagram. Accepted registrations return a
+// small acknowledgement to the source endpoint. Relay data is accepted only
+// from the endpoint most recently registered for that room and source.
 func (r *Registry) Handle(datagram []byte, remote *net.UDPAddr) (Forward, bool) {
 	if remote == nil {
 		return Forward{}, false
@@ -109,7 +109,13 @@ func (r *Registry) Handle(datagram []byte, remote *net.UDPAddr) (Forward, bool) 
 			}
 		}
 		r.mu.Unlock()
-		return Forward{}, false
+		ack, err := packet.Encode(packet.Packet{
+			Type: packet.TypeRelayReady, Room: p.Room, Source: "relay", Target: p.Source,
+		})
+		if err != nil {
+			return Forward{}, false
+		}
+		return Forward{Payload: ack, Target: &copyAddr}, true
 	}
 	if p.Type != packet.TypeRelayData || p.Target == "" || len(p.Payload) > 64<<10 {
 		return Forward{}, false

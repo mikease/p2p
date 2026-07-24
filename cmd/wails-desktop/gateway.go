@@ -190,6 +190,12 @@ func (g *Gateway) forwardEvents(ctx context.Context) {
 }
 
 func waitContext(ctx context.Context, duration time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	default:
+	}
+
 	timer := time.NewTimer(duration)
 	defer timer.Stop()
 	select {

@@ -1,11 +1,17 @@
 # Wintun runtime
 
 Download the official Wintun 0.14.1 archive from <https://www.wintun.net/> and
-copy the DLL matching the client architecture into this directory, for example:
+copy the Windows amd64 DLL used by the current release build to:
 
 ```text
-third_party/wintun/bin/amd64/wintun.dll
+third_party/wintun/wintun.dll
 ```
+
+`scripts/validate-wintun.ps1` validates both the PE machine type (`0x8664`) and
+the Authenticode signature, and `scripts/build-windows.ps1` runs it before and
+after copying the DLL into a Windows amd64 release.
+This prevents an x86 or unsigned DLL from producing a package that only fails
+after the user attempts to create the virtual adapter.
 
 The official SHA-256 for the complete 0.14.1 ZIP is:
 

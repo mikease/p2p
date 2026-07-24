@@ -1,6 +1,6 @@
 # Virtual LAN 开发文档
 
-最后更新：2026-07-23
+最后更新：2026-07-24
 
 ## 文档维护规则
 
@@ -338,3 +338,33 @@ Wails 窗口通过强类型 Go Binding 调用 loopback-only 本地服务，并�
 - 验证：新增密钥环境/文件读取、冲突和空文件拒绝测试，以及 Compose 控制面隔离、Caddy 私有路由和镜像服务范围测试；`go test ./...`、`go vet ./...`、兼容前端脚本检查、Compose YAML/关键安全结构解析全部通过；Coordinator、STUN 和 Relay 均完成 Linux amd64、CGO 关闭的交叉编译。
 - 待完成验证：当前 Windows 开发环境未安装 Docker，因此未执行真实 `docker compose build/up`、容器网络、Docker secrets 挂载、Caddy ACME 证书申请和公网 UDP 端口验证。部署到安装 Docker 的 Linux 服务器后必须按 `doc/DOCKER_DEPLOYMENT.md` 完成 `docker compose ps`、HTTPS 健康检查、STUN/Relay 日志和两台 Windows 客户端跨 NAT 实测。
 - 下一步：在目标 Linux 服务器执行首次容器构建和公网冒烟，根据真实域名、云安全组和服务器带宽调整端口/中继限速；随后把构建与 Compose 配置检查加入 GitHub Actions。永久不开发远程控制能力。
+
+### 2026-07-24：Windows amd64 Wintun 与 TUN 读取稳定性修复
+
+- 公网双账号联机冒烟中确认协调 HTTPS、账号注册、邀请码加入、房间成员同步、端到端加密聊天和短期房间票据均可用；主客户端取得虚拟 IP `10.231.0.1` 后，发布包加载 Wintun 时暴露 `wintun.dll` 实际为 x86（PE machine `0x014C`）的问题，amd64 网络核心因此以“不是有效的 Win32 应用程序”退出。
+- 将发布依赖替换为 Wintun 0.14.1 官方 Windows amd64 DLL（PE machine `0x8664`），并确认 WireGuard LLC Authenticode 签名有效。构建脚本现在会在复制前后解析 PE 头、强制要求 amd64，并拒绝签名无效的 DLL，避免只检查文件存在或签名而漏过架构错误。
+- 实机启动进一步发现 Windows 会向只配置 IPv4 的 Wintun 适配器发送 IPv6 控制包；旧拦截器把它当作损坏 IPv4 返回错误，wireguard-go 因致命 TUN 读取错误关闭设备。网络核心现在静默丢弃非 IPv4/畸形 TUN 包，合法 IPv4 单播继续交给 WireGuard，广播与组播继续走原有加密扇出逻辑。
+- 验证：新增非 IPv4和截断 IPv4 丢弃测试；根模块 `go test ./...`、`go vet ./...`、Wails 模块测试/vet、Vue 类型检查与生产构建、Windows/amd64 完整 Wails 发布构建全部通过。Wintun 校验正向接受官方 amd64 DLL、反向拒绝旧 x86 DLL。修复版实机取得 `10.231.0.1`、记录 `WireGuard ready` 并持续保持 `connected`，两个本机隔离账号建立直连并成功接收 11 条加密探针，未再出现 `invalid IPv4 packet`、`device closed` 或 WireGuard IPC 错误。
+- 剩余风险：公网 `38.76.183.75:3478/udp` 的 STUN 请求仍超时；两个关闭直连的探针通过 `3479/udp` 强制中继时双方均未收到消息，说明云安全组、主机防火墙或上游网络仍未真正放通两个 UDP 端口。本机双账号直连不能替代不同 NAT 的真机验收，虚拟 IP Ping、长时间稳定性、文件和语音仍需第二台 Windows 设备验证。
+- 下一步：在服务器使用 `tcpdump` 配合外部探针确认 UDP 3478/3479 是否到达宿主机，修复云安全组/主机防火墙后复验 `STUN mapped address` 和强制 Relay；随后让第二台 Windows 电脑安装当前 `bin/release-final` 并执行跨 NAT 联合测试。
+
+### 2026-07-24：多 STUN 回退与 IPv6 直连候选
+
+- 网络核心的 `-stun` 参数现在接受逗号、分号或空白分隔的多个地址。客户端按服务器顺序回退；同一域名解析出的 IPv6/IPv4 目标使用独立事务从同一个共享 UDP Socket 同时探测，首个有效服务器响应后保留两个地址族的有效映射并停止继续访问后备服务器。每个失效节点最多等待 1.5 秒，避免单个 STUN 阻塞启动。
+- STUN 响应必须匹配事务 ID 和实际响应源，重复映射不会重复发布。候选收集继续发布可路由的全局 IPv6，同时过滤缺少接口作用域、无法跨网使用的 IPv4/IPv6 链路本地地址；打洞逻辑会向对端的 IPv6 与 IPv4 候选都发出加密探针，从而在双方具有可用公网 IPv6 时绕过困难的 IPv4 NAT。
+- Windows 客户端首次配置改为预置 `https://shuan.space`、`node.shuan.space:3479`，STUN 顺序为自建 `node.shuan.space:3478`、Google `stun.l.google.com:19302`、Twilio `global.stun.twilio.com:3478`。高级设置说明支持多地址；自建部署仍可完整替换这些值。
+- 公网实测：`38.76.183.75:3478/udp` 仍从当前网络超时；Google 与 Twilio STUN 均返回公网 IPv4，Google AAAA 目标同时成功返回公网 IPv6。新版客户端在自建节点超时后自动切换 Google，并从同一 Socket 取得 IPv6 `[240e:348:756:53b0:502a:e3d1:657f:f08c]:57639` 与 IPv4 `49.113.149.125:37540`；最终候选自动去重已存在的全局 IPv6，且不再包含 `fe80::/10`。
+- 验证：新增 STUN 多地址解析、去重、失效首选回退、打包公网默认值以及链路本地候选过滤测试；根模块 `go test ./...`/`go vet ./...`、Wails 模块测试/vet、Vue 类型检查与生产构建、兼容前端语法检查全部通过。完整 Windows Wails 发布包已重建到 `bin/release-final`，发布目录 Wintun 校验通过；最终 `client.exe` 真实冒烟再次确认自建节点超时后由 Google 同时返回公网 IPv6/IPv4，候选列表不含链路本地地址。两个隔离账号使用短期房间票据加入 `MC`，双方建立直连并分别收到 6 条端到端加密数据探针；关闭直连后协调与 STUN 仍正常，但经公网 `node.shuan.space:3479` 双方均收到 0 条，进一步锁定 Relay UDP 公网路径故障。仍需两台不同网络 Windows 设备的 IPv6/P2P 实测。
+- 剩余风险：公共 STUN 只能发现地址，不能代替 Relay；双方没有可用 IPv6且 IPv4 NAT 打洞失败时仍依赖 `node.shuan.space:3479/udp`。当前 `node.shuan.space` 只有 A 记录，自建 STUN/Relay 的 IPv6 服务还需要服务器真实公网 IPv6及 DNS-only AAAA 记录。自建 3478/3479 的公网 UDP 超时也必须继续通过云安全组和服务器 `tcpdump` 排查。
+
+### 2026-07-24：客户端网络自动配置与 Relay 可达确认
+
+- 客户端安装后自动使用正式协调器 `https://shuan.space`、自建 STUN `38.76.183.75:3478`、公共 STUN 回退和 Relay `38.76.183.75:3479`；UDP 服务直接使用公网 IP，不依赖域名或 Cloudflare HTTP 代理。首次引导默认不再要求普通用户理解或填写 STUN/Relay，仍可在高级设置中覆盖自建部署。
+- 已有配置会在启动时安全迁移：空值、`127.0.0.1` 和本项目曾发布的单节点旧默认值自动升级为当前打包配置；用户明确填写的其他协调器、STUN 或 Relay 地址保持不变。迁移后的配置立即持久化，旧安装无需删除账号或手工重配。
+- Relay 注册协议新增认证后的 `relay_ready` 确认包。客户端只有从当前配置的 Relay UDP 地址收到有效确认后，才把 `relay_available` 标记为真；确认超过 12 秒未刷新即回到不可用，避免过去“创建了 Relay 客户端对象就显示可用”的假阳性。
+- Relay 服务端会在房间票据校验并成功登记节点后回送确认；拒绝、过期或被撤销的票据不会产生确认。部署该变更后，设置页的“服务器已确认”代表 UDP 请求和响应已真实走通，而不是仅代表填写了地址。
+- 本机端到端验证：在 `127.0.0.1:34790` 启动新版 Relay 后，真实客户端收到 `relay path confirmed`，证明注册确认与状态更新链路可用。公网 `38.76.183.75:3479` 的强制中继探针仍为 0，服务器此前抓包没有看到明确入站数据；结合容器已监听和主机防火墙已放行，故障仍位于 Docker 之前，优先检查云厂商安全组/网络 ACL、公网 IP 是否实际映射到该宿主机、机房上游 UDP 策略。代码不能绕过外部 UDP 入站阻断。
+- 顺手修复 Wails 后台取消等待的零时长竞态：上下文已取消时先返回，不再随机被同时就绪的定时器分支选中。
+- 验证：Relay 注册确认、拒绝重登记、确认时效和配置迁移自动化测试通过；根模块 `go test ./...`、`go vet ./...`，Wails 模块 `go test ./...`、`go vet ./...`，Vue 类型检查/Vite 生产构建和兼容前端脚本语法检查全部通过。
+- 部署要求：公网服务器必须更新到本阶段的新版 `relay-server` 才会返回 `relay_ready`。更新后先观察客户端是否显示“服务器已确认”；若仍未确认，同时在服务器执行 `tcpdump -ni any -nn 'udp port 3479'`。完全没有客户端源地址数据包时继续排查云侧入站规则，而不是修改客户端。
+- 下一步：重建并发布 Windows 客户端与 Linux Docker 服务端；服务器更新后复验 STUN 3478、Relay 3479 和两台不同 NAT Windows 设备的直连/回退矩阵。

@@ -17,6 +17,7 @@ const (
 	TypeIP            = "ip"
 	TypeWireGuard     = "wireguard"
 	TypeRelayRegister = "relay_register"
+	TypeRelayReady    = "relay_ready"
 	TypeRelayData     = "relay_data"
 )
 

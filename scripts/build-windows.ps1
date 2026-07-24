@@ -11,6 +11,8 @@ if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
 }
 
 $go = (Get-Command go -ErrorAction Stop).Source
+$wintunSource = Join-Path $repoRoot "third_party\wintun\wintun.dll"
+& (Join-Path $PSScriptRoot "validate-wintun.ps1") -Path $wintunSource
 $clientOutput = Join-Path $OutputRoot "virtual-lan-windows-amd64"
 $serverOutput = Join-Path $OutputRoot "virtual-lan-server-windows-amd64"
 New-Item -ItemType Directory -Force -Path $clientOutput, $serverOutput | Out-Null
@@ -23,7 +25,8 @@ try {
 
     & $go build -trimpath -ldflags="-s -w -H=windowsgui" -o (Join-Path $clientOutput "desktop.exe") ./cmd/desktop
     & $go build -trimpath -ldflags="-s -w" -o (Join-Path $clientOutput "client.exe") ./cmd/client
-    Copy-Item -Force .\third_party\wintun\wintun.dll (Join-Path $clientOutput "wintun.dll")
+    Copy-Item -Force $wintunSource (Join-Path $clientOutput "wintun.dll")
+    & (Join-Path $PSScriptRoot "validate-wintun.ps1") -Path (Join-Path $clientOutput "wintun.dll")
     Copy-Item -Force .\packaging\windows\START-HERE.txt (Join-Path $clientOutput "START-HERE.txt")
 
     & $go build -trimpath -ldflags="-s -w" -o (Join-Path $serverOutput "coordinator.exe") ./cmd/coordinator

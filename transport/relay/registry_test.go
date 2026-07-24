@@ -91,7 +91,10 @@ func TestRejectedReregistrationRevokesExistingRelayEndpoint(t *testing.T) {
 		t.Fatal("initial relay registration failed")
 	}
 	allowed = false
-	registerRelayNode(t, registry, "room", "alice", "ticket", alice)
+	rejected := encodeRelayPacket(t, packet.Packet{Type: packet.TypeRelayRegister, Room: "room", Source: "alice", Token: "ticket"})
+	if _, acknowledged := registry.Handle(rejected, alice); acknowledged {
+		t.Fatal("rejected registration was acknowledged")
+	}
 	if len(registry.nodes) != 0 {
 		t.Fatal("rejected registration left an authorized relay endpoint behind")
 	}
@@ -138,8 +141,13 @@ func TestRelayBandwidthLimitIsPerNodeAndRegistrationDoesNotResetBurst(t *testing
 func registerRelayNode(t *testing.T, registry *Registry, room, source, token string, addr *net.UDPAddr) {
 	t.Helper()
 	datagram := encodeRelayPacket(t, packet.Packet{Type: packet.TypeRelayRegister, Room: room, Source: source, Token: token})
-	if _, ok := registry.Handle(datagram, addr); ok {
-		t.Fatal("registration unexpectedly produced a forward")
+	ack, ok := registry.Handle(datagram, addr)
+	if !ok || !sameUDPAddr(ack.Target, addr) {
+		t.Fatalf("registration acknowledgement missing: ok=%v ack=%#v", ok, ack)
+	}
+	decoded, err := packet.Decode(ack.Payload)
+	if err != nil || decoded.Type != packet.TypeRelayReady || decoded.Target != source || decoded.Room != room {
+		t.Fatalf("invalid registration acknowledgement: packet=%#v err=%v", decoded, err)
 	}
 }
 

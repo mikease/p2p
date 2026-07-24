@@ -28,7 +28,8 @@ const dark = ref(localStorage.getItem('theme') !== 'light')
 const setupStep = ref(1)
 const serverCheck = ref<CoordinatorCheck | null>(null)
 const checkingServer = ref(false)
-const setup = reactive({ coordinator_url: 'http://127.0.0.1:8080', deployment_token: '', username: '', stun: '127.0.0.1:3478', relay: '127.0.0.1:3479', tun_name: 'VirtualLAN' })
+const setup = reactive({ coordinator_url: 'https://shuan.space', deployment_token: '', username: '', stun: '38.76.183.75:3478,stun.l.google.com:19302,global.stun.twilio.com:3478', relay: '38.76.183.75:3479', tun_name: 'VirtualLAN' })
+let setupHydrated = false
 
 const showCreate = ref(false)
 const showJoin = ref(false)
@@ -104,6 +105,13 @@ function chooseRoom(id: string) {
 async function refresh(silent = true) {
   try {
     state.value = await backend.bootstrap()
+    if (state.value.setup_required && !setupHydrated) {
+      setup.coordinator_url = state.value.config.coordinator_url
+      setup.stun = state.value.config.stun
+      setup.relay = state.value.config.relay
+      setup.tun_name = state.value.config.tun_name || 'VirtualLAN'
+      setupHydrated = true
+    }
     serviceError.value = state.value.error || ''
     if (!selectedRoomId.value || !rooms.value.some(room => room.id === selectedRoomId.value)) {
       selectedRoomId.value = state.value.network.room_id || rooms.value[0]?.id || ''
@@ -268,6 +276,7 @@ async function reconfigure() {
   if (voice.active.value) await voice.hangup()
   await backend.logout()
   setupStep.value = 1
+  setupHydrated = false
   await refresh()
 }
 
@@ -368,9 +377,9 @@ onBeforeUnmount(() => {
       <section class="setup-card">
         <div v-if="setupStep === 1" class="setup-content">
           <span class="setup-icon"><AppIcon name="wifi" :size="28" /></span><h1>欢迎使用 Virtual LAN</h1><p>连接稳定的协调服务，然后就能和朋友创建虚拟局域网。</p>
-          <div class="setup-notice"><AppIcon name="alert" :size="19" /><span><strong>本机测试提示</strong><b>127.0.0.1 只代表当前电脑，使用前必须先运行 coordinator.exe。跨设备联机请填写所有玩家都能访问的服务器地址。</b></span></div>
-          <label>协调服务器地址<input v-model="setup.coordinator_url" placeholder="https://play.example.com"></label>
-          <label>服务器口令（可选）<input v-model="setup.deployment_token" type="password" placeholder="服务器未要求时留空"></label>
+          <div class="setup-notice"><AppIcon name="check" :size="19" /><span><strong>联机服务已自动配置</strong><b>协调、STUN 与中继地址由客户端自动填充，普通用户无需修改网络参数。</b></span></div>
+          <label>协调服务器地址<input v-model="setup.coordinator_url" readonly></label>
+          <details><summary>自建服务器设置</summary><label>协调服务器地址<input v-model="setup.coordinator_url" placeholder="https://play.example.com"></label><label>服务器口令（可选）<input v-model="setup.deployment_token" type="password" placeholder="服务器未要求时留空"></label></details>
           <p v-if="serverCheck" class="server-check" :class="{ ok: serverCheck.reachable }">{{ serverCheck.message }}</p>
         </div>
         <div v-else-if="setupStep === 2" class="setup-content identity-step">
@@ -380,7 +389,7 @@ onBeforeUnmount(() => {
         <div v-else-if="setupStep === 3" class="setup-content">
           <span class="setup-icon"><AppIcon name="shield" :size="28" /></span><h1>检查联机环境</h1><p>确认网络核心、虚拟网卡组件和管理员权限。</p>
           <div class="setup-checks"><article><i :class="{ ok: preflight?.runtime_ready }"></i><span><strong>Go 联机核心与 Wintun</strong><small>{{ preflight?.message || '正在检测…' }}</small></span></article><article><i :class="{ ok: preflight?.administrator }"></i><span><strong>管理员权限</strong><small>{{ preflight?.administrator ? '权限已就绪' : '连接虚拟网卡时需要管理员权限' }}</small></span></article></div>
-          <details><summary>高级网络设置</summary><label>STUN 地址<input v-model="setup.stun"></label><label>中继地址<input v-model="setup.relay"></label><label>虚拟网卡名称<input v-model="setup.tun_name"></label></details>
+          <details><summary>高级网络设置</summary><label>STUN 地址（自动配置，可用逗号分隔多个）<input v-model="setup.stun"></label><small class="field-help">自建节点不可达时自动回退公共 STUN；每个域名同时尝试 IPv6 与 IPv4。</small><label>中继地址<input v-model="setup.relay"></label><label>虚拟网卡名称<input v-model="setup.tun_name"></label></details>
         </div>
         <div v-else class="setup-content">
           <span class="setup-icon"><AppIcon name="check" :size="28" /></span><h1>准备进入联机大厅</h1><p>以后启动软件会直接进入首页，这些设置可在诊断页修改。</p>
@@ -469,8 +478,8 @@ onBeforeUnmount(() => {
           <header class="page-header"><div><span class="page-icon"><AppIcon name="settings" :size="24" /></span><div><h1>设置与诊断</h1><p>账号、网络配置与排障信息集中在这里。</p></div></div><span class="connection-chip" :class="network?.status"><i></i>{{ networkLabel }}</span></header>
           <div class="tabs"><button :class="{ active: settingsTab === 'account' }" @click="settingsTab = 'account'">账号设置</button><button :class="{ active: settingsTab === 'network' }" @click="settingsTab = 'network'">网络配置</button><button :class="{ active: settingsTab === 'logs' }" @click="settingsTab = 'logs'">诊断日志</button></div>
           <div v-if="settingsTab === 'account'" class="settings-grid"><article class="panel account-card"><header><b>{{ initials(snapshot?.me.display_name) }}</b><span><h2>{{ snapshot?.me.display_name }}</h2><p>@{{ snapshot?.me.username }}</p></span><i></i></header><dl><div><dt>协调服务器</dt><dd>{{ state?.config.coordinator_url }}</dd></div><div><dt>虚拟网卡</dt><dd>{{ state?.config.tun_name }}</dd></div></dl><button class="button secondary" @click="reconfigure">重新配置或切换账号</button></article><article class="panel setup-checks"><h2>系统检查</h2><article><i :class="{ ok: preflight?.runtime_ready }"></i><span><strong>Go 联机核心与 Wintun</strong><small>{{ preflight?.message }}</small></span></article><article><i :class="{ ok: preflight?.administrator }"></i><span><strong>管理员权限</strong><small>{{ preflight?.administrator ? '权限已就绪' : '连接时需要管理员权限' }}</small></span></article><article><i :class="{ ok: selectedRoomConnected }"></i><span><strong>虚拟网络</strong><small>{{ networkLabel }}</small></span></article><button class="text-link" @click="backend.preflight().then(value => preflight = value)">重新检测</button></article></div>
-          <div v-else-if="settingsTab === 'network'" class="settings-grid"><article class="panel config-card"><h2>核心网络配置</h2><label>协调服务器 URL<input :value="state?.config.coordinator_url" readonly></label><div class="config-pair"><label>STUN 地址<input :value="state?.config.stun" readonly></label><label>中继地址<input :value="state?.config.relay" readonly></label></div><p>如需修改，请点击“重新配置或切换账号”。正式公网服务应使用 HTTPS。</p></article><article class="panel network-overview"><h2>当前连接</h2><dl><div><dt>虚拟网卡状态</dt><dd :class="network?.status">{{ networkLabel }}</dd></div><div><dt>虚拟 IP</dt><dd>{{ network?.virtual_ip || '—' }}</dd></div><div><dt>P2P 直连数量</dt><dd>{{ network?.direct_peers || 0 }}</dd></div><div><dt>中继回退</dt><dd>{{ network?.relay_available ? '可用' : '未就绪' }}</dd></div></dl></article></div>
-          <div v-else class="logs-layout"><article class="panel diagnostics-summary"><h2>诊断摘要</h2><div><span>运行状态<strong>{{ network?.status }}</strong></span><span>虚拟 IP<strong>{{ network?.virtual_ip || '—' }}</strong></span><span>直连路径<strong>{{ network?.direct_peers || 0 }}</strong></span><span>中继状态<strong>{{ network?.relay_available ? '可用' : '未就绪' }}</strong></span></div></article><article class="panel log-console"><header><h2>网络日志</h2><span>只用于排查连接问题</span></header><pre>{{ network?.logs?.join('\n') || '等待连接…' }}</pre></article></div>
+          <div v-else-if="settingsTab === 'network'" class="settings-grid"><article class="panel config-card"><h2>自动网络配置</h2><label>协调服务器 URL<input :value="state?.config.coordinator_url" readonly></label><div class="config-pair"><label>STUN 地址<input :value="state?.config.stun" readonly></label><label>中继地址<input :value="state?.config.relay" readonly></label></div><p>旧版默认地址会在启动时自动升级；只有自建部署才需要手工修改。</p></article><article class="panel network-overview"><h2>当前连接</h2><dl><div><dt>虚拟网卡状态</dt><dd :class="network?.status">{{ networkLabel }}</dd></div><div><dt>虚拟 IP</dt><dd>{{ network?.virtual_ip || '—' }}</dd></div><div><dt>P2P 直连数量</dt><dd>{{ network?.direct_peers || 0 }}</dd></div><div><dt>中继回退</dt><dd>{{ network?.relay_available ? '服务器已确认' : '未确认可达' }}</dd></div></dl></article></div>
+          <div v-else class="logs-layout"><article class="panel diagnostics-summary"><h2>诊断摘要</h2><div><span>运行状态<strong>{{ network?.status }}</strong></span><span>虚拟 IP<strong>{{ network?.virtual_ip || '—' }}</strong></span><span>直连路径<strong>{{ network?.direct_peers || 0 }}</strong></span><span>中继状态<strong>{{ network?.relay_available ? '服务器已确认' : '未确认可达' }}</strong></span></div></article><article class="panel log-console"><header><h2>网络日志</h2><span>只用于排查连接问题</span></header><pre>{{ network?.logs?.join('\n') || '等待连接…' }}</pre></article></div>
         </section>
       </main>
 

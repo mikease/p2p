@@ -22,6 +22,53 @@ import (
 	"virtual-lan/control/ticket"
 )
 
+func TestNewDesktopUsesPackagedPublicNetworkDefaults(t *testing.T) {
+	desktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if desktop.config.CoordinatorURL != defaultCoordinatorURL || desktop.config.STUN != defaultSTUNServers || desktop.config.Relay != defaultRelayAddress {
+		t.Fatalf("unexpected packaged defaults: %#v", desktop.config)
+	}
+}
+
+func TestNewDesktopMigratesKnownLegacyNetworkDefaults(t *testing.T) {
+	directory := t.TempDir()
+	legacy := Config{
+		CoordinatorURL: "http://127.0.0.1:8080",
+		STUN:           "38.76.183.75:3478",
+		Relay:          "node.shuan.space:3479",
+		Username:       "existing_user",
+		SessionToken:   "keep-session",
+	}
+	encoded, _ := json.Marshal(legacy)
+	if err := os.WriteFile(filepath.Join(directory, "desktop.json"), encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	desktop, err := newDesktop(directory, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if desktop.config.CoordinatorURL != defaultCoordinatorURL || desktop.config.STUN != defaultSTUNServers || desktop.config.Relay != defaultRelayAddress || desktop.config.SessionToken != "keep-session" {
+		t.Fatalf("legacy configuration was not safely migrated: %#v", desktop.config)
+	}
+	var persisted Config
+	data, err := os.ReadFile(filepath.Join(directory, "desktop.json"))
+	if err != nil || json.Unmarshal(data, &persisted) != nil || persisted.STUN != defaultSTUNServers {
+		t.Fatalf("migrated configuration was not persisted: config=%#v err=%v", persisted, err)
+	}
+}
+
+func TestAutomaticNetworkConfigurationPreservesCustomDeployment(t *testing.T) {
+	config := Config{
+		CoordinatorURL: "https://custom.example.com", STUN: "203.0.113.10:3478",
+		Relay: "203.0.113.10:3479", TunName: "CustomLAN",
+	}
+	if applyPackagedNetworkDefaults(&config) {
+		t.Fatalf("custom deployment was unexpectedly rewritten: %#v", config)
+	}
+}
+
 func TestDesktopSetupCreateRoomAndBootstrap(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "social.json")
 	store, err := social.NewStore(statePath)

@@ -85,8 +85,13 @@ existing Go desktop service over a loopback-only HTTP/WebSocket gateway, so the
 tested Go NAT traversal and security behaviour remains unchanged. The service
 is started and stopped by the Wails process and is not exposed to the Vue layer.
 
-On the first run, enter the public coordinator URL, STUN address, relay address,
-and the deployment token. Afterwards the normal flow is:
+On the first run, the distributed client is preconfigured for the
+`shuan.space` deployment. Advanced settings accept a comma-separated STUN
+fallback list; each hostname is tried over IPv6 and IPv4 before the next
+server. A custom deployment can replace the coordinator, STUN, relay, and
+deployment-token values. Known legacy localhost and single-node defaults are
+automatically migrated on startup while explicit custom deployments are
+preserved. Afterwards the normal flow is:
 
 1. Create a room and share its eight-character invite code, or add a user as a
    friend and invite that friend directly.
@@ -146,11 +151,11 @@ ticket secret must be identical on the coordinator and relay and must never be
 entered into a client. The relay also checks live membership through the
 coordinator; use the same internal token on both services:
 
-The desktop default `http://127.0.0.1:8080` only works after the coordinator is
-running on the same computer. A refused connection on `/v1/social/login` means
-that no coordinator is listening there; start `coordinator.exe`/`go run
-./cmd/coordinator`, or replace the address with a coordinator that every client
-can reach. Two computers must not both use their own `127.0.0.1`.
+The packaged desktop defaults to `https://shuan.space`; local development can
+override it with `http://127.0.0.1:8080`, which only works after the coordinator
+is running on the same computer. A refused connection on `/v1/social/login`
+means that no coordinator is listening there. Two computers must not both use
+their own `127.0.0.1`.
 
 ```powershell
 $env:VIRTUAL_LAN_TOKEN = 'local-development-only'

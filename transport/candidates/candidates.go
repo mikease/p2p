@@ -25,7 +25,7 @@ func Local(port int) ([]protocol.Candidate, error) {
 		}
 		for _, addr := range addrs {
 			ip, _, err := net.ParseCIDR(addr.String())
-			if err != nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
+			if err != nil || !usableIP(ip) {
 				continue
 			}
 			value := (&net.UDPAddr{IP: ip, Port: port}).String()
@@ -37,4 +37,8 @@ func Local(port int) ([]protocol.Candidate, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Addr < out[j].Addr })
 	return out, nil
+}
+
+func usableIP(ip net.IP) bool {
+	return ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() && !ip.IsMulticast() && !ip.IsLinkLocalUnicast()
 }
