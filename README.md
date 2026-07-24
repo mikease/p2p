@@ -1,175 +1,150 @@
-# virtual-lan
+# Virtual LAN
 
-Architecture, roadmap, stability criteria, and the required per-change progress
-log are maintained in [`doc/DEVELOPMENT.md`](doc/DEVELOPMENT.md).
+Virtual LAN 是一个面向 Windows 玩家的虚拟局域网联机工具。用户可以注册账号、添加好友、创建或加入房间，并通过同一个桌面客户端完成 NAT 穿透、P2P 联机、加密聊天、文件传输和语音通话。
 
-`virtual-lan` is a runnable room-based virtual LAN with a Windows desktop
-client. A user can create an account, add friends, create or join a room, and
-start the encrypted virtual network from one interface. Its data plane connects
-Wintun to `wireguard-go` through a custom transport, so the same UDP socket,
-NAT traversal, and relay fallback carry both WireGuard handshakes and encrypted
-IP traffic.
+项目架构、开发路线、稳定性标准和每次开发进度统一记录在[开发文档](doc/DEVELOPMENT.md)中。
 
-## What works now
+> 当前版本仍采用“房间级虚拟网络”：成员进入同一房间后点击“连接房间”。Windows 后台服务已经完成，但“登录后自动加入全局设备网络”的 Tailscale 式全局组网仍在后续开发中。
 
-- A native Wails v2 Windows window with Vue 3 + TypeScript, first-run setup,
-  Material-style navigation, dark/light themes, tray operation, and an optional
-  auto-starting privileged network service.
-- Persistent users, local device credentials, bearer sessions, friend requests,
-  request cancellation/rejection, removable friendships, rooms, ownership,
-  eight-character invite codes, room invites, member leave, and owner deletion.
-- A room/friend UI that can create and join rooms, invite accepted friends, and
-  remove friends or members, leave/delete rooms, and start or stop the network
-  core without using a terminal.
-- End-to-end encrypted room text chat with idempotent send confirmation,
-  per-user unread cursors, bounded history, encrypted local history, and live
-  WebSocket notifications through the local desktop service. The UI shows
-  optimistic sending, failures, and safe idempotent retry with the same client ID.
-- Consent-gated P2P file transfer over the virtual LAN with native Windows file
-  dialogs, 1 MiB chunk hashes, whole-file SHA-256 verification, progress,
-  pause/resume, cancellation, encrypted restart recovery, direct/relay path and
-  ETA display, plus relay fallback.
-- In-memory network-presence coordinator with peer expiry and token authentication.
-- Persistent X25519 device identities; private keys never leave the client.
-- A real WireGuard unicast data plane backed by `wireguard-go`.
-- A custom WireGuard bind that dynamically selects a validated direct path or
-  the UDP relay without opening a second socket.
-- Room-bound, per-peer AES-256-GCM encryption with replay rejection for hole
-  punching, diagnostics, and broadcast/multicast fanout.
-- Coordinator-managed stable virtual IPv4 leases from a configurable pool.
-- Virtual IPv4 routing with source-spoof rejection.
-- Subnet broadcast and IPv4 multicast replication to room members.
-- Optional Wintun creation plus IPv4, route, and conservative MTU configuration.
-- Compact binary transport envelopes with legacy `VLAN1` JSON decode support.
-- A shared UDP socket per client.
-- Local-interface candidate collection.
-- Minimal RFC 8489 STUN client and server for public endpoint discovery.
-- Simultaneous UDP hole-punch probes between room peers.
-- Direct-path validation and automatic expiry.
-- Authenticated UDP relay registration and relay fallback.
-- Renewable room tickets with membership-version revocation and relay
-  introspection, plus account-bound device public-key pinning.
-- Interactive or periodic diagnostic messages over direct or relayed paths.
-- An in-memory two-node WireGuard handshake and encrypted IPv4 integration test.
-- Unit and integration tests for the desktop API, social lifecycle, direct/relay
-  WireGuard carriers, STUN, room membership, and path expiry.
+## 下载
 
-With `-tun` enabled, ordinary unicast virtual IP packets use WireGuard.
-Subnet-broadcast and IPv4-multicast packets are authenticated, encrypted, and
-replicated through the AES-GCM fanout path. Diagnostic text messages also use
-that path. Internet deployment still needs HTTPS, rate limiting, audit logs,
-internal-service network isolation, and user-verifiable signed invitations.
+Windows 内测版可直接从 GitHub Releases 下载：
 
-## Windows desktop client
+- [Virtual LAN v0.1.0 内测版](https://github.com/mikease/p2p/releases/tag/v0.1.0)
+- [Windows amd64 客户端 ZIP](https://github.com/mikease/p2p/releases/download/v0.1.0/Virtual-LAN-v0.1.0-windows-amd64.zip)
 
-Build the Go-only compatibility release folders:
+首次使用时解压全部文件，以管理员身份运行 `install-network-service.ps1`，以后直接启动 `virtual-lan.exe`。
+
+## 已实现功能
+
+### 桌面客户端
+
+- Wails v2 + Vue 3 + TypeScript 原生 Windows 桌面界面。
+- Material 风格导航、深色/浅色主题、系统托盘和首次运行引导。
+- Windows 后台网络服务开机自启并持有虚拟网卡权限；关闭界面不会停止服务托管的网络。
+- 自动配置 `shuan.space` 协调服务、多 STUN 回退，以及 UDP/WSS 双中继地址。
+
+### 好友、房间与聊天
+
+- 用户名和密码注册、登录，本机设备身份和会话持久化。
+- 添加或删除好友，接受、拒绝或取消好友申请，显示在线状态。
+- 创建、加入、退出和删除房间，使用 8 位邀请码或直接邀请好友。
+- 房主可以移除成员；成员权限被撤销后旧房间票据立即失效。
+- 房间文字消息端到端加密，支持未读计数、本地加密历史、实时通知、发送失败和幂等重试。
+- 需接收方明确同意的 P2P 文件传输，支持分块校验、暂停、继续、取消和断点恢复。
+- 一对一 WebRTC/Opus 语音基础能力，麦克风权限只在用户主动呼叫或接听后申请。
+
+### 网络核心
+
+- Wintun 虚拟网卡与 `wireguard-go` 单播数据面。
+- 客户端共享一个 UDP Socket，完成 STUN 映射发现和同时 UDP 打洞。
+- 优先选择经过验证的 P2P 直连路径，失败后自动回退 UDP Relay。
+- 当 UDP 被阻断时，可通过 HTTPS 443 上的 WSS Relay 转发。
+- 协调服务器分配稳定的虚拟 IPv4 地址，默认地址池为 `10.231.0.0/16`。
+- 支持子网广播和 IPv4 组播复制，可用于部分游戏的局域网房间发现。
+- 普通单播流量由 WireGuard 端到端保护；打洞、诊断和广播/组播使用房间绑定的 AES-256-GCM 通道。
+- 支持短期房间票据、成员版本撤销、账号设备公钥固定和 Relay 实时权限内省。
+
+## 总体架构
+
+```text
+┌──────────────────────────────────────┐
+│ Wails + Vue 桌面客户端               │
+│ 首页、房间、好友、聊天、文件、设置     │
+└──────────────────┬───────────────────┘
+                   │ 本机受限 IPC
+┌──────────────────▼───────────────────┐
+│ Go 桌面服务                          │
+│ 账号、消息加密、文件任务、语音信令     │
+└──────────────────┬───────────────────┘
+                   │ Token 保护的回环接口
+┌──────────────────▼───────────────────┐
+│ Windows 后台网络服务                 │
+│ Wintun、WireGuard、打洞、路径与中继    │
+└──────────────────┬───────────────────┘
+                   │
+        ┌──────────┴──────────┐
+        │                     │
+┌───────▼────────┐   ┌────────▼────────┐
+│ Coordinator    │   │ STUN / Relay    │
+│ 账号与控制面    │   │ 公网映射与兜底   │
+└────────────────┘   └─────────────────┘
+```
+
+网络数据面把 Wintun 连接到 `wireguard-go` 的自定义 Bind。WireGuard 握手和加密 IP 包复用同一个 UDP Socket、NAT 穿透状态和中继回退，不额外打开第二套传输通道。
+
+## Windows 客户端
+
+### 使用发布包
+
+完整目录应包含：
+
+```text
+virtual-lan.exe
+desktop-service.exe
+client.exe
+virtual-lan-network-service.exe
+wintun.dll
+install-network-service.ps1
+uninstall-network-service.ps1
+START-HERE.txt
+```
+
+安装后台服务：
+
+1. 关闭正在运行的旧版 Virtual LAN。
+2. 保持上述文件位于同一目录。
+3. 以管理员身份运行 `install-network-service.ps1`。
+4. 确认服务 `VirtualLANNetwork` 已启动。
+5. 以后使用普通权限运行 `virtual-lan.exe`。
+
+安装脚本会把网络核心复制到受保护的 `%ProgramFiles%\Virtual LAN`，并注册开机自启和失败自动重启。详细说明见 [Windows 后台服务文档](doc/WINDOWS_SERVICE.md)。
+
+### 从源码构建
+
+构建 Go 兼容客户端和 Windows 服务端：
 
 ```powershell
 .\scripts\build-windows.ps1
 ```
 
-Build the Wails + Vue desktop release (this also builds the Go compatibility
-components):
+构建完整 Wails + Vue 桌面发布包：
 
 ```powershell
 .\scripts\build-wails-windows.ps1
 ```
 
-The Wails client folder contains `virtual-lan.exe`, `desktop-service.exe`,
-`client.exe`, and the official signed `wintun.dll`. Keep the four files together
-and double-click `virtual-lan.exe`.
-Without the optional background service, the compatibility launcher requires
-administrator approval to create and configure the virtual adapter.
-
-For the Tailscale-style background architecture, the release also includes
-`virtual-lan-network-service.exe` and installation scripts. Run
-`install-network-service.ps1` once as administrator: it installs the trusted
-network runtime under Program Files and registers the auto-starting
-`VirtualLANNetwork` service. Afterwards Wails runs as a normal user, closing
-the window does not tear down a service-managed adapter, and reopening the UI
-reattaches to the existing state. See
-[`doc/WINDOWS_SERVICE.md`](doc/WINDOWS_SERVICE.md).
-
-The UI calls typed Wails bindings (`RoomService`, `PeerService`,
-`DiscoveryService`, `TunnelService`, `FileTransferService`, and
-`SettingsService`). During the migration those bindings communicate with the
-existing Go desktop service over a loopback-only HTTP/WebSocket gateway, so the
-tested Go NAT traversal and security behaviour remains unchanged. The service
-is started and stopped by the Wails process and is not exposed to the Vue layer.
-
-On the first run, the distributed client is preconfigured for the
-`shuan.space` deployment. Advanced settings accept a comma-separated STUN
-fallback list; each hostname is tried over IPv6 and IPv4 before the next
-server. Relay settings accept UDP and WSS endpoints in the same comma-separated
-value; direct P2P remains preferred, and WSS over HTTPS 443 is used when the
-UDP relay cannot be confirmed. A custom deployment can replace the coordinator, STUN, relay, and
-deployment-token values. Known legacy localhost and single-node defaults are
-automatically migrated on startup while explicit custom deployments are
-preserved. Afterwards the normal flow is:
-
-1. Create a room and share its eight-character invite code, or add a user as a
-   friend and invite that friend directly.
-2. Every member opens the room and clicks **连接房间**.
-3. The UI shows the assigned virtual IP, connection state, direct-path count,
-   online members, and diagnostic logs.
-4. To send a file, select a room member and click **选择文件并发送**. The receiver
-   must click **接受并选择位置** before any bytes are written. Paused downloads
-   retain a verified partial file; cancelling deletes it. If the desktop process
-   restarts, active jobs are restored in a paused state and the receiver must
-   explicitly click continue before writing resumes.
-
-The desktop executable is a local launcher; a shared internet deployment still
-needs one coordinator, STUN service, and relay service. The server release
-folder and `START-SERVER.txt` contain those programs and port requirements.
-
-For a Linux server, the repository now includes a hardened Docker Compose stack
-for the coordinator, STUN, relay, automatic HTTPS, Docker secrets, and
-persistent state. See [`doc/DOCKER_DEPLOYMENT.md`](doc/DOCKER_DEPLOYMENT.md).
-
-## Repository layout
+默认输出目录为：
 
 ```text
-virtual-lan/
-├─ cmd/
-│  ├─ client/             diagnostic peer client
-│  ├─ desktop/            Go local desktop service and compatibility web UI
-│  ├─ wails-desktop/      Wails v2 + Vue 3 + TypeScript Windows application
-│  ├─ coordinator/        room and endpoint coordinator
-│  ├─ stun-server/        minimal STUN Binding server
-│  └─ relay-server/       UDP + WebSocket fallback relay
-├─ control/
-│  ├─ protocol/           coordinator data model
-│  ├─ server/             network-presence state and HTTP API
-│  └─ social/             persistent users, friends, sessions, and rooms
-├─ transport/
-│  ├─ candidates/         local endpoint discovery
-│  ├─ packet/             discovery/relay datagram envelope
-│  ├─ pathmanager/        validated direct-path state
-│  └─ stun/               STUN codec
-├─ client/device/         persistent local X25519 identity
-├─ client/filetransfer/   consent, chunk hashes, and resumable file I/O
-├─ client/routing/        virtual IPv4 routes and anti-spoofing
-├─ client/tun/            Windows Wintun adapter
-└─ tunnel/
-   ├─ wireguard/          wireguard-go engine, TUN adapter, and custom bind
-   ├─ secure/             authenticated encrypted message transport
-   ├─ memory/             deterministic test adapter
-   └─ tunnel.go           packet-device boundary
+bin/release/virtual-lan-wails-windows-amd64
 ```
 
-## Run locally
+## 公网服务器部署
 
-Use three terminals for the shared services. Pick a non-empty registration
-token and a separate server-only ticket secret of at least 32 characters. The
-ticket secret must be identical on the coordinator and relay and must never be
-entered into a client. The relay also checks live membership through the
-coordinator; use the same internal token on both services:
+公网使用至少需要：
 
-The packaged desktop defaults to `https://shuan.space`; local development can
-override it with `http://127.0.0.1:8080`, which only works after the coordinator
-is running on the same computer. A refused connection on `/v1/social/login`
-means that no coordinator is listening there. Two computers must not both use
-their own `127.0.0.1`.
+| 服务 | 默认端口 | 用途 |
+|---|---:|---|
+| Coordinator | TCP 8080，生产环境经 HTTPS 443 反代 | 账号、好友、房间、候选交换、票据和聊天密文 |
+| STUN | UDP 3478 | 获取公网 UDP 映射 |
+| Relay | UDP 3479 | P2P 失败后的 UDP 中继 |
+| WSS Relay | TCP 8081，生产环境经 HTTPS 443 反代 | UDP 被阻断时的 WSS 中继 |
+
+Linux 服务器推荐使用仓库内的 Docker Compose 部署，详细步骤见 [Docker 公网服务器部署](doc/DOCKER_DEPLOYMENT.md)。
+
+已部署服务器更新 Coordinator：
+
+```bash
+cd /home/p2p
+git pull
+cd deploy/docker
+docker compose -f compose.yml -f compose.openresty.yml up -d --build coordinator
+```
+
+## 本地开发
+
+### 启动 Coordinator
 
 ```powershell
 $env:VIRTUAL_LAN_TOKEN = 'local-development-only'
@@ -179,10 +154,14 @@ $env:VIRTUAL_LAN_ADMIN_TOKEN = 'replace-with-a-third-server-only-secret'
 go run ./cmd/coordinator
 ```
 
+### 启动 STUN
+
 ```powershell
 $env:VIRTUAL_LAN_TOKEN = 'local-development-only'
 go run ./cmd/stun-server
 ```
+
+### 启动 Relay
 
 ```powershell
 $env:VIRTUAL_LAN_TOKEN = 'local-development-only'
@@ -191,7 +170,9 @@ $env:VIRTUAL_LAN_INTERNAL_TOKEN = 'replace-with-another-server-only-secret'
 go run ./cmd/relay-server -http-listen :8081
 ```
 
-For the normal UI flow, build and run the desktop app:
+票据密钥必须在 Coordinator 和 Relay 之间保持一致，不能写入客户端。Relay 的内部成员权限检查使用独立的 `VIRTUAL_LAN_INTERNAL_TOKEN`。
+
+### 启动开发桌面端
 
 ```powershell
 go build -o .\bin\client.exe .\cmd\client
@@ -199,113 +180,29 @@ go build -o .\bin\desktop-console.exe .\cmd\desktop
 .\bin\desktop-console.exe -no-elevate
 ```
 
-Open two desktop clients on different computers, create or join the same room,
-then click **连接房间**. `-no-elevate` is only for UI development; omit it when
-using the Wintun adapter.
+`-no-elevate` 只适合不创建 Wintun 的 UI 开发。真正使用虚拟网卡时，应安装 Windows 后台网络服务或使用管理员权限运行兼容启动器。
 
-For protocol diagnostics without the UI, leave
-`VIRTUAL_LAN_TICKET_SECRET` unset on the coordinator and relay to enable legacy
-development mode, then start two peers:
+### 无 UI 协议诊断
+
+Alice：
 
 ```powershell
 $env:VIRTUAL_LAN_TOKEN = 'local-development-only'
 go run ./cmd/client -name alice -state .\bin\alice-identity.json -room game-1 -stun 127.0.0.1:3478 -relay 127.0.0.1:3479 -message 'hello from alice'
 ```
 
+Bob：
+
 ```powershell
 $env:VIRTUAL_LAN_TOKEN = 'local-development-only'
 go run ./cmd/client -name bob -state .\bin\bob-identity.json -room game-1 -stun 127.0.0.1:3478 -relay 127.0.0.1:3479 -message 'hello from bob'
 ```
 
-Each client should log `direct path established`, followed by messages marked
-`encrypted message via direct`. Text entered on standard input is encrypted and
-broadcast to all current peers.
+直连建立后应看到 `direct path established` 和 `encrypted message via direct`。为两端增加 `-disable-direct` 可验证 UDP Relay；使用 `-relay ws://127.0.0.1:8081/v1/relay` 可强制验证本地 WebSocket Relay。
 
-To verify relay fallback, add `-disable-direct` to both clients. Messages should
-then be logged as `encrypted message via relay`. To force the WebSocket path in
-local development, use `-relay ws://127.0.0.1:8081/v1/relay`; production uses
-`wss://your-domain/v1/relay` behind Caddy or OpenResty on TCP 443.
+## Windows 虚拟网卡
 
-## Current security boundary
-
-- Unicast IP packets are encrypted and authenticated by WireGuard end to end.
-- Hole-punch probes, diagnostics, and broadcast/multicast fanout use the
-  separate room-bound AES-256-GCM channel.
-- A relay can see room, source, target, packet size, and timing, but not IP or
-  diagnostic-message content.
-- A copied encrypted packet is rejected as a replay, and modified ciphertext is rejected.
-- Registration pins the device X25519 public key to the account. Existing
-  accounts migrate after the device credential is checked; every heartbeat is
-  then matched against the pinned key. A malicious coordinator can still alter
-  its own database until user-verifiable fingerprints or signed invitations are
-  implemented. TLS protects normal deployments from network tampering.
-- When `VIRTUAL_LAN_TICKET_SECRET` is configured, the social service issues
-  short-lived HMAC tickets scoped to a room, registered device, and user. The
-  desktop renews them before expiry without restarting the tunnel.
-- Each ticket has a unique ID and a persisted membership-grant version. The
-  coordinator verifies the live membership and pinned public key on every
-  heartbeat. The relay rechecks live membership through the coordinator on each
-  five-second endpoint registration and removes an endpoint when authorization
-  fails; UDP data is only forwarded from the registered source address, while
-  WSS data is bound to the authenticated connection, room, and device identity.
-- The deployment-wide token remains only for account registration/login and
-  legacy development mode. The ticket signing secret is server-only.
-- Removing a room member invalidates that membership version immediately in the
-  control plane. Coordinator heartbeats are rejected on the next two-second
-  cycle and relay access is removed on the next five-second registration.
-- Room chat uses a fresh content key and ephemeral X25519 key per message. The
-  content key is wrapped separately for every current room member with
-  HKDF-SHA256 and AES-256-GCM; the coordinator persists only ciphertext and
-  routing metadata. Membership changes advance the room key epoch so removed
-  members cannot decrypt later messages. Decrypted history is cached locally in
-  an AES-GCM file keyed from the device identity. HTTPS is still required to
-  protect metadata and APIs, and peer-key verification remains a future hardening
-  step because a malicious coordinator could substitute advertised device keys.
-- File bytes travel only through the WireGuard virtual network. The coordinator
-  stores routing metadata and an active-transfer access token, but never file
-  contents or local paths. The local web UI receives neither paths nor tokens;
-  terminal transfers clear the stored token. Public coordinator deployments
-  must use HTTPS because file names, sizes, hashes, participants, and active
-  tokens are sensitive metadata. Active local job paths and tokens are stored in
-  a device-bound AES-256-GCM file so another device identity cannot recover them.
-- The relay limits relayed payload per registered node to 32 MiB/s with a 4 MiB
-  burst by default. Server operators can change `-bandwidth-rate` and
-  `-bandwidth-burst`; a zero rate disables the limit. Direct P2P traffic does not
-  pass through this limiter.
-
-When the relay runs on another host, set
-`VIRTUAL_LAN_TICKET_INTROSPECTION_URL` to the coordinator's HTTPS URL ending in
-`/v1/tickets/introspect`. Its default is the colocated
-`http://127.0.0.1:8080/v1/tickets/introspect`.
-
-The optional account-administration API is enabled only when
-`VIRTUAL_LAN_ADMIN_TOKEN` contains at least 32 characters. It can disable an
-account, enable it, or revoke all sessions and outstanding room tickets:
-
-```powershell
-$headers = @{ 'X-Virtual-LAN-Admin-Token' = $env:VIRTUAL_LAN_ADMIN_TOKEN }
-Invoke-RestMethod -Method Post -Headers $headers http://127.0.0.1:8080/v1/admin/users/alice/disable
-Invoke-RestMethod -Method Post -Headers $headers http://127.0.0.1:8080/v1/admin/users/alice/enable
-Invoke-RestMethod -Method Post -Headers $headers http://127.0.0.1:8080/v1/admin/users/alice/revoke-sessions
-```
-
-Administrative endpoints must be restricted to a trusted management network
-and served over HTTPS. Security events are appended as credential-free JSONL to
-`bin/coordinator-audit.jsonl` by default; override it with
-`VIRTUAL_LAN_AUDIT_LOG` or `-audit-log`. Ticket introspection defaults to 200
-requests/second with a burst of 400 per source and can be tuned with
-`-introspection-rate` and `-introspection-burst`.
-
-For an internet test, bind the services to public interfaces, allow UDP ports
-3478 and 3479 plus TCP 8080, and give clients the public service addresses.
-Production deployments must put the coordinator behind HTTPS.
-
-## Enable the virtual adapter on Windows
-
-The repository currently includes the official signed Wintun DLL described in
-[`third_party/wintun/README.md`](third_party/wintun/README.md). Run the client
-from an elevated terminal because creating and configuring a network adapter
-normally requires administrator privileges:
+仓库包含官方签名的 Wintun DLL，来源和校验信息见 [Wintun 运行库说明](third_party/wintun/README.md)。手工启动客户端示例：
 
 ```powershell
 go run ./cmd/client `
@@ -319,19 +216,30 @@ go run ./cmd/client `
   -wintun-dll .\third_party\wintun\wintun.dll
 ```
 
-The coordinator assigns an address from `10.231.0.0/16` by default. Override
-the pool with `coordinator -ip-pool 10.90.0.0/16`. The client installs only the
-virtual subnet route and never changes the default gateway. It also calculates
-an MTU that keeps direct and double-wrapped relay datagrams within a
-conservative 1200-byte UDP payload budget.
+客户端只安装虚拟子网路由，不修改系统默认网关。MTU 会按直连和双层中继的开销自动设置，确保数据包适合保守的 1200 字节 UDP 载荷预算。
 
-## Verification
+## 安全边界
+
+- Wintun 普通单播 IP 包由 WireGuard 端到端加密和认证。
+- 打洞、诊断、广播和组播使用房间绑定的 AES-256-GCM 通道，并拒绝重放包和被修改的密文。
+- Relay 可以看到房间、源节点、目标节点、包大小和时间，但不能读取 IP 包或诊断消息正文。
+- 注册时会把 X25519 设备公钥固定到账户；客户端私钥不会离开本机。
+- 房间票据绑定用户、设备、房间和成员授权版本，并由 Coordinator 与 Relay 持续复查。
+- 成员被移除或主动退出后，旧成员版本立即失效；聊天密钥周期同步轮换。
+- 聊天正文使用每条消息独立的内容密钥，分别为当前成员封装；Coordinator 只保存密文和路由元数据。
+- 文件字节只通过虚拟局域网传输；Coordinator 不保存文件内容和本机路径。
+- 公开部署必须使用 HTTPS，并保护管理令牌、票据签名密钥和内部服务令牌。
+
+目前尚未实现用户可验证的好友密钥指纹或签名邀请，因此恶意 Coordinator 仍可能替换对端公布的设备公钥。这是正式公开运营前必须继续加固的边界。
+
+## 测试与验证
 
 ```powershell
 go test ./...
 go vet ./...
 go build ./cmd/...
 node --check .\cmd\desktop\web\app.js
+
 Push-Location .\cmd\wails-desktop
 go test ./...
 go vet ./...
@@ -341,17 +249,44 @@ Pop-Location
 Pop-Location
 ```
 
-## Next milestone
+## 仓库结构
 
-1. Pin peer identities through signed invitations or verified fingerprints.
-2. Validate encrypted restart recovery and large-file direct/relay switching
-   across two real Windows networks, including sleep and network changes.
-3. Add server-wide/room-level relay quotas and multi-instance shared accounting
-   if deployment measurements show the per-node limiter is insufficient.
-4. Complete the Wails migration of encrypted voice controls and all secondary
-   member-management actions, then remove the compatibility web UI only after
-   equivalent end-to-end tests pass.
-5. Install the Go network core as a Windows service so routine UI launches do not
-   require UAC, and add signed installers plus automatic updates.
-6. Add native Linux TUN support and cross-platform route configuration.
-7. Add broadcast rate limits, path-MTU discovery, and packet-flow metrics.
+```text
+virtual-lan/
+├─ cmd/
+│  ├─ client/             网络核心客户端
+│  ├─ desktop/            Go 本地桌面服务与兼容 Web UI
+│  ├─ wails-desktop/      Wails + Vue Windows 桌面应用
+│  ├─ network-service/    Windows 后台网络服务
+│  ├─ coordinator/        账号、房间和网络协调服务
+│  ├─ stun-server/        STUN Binding 服务
+│  └─ relay-server/       UDP/WSS 中继服务
+├─ control/
+│  ├─ protocol/           协调协议数据模型
+│  ├─ server/             网络在线状态与 HTTP API
+│  └─ social/             用户、好友、房间和聊天持久化
+├─ transport/
+│  ├─ candidates/         本机和公网候选收集
+│  ├─ packet/             发现与中继数据包封装
+│  ├─ pathmanager/        直连路径验证和过期管理
+│  └─ stun/               STUN 编解码
+├─ client/
+│  ├─ device/             X25519 设备身份
+│  ├─ filetransfer/       文件传输与断点恢复
+│  ├─ routing/            虚拟 IPv4 路由和反欺骗
+│  └─ tun/                Windows Wintun
+├─ internal/networkservice/ Windows 服务网络进程管理
+└─ tunnel/
+   ├─ wireguard/          wireguard-go、TUN 和自定义 Bind
+   ├─ secure/             加密功能消息通道
+   └─ memory/             确定性测试适配器
+```
+
+## 后续计划
+
+1. 将房间级网络升级为登录后自动加入的全局设备网络，并引入稳定设备 IP 和房间 ACL。
+2. 增加 P2P 优先聊天数据面，同时保留加密存储转发作为离线兜底。
+3. 完成 MSI 安装器、代码签名和自动更新。
+4. 在两台不同 NAT 的真实 Windows 设备上持续验证游戏、文件和语音长时间运行。
+5. 增加用户可验证的设备指纹或签名邀请。
+6. 支持 Linux TUN 和跨平台路由配置。
