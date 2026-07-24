@@ -31,6 +31,7 @@ var (
 	ErrDeviceRegistered       = errors.New("device is already registered")
 	ErrUserNotFound           = errors.New("user not found")
 	ErrRequestNotFound        = errors.New("friend request not found")
+	ErrFriendNotFound         = errors.New("friendship not found")
 	ErrAlreadyFriends         = errors.New("users are already friends")
 	ErrRequestExists          = errors.New("friend request already exists")
 	ErrRoomNotFound           = errors.New("room not found")
@@ -664,6 +665,36 @@ func (s *Store) AcceptFriend(actorID, requestID string) error {
 	return s.saveLocked()
 }
 
+// RemoveFriend deletes an accepted friendship for both users. Shared room
+// membership is deliberately preserved; room access is managed separately.
+func (s *Store) RemoveFriend(actorID, targetID string) error {
+	if actorID == "" || targetID == "" || actorID == targetID {
+		return ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	first, second := orderedPair(actorID, targetID)
+	key := pairKey(first, second)
+	if _, exists := s.state.Friendships[key]; !exists {
+		return ErrFriendNotFound
+	}
+	delete(s.state.Friendships, key)
+	return s.saveLocked()
+}
+
+// DeleteFriendRequest lets the sender cancel or the recipient reject a
+// pending request without exposing either user's other requests.
+func (s *Store) DeleteFriendRequest(actorID, requestID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	request := s.state.Requests[requestID]
+	if request == nil || (request.FromID != actorID && request.ToID != actorID) {
+		return ErrRequestNotFound
+	}
+	delete(s.state.Requests, requestID)
+	return s.saveLocked()
+}
+
 func (s *Store) CreateRoom(actorID, name string) (RoomView, error) {
 	name = strings.TrimSpace(name)
 	if len(name) < 1 || len(name) > 40 {
@@ -744,6 +775,40 @@ func (s *Store) InviteFriend(actorID, roomID, targetID string) (RoomView, error)
 		return RoomView{}, err
 	}
 	return s.roomViewLocked(room, now), nil
+}
+
+// LeaveOrDeleteRoom removes a member from a room. The owner deleting the room
+// revokes every membership and invite; regular members only revoke their own
+// access. The returned value is true when the whole room was deleted.
+func (s *Store) LeaveOrDeleteRoom(actorID, roomID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	room := s.state.Rooms[roomID]
+	if room == nil {
+		return false, ErrRoomNotFound
+	}
+	if _, exists := room.Members[actorID]; !exists {
+		return false, ErrRoomAccessDenied
+	}
+	if room.OwnerID == actorID {
+		delete(s.state.Invites, room.InviteCode)
+		delete(s.state.Rooms, roomID)
+		for transferID, transfer := range s.state.FileTransfers {
+			if transfer.RoomID == roomID {
+				delete(s.state.FileTransfers, transferID)
+			}
+		}
+		return true, s.saveLocked()
+	}
+	delete(room.Members, actorID)
+	delete(room.ReadSequences, actorID)
+	for transferID, transfer := range s.state.FileTransfers {
+		if transfer.RoomID == roomID && (transfer.SenderID == actorID || transfer.RecipientID == actorID) {
+			delete(s.state.FileTransfers, transferID)
+		}
+	}
+	s.rotateChatKeyLocked(room)
+	return false, s.saveLocked()
 }
 
 func (s *Store) Snapshot(actorID string) (Snapshot, error) {

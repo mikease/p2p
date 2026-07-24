@@ -95,6 +95,8 @@ export interface ChatMessage {
   sequence: number
   created_at: string
   decryption_failed?: boolean
+  pending?: boolean
+  failed?: boolean
 }
 
 export interface ChatHistory {

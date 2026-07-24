@@ -7,6 +7,8 @@ export function Invite(arg1:string):Promise<string>;
 
 export function Join(arg1:string):Promise<string>;
 
+export function Leave(arg1:string):Promise<string>;
+
 export function MarkRead(arg1:string):Promise<string>;
 
 export function Messages(arg1:string,arg2:number):Promise<string>;

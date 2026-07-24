@@ -623,6 +623,11 @@ select { cursor: pointer; }
 .friend-grid article small { display: flex; align-items: center; gap: 5px; }
 .friend-grid article small i { width: 6px; height: 6px; border-radius: 50%; background: var(--success); }
 .friend-grid.offline article { opacity: 0.5; }
+.request-groups, .friends-groups { display: grid; gap: 12px; }
+.request-groups > h3, .friends-groups > h3 { margin: 8px 0 0; color: var(--muted); font-size: 10px; }
+.friend-actions { display: flex; align-items: center; gap: 6px; }
+.icon-danger { width: 31px; height: 31px; display: grid; place-items: center; flex: 0 0 auto; border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--line)); border-radius: 8px; color: var(--danger); background: var(--danger-soft); cursor: pointer; }
+.icon-danger:hover { border-color: var(--danger); }
 
 .chat-page { padding: 0; height: 100%; }
 .chat-shell { height: 100%; display: grid; grid-template-columns: 205px minmax(0, 1fr) 195px; }
@@ -650,6 +655,10 @@ select { cursor: pointer; }
 .messages article small { color: var(--muted); font-size: 9px; }
 .messages article p { margin: 5px 0 0; padding: 10px 12px; border-radius: 4px 11px 11px 11px; background: var(--surface-3); font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
 .messages article.mine p { border-radius: 11px 4px 11px 11px; color: #052829; background: var(--primary); }
+.messages article.pending { opacity: 0.68; }
+.messages article.failed small { color: var(--danger); }
+.messages article.failed p { border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent); }
+.retry-message { border: 0; padding: 0; color: var(--danger); background: transparent; font-size: 9px; font-weight: 800; cursor: pointer; }
 .message-composer { min-height: 83px; display: flex; align-items: center; gap: 9px; padding: 12px 18px; border-top: 1px solid var(--line); background: var(--surface); }
 .message-composer textarea { flex: 1; }
 .send-button { width: 51px; height: 51px; display: grid; place-items: center; border: 0; border-radius: 10px; background: var(--primary); color: #052829; cursor: pointer; }

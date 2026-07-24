@@ -51,6 +51,37 @@ func TestSocialAPIRegistrationAndAuthenticatedSnapshot(t *testing.T) {
 	}
 }
 
+func TestSocialAPIRemovesFriendAndRoomMembership(t *testing.T) {
+	store, _ := NewStore("")
+	alice, _ := store.Register(registerRequest("alice_api_remove", "Alice", "device-alice-api-remove", 106))
+	bob, _ := store.Register(registerRequest("bob_api_remove", "Bob", "device-bob-api-remove", 107))
+	aliceID, _ := store.Authenticate(alice.Token)
+	bobID, _ := store.Authenticate(bob.Token)
+	friendRequest, _ := store.RequestFriend(aliceID, "bob_api_remove")
+	_ = store.AcceptFriend(bobID, friendRequest.ID)
+	room, _ := store.CreateRoom(aliceID, "API Remove Room")
+	_, _ = store.JoinRoom(bobID, room.InviteCode)
+	api := &API{Store: store}
+	mux := http.NewServeMux()
+	api.Register(mux)
+
+	request := httptest.NewRequest(http.MethodDelete, "/v1/social/friends/"+bobID, nil)
+	request.Header.Set("Authorization", "Bearer "+alice.Token)
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("remove friend status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+
+	request = httptest.NewRequest(http.MethodDelete, "/v1/social/rooms/"+room.ID, nil)
+	request.Header.Set("Authorization", "Bearer "+bob.Token)
+	recorder = httptest.NewRecorder()
+	mux.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"left":true`) {
+		t.Fatalf("leave room status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+}
+
 func TestSocialAPIRelaysEncryptedVoiceSignalWithoutPersistence(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "social.json")
 	store, err := NewStore(statePath)

@@ -34,10 +34,13 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/social/users", a.auth(a.searchUsers))
 	mux.HandleFunc("POST /v1/social/friend-requests", a.auth(a.requestFriend))
 	mux.HandleFunc("POST /v1/social/friend-requests/{requestID}/accept", a.auth(a.acceptFriend))
+	mux.HandleFunc("DELETE /v1/social/friend-requests/{requestID}", a.auth(a.deleteFriendRequest))
+	mux.HandleFunc("DELETE /v1/social/friends/{userID}", a.auth(a.removeFriend))
 	mux.HandleFunc("POST /v1/social/rooms", a.auth(a.createRoom))
 	mux.HandleFunc("POST /v1/social/rooms/join", a.auth(a.joinRoom))
 	mux.HandleFunc("POST /v1/social/rooms/{roomID}/invite", a.auth(a.inviteFriend))
 	mux.HandleFunc("DELETE /v1/social/rooms/{roomID}/members/{userID}", a.auth(a.removeRoomMember))
+	mux.HandleFunc("DELETE /v1/social/rooms/{roomID}", a.auth(a.leaveOrDeleteRoom))
 	mux.HandleFunc("POST /v1/social/rooms/{roomID}/ticket", a.auth(a.issueRoomTicket))
 	mux.HandleFunc("GET /v1/social/rooms/{roomID}/messages", a.auth(a.listRoomMessages))
 	mux.HandleFunc("POST /v1/social/rooms/{roomID}/messages", a.auth(a.sendRoomMessage))
@@ -133,6 +136,23 @@ func (a *API) acceptFriend(w http.ResponseWriter, r *http.Request, actorID strin
 	writeJSON(w, http.StatusOK, map[string]bool{"accepted": true})
 }
 
+func (a *API) deleteFriendRequest(w http.ResponseWriter, r *http.Request, actorID string) {
+	if err := a.Store.DeleteFriendRequest(actorID, r.PathValue("requestID")); err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"removed": true})
+}
+
+func (a *API) removeFriend(w http.ResponseWriter, r *http.Request, actorID string) {
+	if err := a.Store.RemoveFriend(actorID, r.PathValue("userID")); err != nil {
+		writeError(w, err)
+		return
+	}
+	a.recordAudit(audit.Event{Action: "friend_remove", Outcome: "success", ActorID: actorID, TargetID: r.PathValue("userID"), Remote: r.RemoteAddr})
+	writeJSON(w, http.StatusOK, map[string]bool{"removed": true})
+}
+
 func (a *API) createRoom(w http.ResponseWriter, r *http.Request, actorID string) {
 	var request struct {
 		Name string `json:"name"`
@@ -186,6 +206,22 @@ func (a *API) removeRoomMember(w http.ResponseWriter, r *http.Request, actorID s
 	}
 	a.recordAudit(audit.Event{Action: "room_remove_member", Outcome: "success", ActorID: actorID, TargetID: r.PathValue("userID"), RoomID: r.PathValue("roomID"), Remote: r.RemoteAddr})
 	writeJSON(w, http.StatusOK, map[string]bool{"removed": true})
+}
+
+func (a *API) leaveOrDeleteRoom(w http.ResponseWriter, r *http.Request, actorID string) {
+	roomID := r.PathValue("roomID")
+	deleted, err := a.Store.LeaveOrDeleteRoom(actorID, roomID)
+	if err != nil {
+		a.recordAudit(audit.Event{Action: "room_leave_or_delete", Outcome: "failed", ActorID: actorID, RoomID: roomID, Remote: r.RemoteAddr, Detail: err.Error()})
+		writeError(w, err)
+		return
+	}
+	action := "room_leave"
+	if deleted {
+		action = "room_delete"
+	}
+	a.recordAudit(audit.Event{Action: action, Outcome: "success", ActorID: actorID, RoomID: roomID, Remote: r.RemoteAddr})
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": deleted, "left": !deleted})
 }
 
 func (a *API) issueRoomTicket(w http.ResponseWriter, r *http.Request, actorID string) {
@@ -464,7 +500,7 @@ func writeError(w http.ResponseWriter, err error) {
 		status = http.StatusUnauthorized
 	case errors.Is(err, ErrInvalidInput):
 		status = http.StatusBadRequest
-	case errors.Is(err, ErrUserNotFound), errors.Is(err, ErrRequestNotFound), errors.Is(err, ErrRoomNotFound), errors.Is(err, ErrRoomMemberMissing), errors.Is(err, ErrFileTransferMissing):
+	case errors.Is(err, ErrUserNotFound), errors.Is(err, ErrRequestNotFound), errors.Is(err, ErrFriendNotFound), errors.Is(err, ErrRoomNotFound), errors.Is(err, ErrRoomMemberMissing), errors.Is(err, ErrFileTransferMissing):
 		status = http.StatusNotFound
 	case errors.Is(err, ErrRoomAccessDenied), errors.Is(err, ErrAccountDisabled):
 		status = http.StatusForbidden

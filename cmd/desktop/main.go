@@ -256,10 +256,13 @@ func (d *Desktop) registerAPI(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/users", d.searchUsers)
 	mux.HandleFunc("POST /api/friends/request", d.friendRequest)
 	mux.HandleFunc("POST /api/friends/accept", d.friendAccept)
+	mux.HandleFunc("POST /api/friends/request/remove", d.friendRequestRemove)
+	mux.HandleFunc("POST /api/friends/remove", d.friendRemove)
 	mux.HandleFunc("POST /api/rooms", d.createRoom)
 	mux.HandleFunc("POST /api/rooms/join", d.joinRoom)
 	mux.HandleFunc("POST /api/rooms/invite", d.inviteFriend)
 	mux.HandleFunc("POST /api/rooms/remove-member", d.removeRoomMember)
+	mux.HandleFunc("POST /api/rooms/leave", d.leaveOrDeleteRoom)
 	mux.HandleFunc("GET /api/rooms/messages", d.listRoomMessages)
 	mux.HandleFunc("POST /api/rooms/message", d.sendRoomMessage)
 	mux.HandleFunc("POST /api/rooms/read", d.markRoomRead)
@@ -572,6 +575,26 @@ func (d *Desktop) friendAccept(w http.ResponseWriter, r *http.Request) {
 	d.proxyJSON(w, r, http.MethodPost, "/v1/social/friend-requests/"+url.PathEscape(request.RequestID)+"/accept", map[string]any{})
 }
 
+func (d *Desktop) friendRequestRemove(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		RequestID string `json:"request_id"`
+	}
+	if !decodeLocalJSON(w, r, &request) || request.RequestID == "" {
+		return
+	}
+	d.proxyJSON(w, r, http.MethodDelete, "/v1/social/friend-requests/"+url.PathEscape(request.RequestID), nil)
+}
+
+func (d *Desktop) friendRemove(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		UserID string `json:"user_id"`
+	}
+	if !decodeLocalJSON(w, r, &request) || request.UserID == "" {
+		return
+	}
+	d.proxyJSON(w, r, http.MethodDelete, "/v1/social/friends/"+url.PathEscape(request.UserID), nil)
+}
+
 func (d *Desktop) createRoom(w http.ResponseWriter, r *http.Request) {
 	d.proxyAction(w, r, http.MethodPost, "/v1/social/rooms")
 }
@@ -600,6 +623,27 @@ func (d *Desktop) removeRoomMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.proxyJSON(w, r, http.MethodDelete, "/v1/social/rooms/"+url.PathEscape(request.RoomID)+"/members/"+url.PathEscape(request.UserID), nil)
+}
+
+func (d *Desktop) leaveOrDeleteRoom(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		RoomID string `json:"room_id"`
+	}
+	if !decodeLocalJSON(w, r, &request) || request.RoomID == "" {
+		return
+	}
+	var result map[string]bool
+	if err := d.socialJSON(r.Context(), http.MethodDelete, "/v1/social/rooms/"+url.PathEscape(request.RoomID), nil, &result); err != nil {
+		writeLocalError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	d.mu.Lock()
+	connected := d.network.RoomID == request.RoomID && d.network.Status != "stopped"
+	d.mu.Unlock()
+	if connected {
+		d.stopNetwork()
+	}
+	writeLocalJSON(w, http.StatusOK, result)
 }
 
 func (d *Desktop) listRoomMessages(w http.ResponseWriter, r *http.Request) {

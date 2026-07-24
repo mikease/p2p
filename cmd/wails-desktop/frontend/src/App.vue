@@ -188,7 +188,12 @@ async function searchFriends() {
   if (!friendQuery.value.trim()) { friendResults.value = []; return }
   try {
     const result = await backend.searchFriends(friendQuery.value.trim())
-    friendResults.value = (result.users || []).filter((user: UserView) => user.id !== snapshot.value?.me.id)
+    const unavailable = new Set([
+      ...(snapshot.value?.friends || []).map(user => user.id),
+      ...(snapshot.value?.incoming || []).map(request => request.user.id),
+      ...(snapshot.value?.outgoing || []).map(request => request.user.id),
+    ])
+    friendResults.value = (result.users || []).filter((user: UserView) => user.id !== snapshot.value?.me.id && !unavailable.has(user.id))
   } catch (error) { notify(errorText(error), true) }
 }
 
@@ -207,6 +212,19 @@ async function acceptFriend(id: string) {
   catch (error) { notify(errorText(error), true) }
 }
 
+async function removeFriend(friend: UserView) {
+  if (!window.confirm(`确定删除好友“${friend.display_name}”吗？\n\n你们共同加入的房间不会被自动退出。`)) return
+  try { await backend.removeFriend(friend.id); await refresh(); notify('好友已删除') }
+  catch (error) { notify(errorText(error), true) }
+}
+
+async function removeFriendRequest(id: string, incoming: boolean) {
+  const action = incoming ? '拒绝' : '取消'
+  if (!window.confirm(`确定${action}这条好友申请吗？`)) return
+  try { await backend.removeFriendRequest(id); await refresh(); notify(incoming ? '已拒绝好友申请' : '已取消好友申请') }
+  catch (error) { notify(errorText(error), true) }
+}
+
 async function inviteFriend(userId: string) {
   if (!selectedRoom.value) return
   try {
@@ -221,6 +239,26 @@ async function removeMember(userId: string) {
   if (!selectedRoom.value || !window.confirm('确定将这位成员移出房间？其当前联机权限会立即失效。')) return
   try { await backend.removeMember(selectedRoom.value.id, userId); await refresh(); notify('成员已移出房间') }
   catch (error) { notify(errorText(error), true) }
+}
+
+async function leaveRoom() {
+  if (!selectedRoom.value) return
+  const deleting = isOwner.value
+  const prompt = deleting
+    ? `确定删除房间“${selectedRoom.value.name}”吗？\n\n所有成员会失去房间访问权限，历史消息也无法再从服务器读取。`
+    : `确定退出房间“${selectedRoom.value.name}”吗？\n\n退出后需要新的邀请码才能再次加入。`
+  if (!window.confirm(prompt)) return
+  busy.value = true
+  try {
+    const roomID = selectedRoom.value.id
+    if (voice.active.value) await voice.hangup()
+    await backend.leaveRoom(roomID)
+    selectedRoomId.value = ''
+    localStorage.removeItem('selectedRoomId')
+    messages.value = []
+    await refresh(false)
+    notify(deleting ? '房间已删除' : '已退出房间')
+  } catch (error) { notify(errorText(error), true) } finally { busy.value = false }
 }
 
 async function toggleTunnel() {
@@ -248,7 +286,9 @@ async function loadMessages() {
   try {
     const history = await backend.messages(roomID)
     if (request !== messageSequence || selectedRoom.value?.id !== roomID) return
-    messages.value = history.messages || []
+    const remote = history.messages || []
+    const local = messages.value.filter(message => message.room_id === roomID && (message.pending || message.failed) && !remote.some(item => item.client_id === message.client_id))
+    messages.value = [...remote, ...local]
     if (history.latest_sequence) await backend.markRead(roomID, history.latest_sequence)
   } catch (error) { serviceError.value = errorText(error) }
 }
@@ -257,8 +297,32 @@ async function sendChat() {
   const text = chatText.value.trim()
   if (!selectedRoom.value || !text) return
   chatText.value = ''
-  try { await backend.sendMessage(selectedRoom.value.id, text); await loadMessages() }
-  catch (error) { chatText.value = text; notify(errorText(error), true) }
+  await sendChatText(text, crypto.randomUUID())
+}
+
+async function sendChatText(text: string, clientID: string) {
+  if (!selectedRoom.value || !snapshot.value?.me) return
+  const roomID = selectedRoom.value.id
+  const optimistic: ChatMessage = {
+    id: `pending-${clientID}`, room_id: roomID, sender: snapshot.value.me, client_id: clientID,
+    text, sequence: (messages.value[messages.value.length - 1]?.sequence || 0) + 1, created_at: new Date().toISOString(), pending: true,
+  }
+  const existing = messages.value.findIndex(message => message.client_id === clientID)
+  if (existing >= 0) messages.value.splice(existing, 1, optimistic)
+  else messages.value.push(optimistic)
+  try {
+    await backend.sendMessage(roomID, text, clientID)
+    if (selectedRoom.value?.id === roomID) await loadMessages()
+  } catch (error) {
+    const failed = messages.value.find(message => message.client_id === clientID)
+    if (failed) { failed.pending = false; failed.failed = true }
+    notify(`消息发送失败：${errorText(error)}`, true)
+  }
+}
+
+async function retryMessage(message: ChatMessage) {
+  if (!message.failed) return
+  await sendChatText(message.text, message.client_id)
 }
 
 async function loadFiles() {
@@ -536,7 +600,7 @@ onBeforeUnmount(() => {
         <section v-else-if="activePage === 'room'" class="page room-page">
           <div v-if="!selectedRoom" class="full-empty"><span><AppIcon name="room" :size="38" /></span><h1>还没有房间</h1><p>创建房间，或者使用好友发来的 8 位邀请码加入。</p><div><button class="button primary" @click="showCreate = true">创建房间</button><button class="button secondary" @click="showJoin = true">加入房间</button></div></div>
           <template v-else>
-            <header class="room-header"><div><span class="eyebrow">活动房间</span><h1>{{ selectedRoom.name }}</h1><p><AppIcon name="lock" :size="14" /> 加密虚拟局域网 · {{ selectedRoom.members.length }} 位成员</p></div><div><button v-if="isOwner" class="button secondary" @click="showInvite = true"><AppIcon name="users" :size="17" /> 邀请好友</button><button class="button primary" :class="{ danger: selectedRoomConnected }" :disabled="busy" @click="toggleTunnel">{{ selectedRoomConnected ? '断开连接' : network?.status === 'starting' ? '正在连接…' : '连接房间' }}</button></div></header>
+            <header class="room-header"><div><span class="eyebrow">活动房间</span><h1>{{ selectedRoom.name }}</h1><p><AppIcon name="lock" :size="14" /> 加密虚拟局域网 · {{ selectedRoom.members.length }} 位成员</p></div><div><button v-if="isOwner" class="button secondary" @click="showInvite = true"><AppIcon name="users" :size="17" /> 邀请好友</button><button class="button secondary danger" :disabled="busy" @click="leaveRoom"><AppIcon name="trash" :size="16" /> {{ isOwner ? '删除房间' : '退出房间' }}</button><button class="button primary" :class="{ danger: selectedRoomConnected }" :disabled="busy" @click="toggleTunnel">{{ selectedRoomConnected ? '断开连接' : network?.status === 'starting' ? '正在连接…' : '连接房间' }}</button></div></header>
             <div class="ready-banner" :class="{ ready: selectedRoomConnected, error: network?.status === 'error' }"><AppIcon :name="network?.status === 'error' ? 'alert' : selectedRoomConnected ? 'check' : 'activity'" :size="20" /><span><strong>{{ selectedRoomConnected ? '网络已就绪，可以开始游戏' : network?.status === 'starting' ? '正在启动虚拟网卡并寻找好友路径' : network?.status === 'error' ? '连接出现异常，请查看诊断日志' : '点击“连接房间”建立虚拟局域网' }}</strong><small>{{ selectedRoomConnected ? `${network?.direct_peers || 0} 条 P2P 直连路径 · 中继${network?.relay_available ? '已确认' : '未确认'}` : '网络细节由程序自动处理' }}</small></span><button class="invite-code" aria-label="复制房间邀请码" @click="copyInvite"><small>房间邀请码</small><strong>{{ selectedRoom.invite_code }}</strong><AppIcon name="copy" :size="16" /></button></div>
             <div class="room-layout">
               <section class="room-members panel"><header><div><h2>房间成员</h2><span>{{ selectedRoom.members.filter(member => member.user.online).length }} 人在线</span></div><small>虚拟 IP 与连接路径</small></header><div class="member-list"><article v-for="member in selectedRoom.members" :key="member.user.id"><b>{{ initials(member.user.display_name) }}</b><span><strong>{{ member.user.display_name }} <em v-if="member.user.id === snapshot?.me.id">你</em><em v-if="member.role === 'owner'" class="owner">房主</em></strong><small>@{{ member.user.username }}</small></span><div class="member-network"><i :class="memberPath(member).tone"></i><strong>{{ memberPath(member).label }}</strong><small>{{ memberPath(member).ip }}</small></div><div class="member-actions"><button v-if="member.user.id !== snapshot?.me.id && member.user.online && selectedRoomConnected" title="发起语音" @click="voice.startCall(member.user)"><AppIcon name="mic" :size="17" /></button><button v-if="isOwner && member.user.id !== snapshot?.me.id" class="remove" title="移出房间" @click="removeMember(member.user.id)"><AppIcon name="trash" :size="16" /></button></div></article></div></section>
@@ -551,14 +615,14 @@ onBeforeUnmount(() => {
 
         <section v-else-if="activePage === 'friends'" class="page friends-page">
           <header class="page-header"><div><span class="page-icon"><AppIcon name="users" :size="24" /></span><div><h1>好友列表</h1><p>查找好友，查看在线状态并邀请加入当前房间。</p></div></div><form class="friend-search" @submit.prevent="searchFriends"><AppIcon name="search" :size="18" /><input v-model="friendQuery" placeholder="按用户名搜索好友"><button>搜索</button></form></header>
-          <div class="tabs"><button :class="{ active: friendTab === 'all' }" @click="friendTab = 'all'">全部好友</button><button :class="{ active: friendTab === 'pending' }" @click="friendTab = 'pending'">待处理请求 <em v-if="snapshot?.incoming.length">{{ snapshot.incoming.length }}</em></button></div>
+          <div class="tabs"><button :class="{ active: friendTab === 'all' }" @click="friendTab = 'all'">全部好友</button><button :class="{ active: friendTab === 'pending' }" @click="friendTab = 'pending'">好友申请 <em v-if="(snapshot?.incoming.length || 0) + (snapshot?.outgoing.length || 0)">{{ (snapshot?.incoming.length || 0) + (snapshot?.outgoing.length || 0) }}</em></button></div>
           <div v-if="friendResults.length" class="search-results panel"><header><h3>搜索结果</h3><button class="text-link" @click="friendResults = []">清除</button></header><div><article v-for="user in friendResults" :key="user.id"><b>{{ initials(user.display_name) }}</b><span><strong>{{ user.display_name }}</strong><small>@{{ user.username }}</small></span><button class="button outline" @click="requestFriend(user.username)">添加好友</button></article></div></div>
           <template v-if="friendTab === 'pending'">
-            <div v-if="snapshot?.incoming.length" class="friend-grid"><article v-for="request in snapshot.incoming" :key="request.id"><b>{{ initials(request.user.display_name) }}</b><span><strong>{{ request.user.display_name }}</strong><small>@{{ request.user.username }} · 请求添加你为好友</small></span><button class="button primary" @click="acceptFriend(request.id)">接受</button></article></div>
-            <div v-else class="full-empty compact"><span><AppIcon name="check" :size="34" /></span><h1>没有待处理请求</h1><p>新的好友申请会显示在这里。</p></div>
+            <div v-if="snapshot?.incoming.length || snapshot?.outgoing.length" class="request-groups"><h3 v-if="snapshot?.incoming.length">收到的申请 — {{ snapshot.incoming.length }}</h3><div v-if="snapshot?.incoming.length" class="friend-grid"><article v-for="request in snapshot.incoming" :key="request.id"><b>{{ initials(request.user.display_name) }}</b><span><strong>{{ request.user.display_name }}</strong><small>@{{ request.user.username }} · 请求添加你为好友</small></span><div class="friend-actions"><button class="button primary" @click="acceptFriend(request.id)">接受</button><button class="button secondary danger" @click="removeFriendRequest(request.id, true)">拒绝</button></div></article></div><h3 v-if="snapshot?.outgoing.length">已发送 — {{ snapshot.outgoing.length }}</h3><div v-if="snapshot?.outgoing.length" class="friend-grid"><article v-for="request in snapshot.outgoing" :key="request.id"><b>{{ initials(request.user.display_name) }}</b><span><strong>{{ request.user.display_name }}</strong><small>@{{ request.user.username }} · 等待对方接受</small></span><button class="button secondary danger" @click="removeFriendRequest(request.id, false)">取消申请</button></article></div></div>
+            <div v-else class="full-empty compact"><span><AppIcon name="check" :size="34" /></span><h1>没有好友申请</h1><p>收到和发出的申请会显示在这里。</p></div>
           </template>
           <template v-else>
-            <div v-if="snapshot?.friends.length" class="friends-groups"><h3>在线 — {{ onlineFriends.length }}</h3><div class="friend-grid"><article v-for="friend in onlineFriends" :key="friend.id"><b>{{ initials(friend.display_name) }}</b><span><strong>{{ friend.display_name }}</strong><small><i></i> 在线</small></span><button v-if="isOwner && inviteCandidates.some(item => item.id === friend.id)" class="button outline" @click="inviteFriend(friend.id)">邀请</button></article></div><h3>离线 — {{ (snapshot?.friends.length || 0) - onlineFriends.length }}</h3><div class="friend-grid offline"><article v-for="friend in snapshot?.friends.filter(item => !item.online)" :key="friend.id"><b>{{ initials(friend.display_name) }}</b><span><strong>{{ friend.display_name }}</strong><small>@{{ friend.username }}</small></span></article></div></div>
+            <div v-if="snapshot?.friends.length" class="friends-groups"><h3>在线 — {{ onlineFriends.length }}</h3><div class="friend-grid"><article v-for="friend in onlineFriends" :key="friend.id"><b>{{ initials(friend.display_name) }}</b><span><strong>{{ friend.display_name }}</strong><small><i></i> 在线</small></span><div class="friend-actions"><button v-if="isOwner && inviteCandidates.some(item => item.id === friend.id)" class="button outline" @click="inviteFriend(friend.id)">邀请</button><button class="icon-danger" title="删除好友" aria-label="删除好友" @click="removeFriend(friend)"><AppIcon name="trash" :size="15" /></button></div></article></div><h3>离线 — {{ (snapshot?.friends.length || 0) - onlineFriends.length }}</h3><div class="friend-grid offline"><article v-for="friend in snapshot?.friends.filter(item => !item.online)" :key="friend.id"><b>{{ initials(friend.display_name) }}</b><span><strong>{{ friend.display_name }}</strong><small>@{{ friend.username }}</small></span><button class="icon-danger" title="删除好友" aria-label="删除好友" @click="removeFriend(friend)"><AppIcon name="trash" :size="15" /></button></article></div></div>
             <div v-else class="full-empty compact"><span><AppIcon name="users" :size="36" /></span><h1>还没有好友</h1><p>在右上角输入用户名，找到朋友一起联机。</p></div>
           </template>
         </section>
@@ -567,7 +631,7 @@ onBeforeUnmount(() => {
           <div v-if="!selectedRoom" class="full-empty"><span><AppIcon name="chat" :size="38" /></span><h1>选择房间后开始聊天</h1><p>房间消息会在发送前完成端到端加密。</p></div>
           <div v-else class="chat-shell">
             <aside class="chat-rooms"><header>房间会话</header><button v-for="room in rooms" :key="room.id" :class="{ active: room.id === selectedRoom.id }" @click="chooseRoom(room.id)"><b><AppIcon name="activity" :size="18" /></b><span><strong>{{ room.name }}</strong><small>{{ room.unread_count ? `${room.unread_count} 条未读` : `${room.members.length} 位成员` }}</small></span></button></aside>
-            <section class="conversation"><header><div><h2>{{ selectedRoom.name }}</h2><p><AppIcon name="lock" :size="13" /> 消息端到端加密</p></div><button v-if="isOwner" class="button secondary" @click="showInvite = true"><AppIcon name="users" :size="16" /> 邀请</button></header><div class="messages" aria-live="polite"><div v-if="!messages.length" class="small-empty">还没有消息，打个招呼吧。</div><article v-for="message in messages" :key="message.id" :class="{ mine: message.sender.id === snapshot?.me.id }"><b>{{ initials(message.sender.display_name) }}</b><div><span><strong>{{ message.sender.display_name }}</strong><small>{{ formatTime(message.created_at) }}</small></span><p>{{ message.decryption_failed ? '此消息无法在本机解密' : message.text }}</p></div></article></div><form class="message-composer" @submit.prevent="sendChat"><textarea v-model="chatText" maxlength="2000" placeholder="输入消息…（Shift+Enter 换行）" aria-label="聊天消息" @keydown.enter.exact.prevent="sendChat"></textarea><button class="send-button" aria-label="发送消息" :disabled="!chatText.trim()"><AppIcon name="send" :size="20" /></button></form></section>
+            <section class="conversation"><header><div><h2>{{ selectedRoom.name }}</h2><p><AppIcon name="lock" :size="13" /> 消息端到端加密 · 断线后自动同步</p></div><button v-if="isOwner" class="button secondary" @click="showInvite = true"><AppIcon name="users" :size="16" /> 邀请</button></header><div class="messages" aria-live="polite"><div v-if="!messages.length" class="small-empty">还没有消息，打个招呼吧。</div><article v-for="message in messages" :key="message.id" :class="{ mine: message.sender.id === snapshot?.me.id, pending: message.pending, failed: message.failed }"><b>{{ initials(message.sender.display_name) }}</b><div><span><strong>{{ message.sender.display_name }}</strong><small>{{ message.pending ? '发送中…' : message.failed ? '发送失败' : formatTime(message.created_at) }}</small><button v-if="message.failed" class="retry-message" @click="retryMessage(message)">重试</button></span><p>{{ message.decryption_failed ? '此消息无法在本机解密' : message.text }}</p></div></article></div><form class="message-composer" @submit.prevent="sendChat"><textarea v-model="chatText" maxlength="2000" placeholder="输入消息…（Shift+Enter 换行）" aria-label="聊天消息" @keydown.enter.exact.prevent="sendChat"></textarea><button class="send-button" aria-label="发送消息" :disabled="!chatText.trim()"><AppIcon name="send" :size="20" /></button></form></section>
             <aside class="chat-members"><header>房间成员 — {{ selectedRoom.members.length }}</header><div><article v-for="member in selectedRoom.members" :key="member.user.id"><b>{{ initials(member.user.display_name) }}</b><span><strong>{{ member.user.display_name }}</strong><small>{{ memberPath(member).ip }}</small></span><i :class="{ online: member.user.online }"></i></article></div><section><strong>连接质量</strong><span>{{ selectedRoomConnected ? (network?.direct_peers ? 'P2P 路径已建立' : '加密网络已连接') : '等待连接' }}</span></section></aside>
           </div>
         </section>

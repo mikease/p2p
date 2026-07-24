@@ -82,6 +82,79 @@ func TestSocialLifecyclePersists(t *testing.T) {
 	}
 }
 
+func TestFriendRemovalAndRequestCancellation(t *testing.T) {
+	store, _ := NewStore("")
+	alice, _ := store.Register(registerRequest("alice_remove", "Alice", "device-alice-remove", 101))
+	bob, _ := store.Register(registerRequest("bob_remove", "Bob", "device-bob-remove", 102))
+	charlie, _ := store.Register(registerRequest("charlie_remove", "Charlie", "device-charlie-remove", 103))
+	aliceID, _ := store.Authenticate(alice.Token)
+	bobID, _ := store.Authenticate(bob.Token)
+	charlieID, _ := store.Authenticate(charlie.Token)
+
+	request, err := store.RequestFriend(aliceID, "bob_remove")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteFriendRequest(charlieID, request.ID); !errors.Is(err, ErrRequestNotFound) {
+		t.Fatalf("unrelated request deletion error=%v", err)
+	}
+	if err := store.DeleteFriendRequest(aliceID, request.ID); err != nil {
+		t.Fatal(err)
+	}
+	request, _ = store.RequestFriend(aliceID, "bob_remove")
+	if err := store.AcceptFriend(bobID, request.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RemoveFriend(charlieID, bobID); !errors.Is(err, ErrFriendNotFound) {
+		t.Fatalf("unrelated friendship removal error=%v", err)
+	}
+	if err := store.RemoveFriend(aliceID, bobID); err != nil {
+		t.Fatal(err)
+	}
+	aliceSnapshot, _ := store.Snapshot(aliceID)
+	bobSnapshot, _ := store.Snapshot(bobID)
+	if len(aliceSnapshot.Friends) != 0 || len(bobSnapshot.Friends) != 0 {
+		t.Fatalf("friendship remained: alice=%#v bob=%#v", aliceSnapshot.Friends, bobSnapshot.Friends)
+	}
+}
+
+func TestRoomMemberLeavesAndOwnerDeletes(t *testing.T) {
+	store, _ := NewStore("")
+	aliceRegistration := registerRequest("alice_room_remove", "Alice", "device-alice-room-remove", 104)
+	bobRegistration := registerRequest("bob_room_remove", "Bob", "device-bob-room-remove", 105)
+	alice, _ := store.Register(aliceRegistration)
+	bob, _ := store.Register(bobRegistration)
+	aliceID, _ := store.Authenticate(alice.Token)
+	bobID, _ := store.Authenticate(bob.Token)
+	room, _ := store.CreateRoom(aliceID, "Disposable Room")
+	joined, _ := store.JoinRoom(bobID, room.InviteCode)
+	oldEpoch := joined.ChatKeyEpoch
+	oldVersion, _ := store.RoomDeviceAccess(bobID, room.ID, bobRegistration.DeviceID)
+
+	deleted, err := store.LeaveOrDeleteRoom(bobID, room.ID)
+	if err != nil || deleted {
+		t.Fatalf("member leave deleted=%t err=%v", deleted, err)
+	}
+	if err := store.AuthorizeTicket(bobID, room.ID, bobRegistration.DeviceID, oldVersion, 1); !errors.Is(err, ErrRoomAccessDenied) {
+		t.Fatalf("left member ticket error=%v", err)
+	}
+	aliceSnapshot, _ := store.Snapshot(aliceID)
+	if len(aliceSnapshot.Rooms) != 1 || len(aliceSnapshot.Rooms[0].Members) != 1 || aliceSnapshot.Rooms[0].ChatKeyEpoch <= oldEpoch {
+		t.Fatalf("unexpected room after leave: %#v", aliceSnapshot.Rooms)
+	}
+
+	deleted, err = store.LeaveOrDeleteRoom(aliceID, room.ID)
+	if err != nil || !deleted {
+		t.Fatalf("owner delete deleted=%t err=%v", deleted, err)
+	}
+	if _, err := store.JoinRoom(bobID, room.InviteCode); !errors.Is(err, ErrRoomNotFound) {
+		t.Fatalf("deleted invite error=%v", err)
+	}
+	if _, err := store.RoomDeviceAccess(aliceID, room.ID, aliceRegistration.DeviceID); !errors.Is(err, ErrRoomNotFound) {
+		t.Fatalf("deleted room access error=%v", err)
+	}
+}
+
 func TestRelayVoiceSignalRequiresPresenceAndRateLimits(t *testing.T) {
 	store, _ := NewStore("")
 	now := time.Date(2026, 7, 22, 12, 0, 0, 0, time.UTC)

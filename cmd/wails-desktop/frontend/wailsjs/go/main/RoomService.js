@@ -14,6 +14,10 @@ export function Join(arg1) {
   return window['go']['main']['RoomService']['Join'](arg1);
 }
 
+export function Leave(arg1) {
+  return window['go']['main']['RoomService']['Leave'](arg1);
+}
+
 export function MarkRead(arg1) {
   return window['go']['main']['RoomService']['MarkRead'](arg1);
 }

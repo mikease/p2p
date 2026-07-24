@@ -6,6 +6,14 @@ export function Accept(arg1) {
   return window['go']['main']['PeerService']['Accept'](arg1);
 }
 
+export function Remove(arg1) {
+  return window['go']['main']['PeerService']['Remove'](arg1);
+}
+
+export function RemoveRequest(arg1) {
+  return window['go']['main']['PeerService']['RemoveRequest'](arg1);
+}
+
 export function Request(arg1) {
   return window['go']['main']['PeerService']['Request'](arg1);
 }

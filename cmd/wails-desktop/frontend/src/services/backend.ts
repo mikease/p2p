@@ -1,7 +1,7 @@
 import { Status } from '../../wailsjs/go/main/App'
 import { Bootstrap, CheckCoordinator, Logout, Preflight, Setup } from '../../wailsjs/go/main/SettingsService'
-import { Accept as AcceptFriend, Request as RequestFriend, Search as SearchFriends } from '../../wailsjs/go/main/PeerService'
-import { Create, Invite, Join, MarkRead, Messages, RemoveMember, SendMessage } from '../../wailsjs/go/main/RoomService'
+import { Accept as AcceptFriend, Remove as RemoveFriend, RemoveRequest, Request as RequestFriend, Search as SearchFriends } from '../../wailsjs/go/main/PeerService'
+import { Create, Invite, Join, Leave, MarkRead, Messages, RemoveMember, SendMessage } from '../../wailsjs/go/main/RoomService'
 import { Connect, Disconnect } from '../../wailsjs/go/main/TunnelService'
 import { Signal as SignalVoice } from '../../wailsjs/go/main/VoiceService'
 import {
@@ -30,14 +30,17 @@ const realBackend = {
   joinRoom: async (inviteCode: string) => decode<any>(await Join(encode({ invite_code: inviteCode }))),
   requestFriend: async (username: string) => decode<any>(await RequestFriend(encode({ username }))),
   acceptFriend: async (requestId: string) => decode<any>(await AcceptFriend(encode({ request_id: requestId }))),
+  removeFriend: async (userId: string) => decode<any>(await RemoveFriend(encode({ user_id: userId }))),
+  removeFriendRequest: async (requestId: string) => decode<any>(await RemoveRequest(encode({ request_id: requestId }))),
   searchFriends: async (query: string) => decode<any>(await SearchFriends(query)),
   inviteFriend: async (roomId: string, userId: string) => decode<any>(await Invite(encode({ room_id: roomId, user_id: userId }))),
   removeMember: async (roomId: string, userId: string) => decode<any>(await RemoveMember(encode({ room_id: roomId, user_id: userId }))),
+  leaveRoom: async (roomId: string) => decode<any>(await Leave(encode({ room_id: roomId }))),
   connect: async (roomId: string) => decode<any>(await Connect(encode({ room_id: roomId }))),
   disconnect: async () => decode<any>(await Disconnect()),
   signalVoice: async (payload: unknown) => decode<any>(await SignalVoice(encode(payload))),
   messages: async (roomId: string, since = 0) => decode<ChatHistory>(await Messages(roomId, since)),
-  sendMessage: async (roomId: string, text: string) => decode<any>(await SendMessage(encode({ room_id: roomId, text, client_id: crypto.randomUUID() }))),
+  sendMessage: async (roomId: string, text: string, clientId: string = crypto.randomUUID()) => decode<any>(await SendMessage(encode({ room_id: roomId, text, client_id: clientId }))),
   markRead: async (roomId: string, sequence: number) => decode<any>(await MarkRead(encode({ room_id: roomId, sequence }))),
   listFiles: async (roomId: string) => decode<{ transfers: FileTransfer[] }>(await ListFiles(roomId)),
   pickFile: async () => decode<any>(await Pick('{}')),
@@ -116,9 +119,9 @@ const previewBackend = {
   checkCoordinator: async () => ({ reachable: true, message: '协调服务连接正常' }),
   setup: async () => structuredClone(previewState), logout: async () => ({}),
   createRoom: async () => previewState.snapshot!.rooms[0], joinRoom: async () => previewState.snapshot!.rooms[0],
-  requestFriend: async () => ({}), acceptFriend: async () => ({}),
+  requestFriend: async () => ({}), acceptFriend: async () => ({}), removeFriend: async () => ({}), removeFriendRequest: async () => ({}),
   searchFriends: async () => ({ users: previewState.snapshot!.friends }),
-  inviteFriend: async () => ({}), removeMember: async () => ({}), connect: async () => ({}), disconnect: async () => ({}), signalVoice: async () => ({}),
+  inviteFriend: async () => ({}), removeMember: async () => ({}), leaveRoom: async () => ({}), connect: async () => ({}), disconnect: async () => ({}), signalVoice: async () => ({}),
   messages: async () => structuredClone(previewMessages), sendMessage: async () => ({}), markRead: async () => ({}),
   listFiles: async () => ({ transfers: structuredClone(previewTransfers) }),
   pickFile: async () => ({ file_name: 'preview.zip', size: 1024, selection_id: 'preview' }), proposeFile: async () => ({}), fileAction: async () => ({}),

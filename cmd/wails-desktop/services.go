@@ -38,6 +38,9 @@ func (s *RoomService) Invite(payload string) (string, error) {
 func (s *RoomService) RemoveMember(payload string) (string, error) {
 	return s.gateway.Call(http.MethodPost, "/api/rooms/remove-member", payload)
 }
+func (s *RoomService) Leave(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/rooms/leave", payload)
+}
 func (s *RoomService) Messages(roomID string, since int) (string, error) {
 	query := url.Values{"room_id": {roomID}, "since": {itoa(since)}}
 	return s.gateway.Call(http.MethodGet, "/api/rooms/messages?"+query.Encode(), "")
@@ -60,6 +63,12 @@ func (s *PeerService) Request(payload string) (string, error) {
 }
 func (s *PeerService) Accept(payload string) (string, error) {
 	return s.gateway.Call(http.MethodPost, "/api/friends/accept", payload)
+}
+func (s *PeerService) Remove(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/friends/remove", payload)
+}
+func (s *PeerService) RemoveRequest(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/friends/request/remove", payload)
 }
 
 type DiscoveryService struct{ gateway *Gateway }

@@ -3,6 +3,10 @@
 
 export function Accept(arg1:string):Promise<string>;
 
+export function Remove(arg1:string):Promise<string>;
+
+export function RemoveRequest(arg1:string):Promise<string>;
+
 export function Request(arg1:string):Promise<string>;
 
 export function Search(arg1:string):Promise<string>;

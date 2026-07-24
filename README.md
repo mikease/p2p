@@ -13,15 +13,18 @@ IP traffic.
 ## What works now
 
 - A native Wails v2 Windows window with Vue 3 + TypeScript, first-run setup,
-  Material-style navigation, dark/light themes, tray operation, and automatic
-  UAC elevation.
+  Material-style navigation, dark/light themes, tray operation, and an optional
+  auto-starting privileged network service.
 - Persistent users, local device credentials, bearer sessions, friend requests,
-  friendships, rooms, ownership, eight-character invite codes, and room invites.
+  request cancellation/rejection, removable friendships, rooms, ownership,
+  eight-character invite codes, room invites, member leave, and owner deletion.
 - A room/friend UI that can create and join rooms, invite accepted friends, and
-  remove members, and start or stop the network core without using a terminal.
+  remove friends or members, leave/delete rooms, and start or stop the network
+  core without using a terminal.
 - End-to-end encrypted room text chat with idempotent send confirmation,
   per-user unread cursors, bounded history, encrypted local history, and live
-  WebSocket notifications through the local desktop service.
+  WebSocket notifications through the local desktop service. The UI shows
+  optimistic sending, failures, and safe idempotent retry with the same client ID.
 - Consent-gated P2P file transfer over the virtual LAN with native Windows file
   dialogs, 1 MiB chunk hashes, whole-file SHA-256 verification, progress,
   pause/resume, cancellation, encrypted restart recovery, direct/relay path and
