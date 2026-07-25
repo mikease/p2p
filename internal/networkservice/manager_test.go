@@ -43,7 +43,7 @@ func TestStateDoesNotReportConnectedWhenTunFailed(t *testing.T) {
 	}
 	manager.command = &exec.Cmd{}
 	manager.statusFile = statusPath
-	manager.state = State{Running: true, Status: "error", RoomID: "room", LastError: "configure Wintun failed"}
+	manager.state = State{Running: true, Status: "starting", RoomID: "room"}
 	state := manager.State()
 	if state.Status != "transport_only" || state.DirectPeers != 1 || state.DirectEndpoints["bob"] != "112.43.49.81:12390" {
 		t.Fatalf("unexpected state: %#v", state)

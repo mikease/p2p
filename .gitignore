@@ -1,5 +1,7 @@
 /bin/
 /dist/
+/cmd/wails-desktop/build/windows/installer/payload/
+/cmd/wails-desktop/build/windows/installer/tmp/
 /*.log
 /.env
 /coordinator-social.json

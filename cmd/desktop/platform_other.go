@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os/exec"
 	"runtime"
@@ -11,6 +12,10 @@ import (
 func elevateIfNeeded() (bool, error) { return false, nil }
 
 func isAdministrator() bool { return false }
+
+func networkServiceInstalled() bool { return false }
+
+func stopWhenParentExits(context.Context, int, context.CancelFunc) {}
 
 func configureChildProcess(command *exec.Cmd) {}
 

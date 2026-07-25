@@ -139,6 +139,7 @@ func main() {
 	configDirectory := flag.String("config-dir", "", "override the desktop configuration directory")
 	noBrowser := flag.Bool("no-browser", false, "do not open the browser automatically")
 	noElevate := flag.Bool("no-elevate", false, "do not request Windows administrator privileges")
+	parentPID := flag.Int("parent-pid", 0, "exit when this parent process exits")
 	flag.Parse()
 
 	if !*noElevate {
@@ -195,6 +196,9 @@ func main() {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	if *parentPID > 0 {
+		stopWhenParentExits(ctx, *parentPID, cancel)
+	}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -366,8 +370,9 @@ func (d *Desktop) removeDevice(w http.ResponseWriter, r *http.Request) {
 
 func (d *Desktop) preflight(w http.ResponseWriter, _ *http.Request) {
 	service := d.configuredNetworkService()
+	serviceInstalled := networkServiceInstalledCheck()
 	serviceContext, serviceCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	serviceReady := service != nil && service.Available(serviceContext)
+	serviceReady := serviceInstalled && service != nil && service.Available(serviceContext)
 	serviceCancel()
 	d.mu.Lock()
 	clientPath, wintunPath, err := d.resolveRuntimeLocked()
@@ -378,13 +383,17 @@ func (d *Desktop) preflight(w http.ResponseWriter, _ *http.Request) {
 	}
 	if serviceReady {
 		message = "Windows 后台网络服务、联机核心与 Wintun 已就绪"
-	} else if service != nil {
+	} else if serviceInstalled && service == nil {
+		message = "Windows 后台网络服务已安装，但当前账号缺少访问令牌，请重新运行安装程序修复"
+	} else if serviceInstalled {
 		message = "Windows 后台网络服务已安装但未运行，请在服务管理器中启动 VirtualLANNetwork"
+	} else if service != nil {
+		message = "检测到旧的后台服务令牌，但 Windows 服务未安装；连接时将使用兼容模式"
 	}
 	writeLocalJSON(w, http.StatusOK, map[string]any{
 		"runtime_ready": serviceReady || err == nil, "administrator": serviceReady || isAdministrator(),
 		"client_ready": clientPath != "", "wintun_ready": wintunPath != "", "message": message,
-		"service_installed": service != nil, "service_ready": serviceReady,
+		"service_installed": serviceInstalled, "service_ready": serviceReady,
 	})
 }
 
@@ -1085,7 +1094,11 @@ func (d *Desktop) startNetwork(ctx context.Context, room social.RoomView) error 
 			return fmt.Errorf("保存房间票据失败: %w", err)
 		}
 	}
-	if service := d.configuredNetworkService(); service != nil {
+	if networkServiceInstalledCheck() {
+		service := d.configuredNetworkService()
+		if service == nil {
+			return errors.New("Windows 后台网络服务缺少当前账号的访问令牌，请重新运行安装程序修复")
+		}
 		serviceContext, serviceCancel := context.WithTimeout(ctx, 3*time.Second)
 		serviceReady := service.Available(serviceContext)
 		serviceCancel()
@@ -1232,7 +1245,7 @@ func (d *Desktop) scanClient(reader io.Reader) {
 			}
 			d.network.DirectEndpoints[match[1]] = match[2]
 			d.network.DirectPeers = len(d.directPeers)
-			if d.network.Status == "error" || d.network.Status == "transport_only" {
+			if d.network.Status != "connected" && d.network.Status != "stopping" {
 				d.network.Status = "transport_only"
 			}
 		}
