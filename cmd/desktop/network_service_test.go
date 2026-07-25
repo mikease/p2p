@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -34,6 +35,45 @@ func TestNetworkServiceClientAuthenticatesAndDecodesState(t *testing.T) {
 	state, err := client.State(context.Background())
 	if err != nil || !state.Running || state.RoomID != "room-1" {
 		t.Fatalf("state=%#v err=%v", state, err)
+	}
+}
+
+func TestPreflightDoesNotTreatStaleTokenAsInstalledService(t *testing.T) {
+	directory := t.TempDir()
+	for name, data := range map[string][]byte{
+		"network-service.token": []byte("0123456789abcdef0123456789abcdef"),
+		"client.exe":            []byte("test client"),
+		"wintun.dll":            []byte("test driver"),
+	} {
+		if err := os.WriteFile(filepath.Join(directory, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	previous := networkServiceInstalledCheck
+	networkServiceInstalledCheck = func() bool { return false }
+	t.Cleanup(func() { networkServiceInstalledCheck = previous })
+	desktop := &Desktop{
+		configDir: directory,
+		config: Config{
+			ClientPath: filepath.Join(directory, "client.exe"),
+			WintunDLL:  filepath.Join(directory, "wintun.dll"),
+		},
+	}
+	response := httptest.NewRecorder()
+	desktop.preflight(response, httptest.NewRequest(http.MethodGet, "/api/preflight", nil))
+	var body struct {
+		ServiceInstalled bool   `json:"service_installed"`
+		ServiceReady     bool   `json:"service_ready"`
+		Message          string `json:"message"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body.ServiceInstalled || body.ServiceReady {
+		t.Fatalf("stale token reported an installed service: %#v", body)
+	}
+	if body.Message != "检测到旧的后台服务令牌，但 Windows 服务未安装；连接时将使用兼容模式" {
+		t.Fatalf("unexpected preflight message: %q", body.Message)
 	}
 }
 

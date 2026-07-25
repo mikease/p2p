@@ -1,5 +1,13 @@
 Unicode true
 
+!define INFO_PROJECTNAME "Virtual-LAN"
+!define INFO_COMPANYNAME "Virtual LAN"
+!define INFO_PRODUCTNAME "Virtual LAN"
+!define INFO_PRODUCTVERSION "1.0.2"
+!define INFO_COPYRIGHT "Copyright (c) 2026 Virtual LAN"
+!define PRODUCT_EXECUTABLE "virtual-lan.exe"
+!define UNINST_KEY_NAME "VirtualLAN"
+
 ####
 ## Please note: Template replacements don't work in this file. They are provided with default defines like
 ## mentioned underneath.
@@ -58,29 +66,20 @@ ManifestDPIAware true
 
 !insertmacro MUI_PAGE_WELCOME # Welcome to the installer page.
 # !insertmacro MUI_PAGE_LICENSE "resources\eula.txt" # Adds a EULA page to the installer
-!insertmacro MUI_PAGE_DIRECTORY # In which folder install page.
 !insertmacro MUI_PAGE_INSTFILES # Installing page.
 !insertmacro MUI_PAGE_FINISH # Finished installation page.
 
 !insertmacro MUI_UNPAGE_INSTFILES # Uinstalling page
 
-!insertmacro MUI_LANGUAGE "English" # Set the Language of the installer
+!insertmacro MUI_LANGUAGE "SimpChinese"
 
 ## The following two statements can be used to sign the installer and the uninstaller. The path to the binaries are provided in %1
 #!uninstfinalize 'signtool --file "%1"'
 #!finalize 'signtool --file "%1"'
 
 Name "${INFO_PRODUCTNAME}"
-OutFile "..\..\bin\${INFO_PROJECTNAME}-${ARCH}-installer.exe" # Name of the installer's file.
-!ifdef WAILS_INSTALL_SCOPE
-  !if "${WAILS_INSTALL_SCOPE}" == "user"
-    InstallDir "$LOCALAPPDATA\Programs\${INFO_PRODUCTNAME}"
-  !else
-    InstallDir "$PROGRAMFILES64\${INFO_COMPANYNAME}\${INFO_PRODUCTNAME}"
-  !endif
-!else
-  InstallDir "$PROGRAMFILES64\${INFO_COMPANYNAME}\${INFO_PRODUCTNAME}"
-!endif # Default installing folder ($PROGRAMFILES is Program Files folder).
+OutFile "..\..\bin\${INFO_PROJECTNAME}-${INFO_PRODUCTVERSION}-windows-${ARCH}-setup.exe"
+InstallDir "$PROGRAMFILES64\Virtual LAN"
 ShowInstDetails show # This will always show the installation details.
 
 Function .onInit
@@ -89,12 +88,44 @@ FunctionEnd
 
 Section
     !insertmacro wails.setShellContext
+	StrCpy $INSTDIR "$PROGRAMFILES64\Virtual LAN"
 
     !insertmacro wails.webview2runtime
 
     SetOutPath $INSTDIR
 
+    File "payload\install-network-service.ps1"
+    File "payload\uninstall-network-service.ps1"
+    File "payload\stop-installed-processes.ps1"
+
+    ; Stop an older installation before replacing locked executables.
+    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\install-network-service.ps1" -TargetDirectory "$INSTDIR" -StopOnly'
+    Pop $0
+    ${If} $0 != 0
+        MessageBox MB_ICONSTOP|MB_OK "The existing Virtual LAN Network Service could not be stopped (error $0)."
+        Abort
+    ${EndIf}
+    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\stop-installed-processes.ps1" -TargetDirectory "$INSTDIR"'
+    Pop $0
+    ${If} $0 != 0
+        MessageBox MB_ICONSTOP|MB_OK "Existing Virtual LAN processes could not be stopped safely (error $0)."
+        Abort
+    ${EndIf}
+
     !insertmacro wails.files
+
+    File "payload\client.exe"
+    File "payload\desktop-service.exe"
+    File "payload\virtual-lan-network-service.exe"
+    File "payload\wintun.dll"
+    File "payload\START-HERE.txt"
+
+    DetailPrint "Installing and starting Virtual LAN Network Service..."
+    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\install-network-service.ps1" -SourceDirectory "$INSTDIR" -TargetDirectory "$INSTDIR"'
+    Pop $0
+    ${If} $0 != 0
+        MessageBox MB_ICONEXCLAMATION|MB_OK "Virtual LAN was installed, but its background network service is unavailable (error $0). Re-run this installer to repair it."
+    ${EndIf}
 
     CreateShortcut "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
     CreateShortCut "$DESKTOP\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
@@ -107,10 +138,28 @@ SectionEnd
 
 Section "uninstall"
     !insertmacro wails.setShellContext
+	StrCmp $INSTDIR "$PROGRAMFILES64\Virtual LAN" uninstall_path_ok
+		MessageBox MB_ICONSTOP|MB_OK "Refusing to remove an unexpected installation directory: $INSTDIR"
+		Abort
+	uninstall_path_ok:
+
+    DetailPrint "Stopping and removing Virtual LAN Network Service..."
+    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\uninstall-network-service.ps1" -KeepRuntimeFiles'
+    Pop $0
+    ${If} $0 != 0
+        MessageBox MB_ICONSTOP|MB_OK "The Virtual LAN Network Service could not be removed (error $0). See the uninstaller details."
+        Abort
+    ${EndIf}
+    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\stop-installed-processes.ps1" -TargetDirectory "$INSTDIR"'
+    Pop $0
+    ${If} $0 != 0
+        MessageBox MB_ICONSTOP|MB_OK "Virtual LAN processes could not be stopped safely (error $0)."
+        Abort
+    ${EndIf}
 
     RMDir /r "$AppData\${PRODUCT_EXECUTABLE}" # Remove the WebView2 DataPath
 
-    RMDir /r $INSTDIR
+    RMDir /r "$INSTDIR"
 
     Delete "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk"
     Delete "$DESKTOP\${INFO_PRODUCTNAME}.lnk"

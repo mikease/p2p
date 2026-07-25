@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -52,7 +53,7 @@ func (g *Gateway) Start(parent context.Context) error {
 		return fmt.Errorf("allocate desktop service address: %w", err)
 	}
 	ctx, cancel := context.WithCancel(parent)
-	command := exec.CommandContext(ctx, servicePath, "-listen", address, "-no-browser", "-no-elevate")
+	command := exec.CommandContext(ctx, servicePath, "-listen", address, "-no-browser", "-no-elevate", "-parent-pid", strconv.Itoa(os.Getpid()))
 	configureSidecar(command)
 	command.Stdout = io.Discard
 	command.Stderr = io.Discard

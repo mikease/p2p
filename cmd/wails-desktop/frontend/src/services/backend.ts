@@ -1,4 +1,4 @@
-import { Status } from '../../wailsjs/go/main/App'
+import { SetCloseBehavior, Status } from '../../wailsjs/go/main/App'
 import { Bootstrap, CheckCoordinator, Logout, Preflight, RemoveDevice, Setup } from '../../wailsjs/go/main/SettingsService'
 import { Accept as AcceptFriend, Remove as RemoveFriend, RemoveRequest, Request as RequestFriend, Search as SearchFriends } from '../../wailsjs/go/main/PeerService'
 import { Create, Invite, Join, Leave, MarkRead, Messages, RemoveMember, SendMessage } from '../../wailsjs/go/main/RoomService'
@@ -21,6 +21,7 @@ const encode = (payload: unknown): string => JSON.stringify(payload)
 
 const realBackend = {
   status: () => Status(),
+  setCloseBehavior: (behavior: 'background' | 'exit') => SetCloseBehavior(behavior),
   bootstrap: async () => decode<BootstrapState>(await Bootstrap()),
   preflight: async () => decode<PreflightState>(await Preflight()),
   checkCoordinator: async (url: string) => decode<CoordinatorCheck>(await CheckCoordinator(url)),
@@ -57,6 +58,10 @@ const realBackend = {
 }
 
 export const visualPreview = import.meta.env.DEV && new URLSearchParams(window.location.search).get('preview') === '1'
+const previewParams = new URLSearchParams(window.location.search)
+const previewNetworkMode = previewParams.get('network')
+const previewStartupMode = previewParams.get('startup')
+let previewStatusChecks = 0
 
 const previewState: BootstrapState = {
   setup_required: false,
@@ -89,13 +94,23 @@ const previewState: BootstrapState = {
   },
   network: {
     status: 'connected', room_id: 'room-1', room_name: '周末生存联机', virtual_ip: '10.231.0.1',
-    direct_peers: 1, relay_available: true,
+    direct_peers: 1, direct_endpoints: { 'node-1': '203.0.113.20:4567' }, relay_available: true,
     peers: [
       { node_id: 'node-1', name: 'CloudStriker', virtual_ip: '10.231.0.2', path: 'direct' },
       { node_id: 'node-2', name: 'NeonShadow', virtual_ip: '10.231.0.3', path: 'relay' },
     ],
     logs: ['网络核心已启动', 'P2P 直连已建立：CloudStriker', 'Relay 服务器已确认可达'],
   },
+}
+
+function createPreviewState() {
+  const next = structuredClone(previewState)
+  if (previewNetworkMode === 'transport') {
+    next.network.status = 'transport_only'
+    next.network.virtual_ip = ''
+    next.network.logs = ['P2P 打洞成功：203.0.113.20:4567', '虚拟网卡启动失败：测试预览']
+  }
+  return next
 }
 
 const previewMessages: ChatHistory = {
@@ -114,11 +129,20 @@ const previewTransfers: FileTransfer[] = [
 ]
 
 const previewBackend = {
-  status: async () => ({ ready: true, error: undefined as string | undefined }),
-  bootstrap: async () => structuredClone(previewState),
+  status: async () => {
+    previewStatusChecks++
+    return {
+      ready: previewStartupMode !== 'slow' || previewStatusChecks >= 30,
+      error: previewStartupMode === 'error' ? '测试：本地联机核心启动失败' : undefined,
+      close_behavior: 'background' as const,
+      version: '1.0.2',
+    }
+  },
+  setCloseBehavior: async () => undefined,
+  bootstrap: async () => createPreviewState(),
   preflight: async () => ({ runtime_ready: true, administrator: true, client_ready: true, wintun_ready: true, service_installed: true, service_ready: true, message: 'Windows 后台网络服务、联机核心与 Wintun 已就绪' }),
   checkCoordinator: async () => ({ reachable: true, message: '协调服务连接正常' }),
-  setup: async () => structuredClone(previewState), logout: async () => ({}),
+  setup: async () => createPreviewState(), logout: async () => ({}),
   createRoom: async () => previewState.snapshot!.rooms[0], joinRoom: async () => previewState.snapshot!.rooms[0],
   requestFriend: async () => ({}), acceptFriend: async () => ({}), removeFriend: async () => ({}), removeFriendRequest: async () => ({}),
   searchFriends: async () => ({ users: previewState.snapshot!.friends }),

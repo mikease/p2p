@@ -593,6 +593,22 @@ func TestClientLogReportsTransportOnlyWithDirectEndpoint(t *testing.T) {
 	}
 }
 
+func TestClientLogReportsPunchBeforeAdapterResult(t *testing.T) {
+	desktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	desktop.mu.Lock()
+	desktop.network.Status = "starting"
+	desktop.network.RoomID = "room"
+	desktop.mu.Unlock()
+	desktop.scanClient(strings.NewReader("direct path established: peer=bob addr=198.51.100.22:4567\n"))
+	_, network := desktop.stateSnapshot()
+	if network.Status != "transport_only" || network.DirectEndpoints["bob"] != "198.51.100.22:4567" {
+		t.Fatalf("unexpected punch-only state: %#v", network)
+	}
+}
+
 func TestRoomTicketFileCanBeAtomicallyReplaced(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "room-ticket.txt")
 	if err := writeRoomTicket(path, "first-ticket"); err != nil {

@@ -13,7 +13,7 @@ import (
 //go:embed build/windows/icon.ico
 var trayAssets embed.FS
 
-func startTray(ctx context.Context) {
+func startTray(ctx context.Context, exit func()) {
 	go systray.Run(func() {
 		icon, _ := trayAssets.ReadFile("build/windows/icon.ico")
 		systray.SetIcon(icon)
@@ -31,7 +31,7 @@ func startTray(ctx context.Context) {
 					wailsruntime.WindowShow(ctx)
 					wailsruntime.WindowUnminimise(ctx)
 				case <-quit.ClickedCh:
-					wailsruntime.Quit(ctx)
+					exit()
 					return
 				}
 			}
