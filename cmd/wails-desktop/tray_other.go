@@ -4,5 +4,5 @@ package main
 
 import "context"
 
-func startTray(context.Context) {}
-func stopTray()                 {}
+func startTray(context.Context, func()) {}
+func stopTray()                         {}

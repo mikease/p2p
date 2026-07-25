@@ -53,6 +53,8 @@ const messages = ref<ChatMessage[]>([])
 const transfers = ref<FileTransfer[]>([])
 const fileRecipient = ref('')
 const settingsTab = ref<'account' | 'network' | 'logs'>('account')
+const closeBehavior = ref<'background' | 'exit'>('background')
+const appVersion = ref('')
 
 let refreshTimer = 0
 let toastTimer = 0
@@ -60,6 +62,7 @@ let unlisten: (() => void) | undefined
 let refreshSequence = 0
 let messageSequence = 0
 let fileSequence = 0
+let startupSequence = 0
 
 const snapshot = computed(() => state.value?.snapshot)
 const network = computed(() => state.value?.network)
@@ -74,11 +77,12 @@ const memberCount = (room: RoomView) => new Set(room.members.map(member => membe
 const fileRecipients = computed(() => selectedMembers.value.filter(member => member.user.id !== snapshot.value?.me.id && member.user.online))
 const onlineFriends = computed(() => (snapshot.value?.friends || []).filter(friend => friend.online))
 const networkConnected = computed(() => network.value?.status === 'connected')
-const transportOnly = computed(() => network.value?.status === 'transport_only')
-const selectedRoomTransportOnly = computed(() => transportOnly.value && network.value?.room_id === selectedRoom.value?.id)
-const selectedNetworkStatus = computed(() => network.value?.room_id === selectedRoom.value?.id ? network.value?.status || 'stopped' : 'stopped')
-const directEndpointLabel = computed(() => Object.values(network.value?.direct_endpoints || {}).join('、') || '—')
 const selectedRoomConnected = computed(() => networkConnected.value && network.value?.room_id === selectedRoom.value?.id)
+const selectedRoomPunchReady = computed(() => network.value?.room_id === selectedRoom.value?.id && (network.value?.direct_peers || 0) > 0)
+const selectedRoomTransportOnly = computed(() => !selectedRoomConnected.value && selectedRoomPunchReady.value && ['starting', 'error', 'transport_only'].includes(network.value?.status || ''))
+const selectedNetworkStatus = computed(() => selectedRoomTransportOnly.value ? 'transport_only' : network.value?.room_id === selectedRoom.value?.id ? network.value?.status || 'stopped' : 'stopped')
+const directEndpointLabel = computed(() => selectedRoomPunchReady.value ? Object.values(network.value?.direct_endpoints || {}).join('、') || '已建立直连' : '—')
+const currentDirectEndpointLabel = computed(() => Object.values(network.value?.direct_endpoints || {}).join('、') || '—')
 const isOwner = computed(() => selectedRoom.value?.owner_id === snapshot.value?.me.id)
 const inviteCandidates = computed(() => (snapshot.value?.friends || []).filter(friend => !selectedRoom.value?.members.some(member => member.user.id === friend.id)))
 const activeTransfers = computed(() => transfers.value.filter(item => !['completed', 'cancelled', 'rejected'].includes(item.local?.status || item.status)))
@@ -172,10 +176,58 @@ async function refresh(silent = true) {
       serviceError.value = errorText(error)
       if (!silent) notify(serviceError.value, true)
     }
-  } finally {
-    if (request === refreshSequence) loading.value = false
   }
 }
+
+function wait(delay: number) { return new Promise(resolve => window.setTimeout(resolve, delay)) }
+
+async function initialise() {
+  const request = ++startupSequence
+  const startedAt = performance.now()
+  loading.value = true
+  serviceError.value = ''
+  try {
+    const deadline = Date.now() + 18000
+    let ready = false
+    while (request === startupSequence && Date.now() < deadline) {
+      const status = await backend.status()
+      appVersion.value = status.version || ''
+      if (status.close_behavior === 'background' || status.close_behavior === 'exit') closeBehavior.value = status.close_behavior
+      if (status.ready) {
+        ready = true
+        break
+      }
+      if (status.error) throw new Error(status.error)
+      await wait(150)
+    }
+    if (!ready) throw new Error('联机核心启动超时，请重新启动程序或检查安全软件拦截')
+    await refresh(true)
+    if (!state.value) throw new Error(serviceError.value || '无法读取联机大厅状态')
+    preflight.value = await backend.preflight()
+    if (activePage.value === 'chat') await loadMessages()
+    if (activePage.value === 'files') await loadFiles()
+  } catch (error) {
+    if (request === startupSequence) serviceError.value = errorText(error)
+  } finally {
+    const remaining = visualPreview ? 0 : 850 - (performance.now() - startedAt)
+    if (remaining > 0) await wait(remaining)
+    if (request === startupSequence) loading.value = false
+  }
+}
+
+async function updateCloseBehavior(behavior: 'background' | 'exit') {
+  const previous = closeBehavior.value
+  closeBehavior.value = behavior
+  try {
+    await backend.setCloseBehavior(behavior)
+    notify(behavior === 'background' ? '关闭窗口后将在系统托盘继续运行' : '关闭窗口后将断开网络并退出程序')
+  } catch (error) {
+    closeBehavior.value = previous
+    notify(errorText(error), true)
+  }
+}
+
+function closeWindow() { Quit() }
 
 async function createRoom() {
   if (!roomName.value.trim()) return
@@ -530,15 +582,9 @@ watch(dark, value => document.documentElement.dataset.theme = value ? 'dark' : '
 
 onMounted(async () => {
   window.addEventListener('keydown', handleGlobalKeydown)
-  try {
-    const status = await backend.status()
-    if (!status.ready) serviceError.value = status.error || 'Go 桌面服务未就绪'
-    await refresh(false)
-    preflight.value = await backend.preflight()
-    if (activePage.value === 'chat') await loadMessages()
-    if (activePage.value === 'files') await loadFiles()
-  } catch (error) { serviceError.value = errorText(error); loading.value = false }
+  await initialise()
   refreshTimer = window.setInterval(() => {
+    if (!state.value) return
     void refresh()
     if (activePage.value === 'chat') void loadMessages()
     if (activePage.value === 'files') void loadFiles()
@@ -555,6 +601,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  startupSequence++
   window.removeEventListener('keydown', handleGlobalKeydown)
   window.clearInterval(refreshTimer)
   window.clearTimeout(toastTimer)
@@ -571,13 +618,15 @@ onBeforeUnmount(() => {
         <button title="切换主题" @click="toggleTheme"><AppIcon :name="dark ? 'moon' : 'sun'" :size="17" /></button>
         <button title="最小化" @click="WindowMinimise"><span class="minimise-line"></span></button>
         <button title="最大化" @click="WindowToggleMaximise"><span class="maximise-box"></span></button>
-        <button class="close" title="退出程序" @click="Quit">×</button>
+        <button class="close" :title="closeBehavior === 'background' ? '隐藏到系统托盘' : '退出程序'" @click="closeWindow">×</button>
       </div>
     </header>
 
     <div v-if="loading" class="loading-screen"><span class="loader"></span><strong>正在启动联机核心</strong><small>准备房间、好友与安全网络…</small></div>
 
-    <main v-else-if="state?.setup_required" class="setup-screen">
+    <main v-else-if="!state" class="startup-error-screen"><section class="panel"><span><AppIcon name="alert" :size="28" /></span><h1>联机核心未能启动</h1><p>{{ serviceError || '本地服务暂时没有响应' }}</p><button class="button primary" @click="initialise">重新检测</button></section></main>
+
+    <main v-else-if="state.setup_required" class="setup-screen">
       <div class="setup-progress"><span>第 {{ setupStep }} 步 / 共 4 步</span><strong>{{ ['欢迎使用', setupMode === 'register' ? '注册账号' : '登录账号', '环境检测', '进入大厅'][setupStep - 1] }}</strong><div><i v-for="step in 4" :key="step" :class="{ active: step <= setupStep }"></i></div></div>
       <section class="setup-card">
         <div v-if="setupStep === 1" class="setup-content">
@@ -685,15 +734,15 @@ onBeforeUnmount(() => {
         <section v-else class="page settings-page">
           <header class="page-header"><div><span class="page-icon"><AppIcon name="settings" :size="24" /></span><div><h1>设置与诊断</h1><p>账号、网络配置与排障信息集中在这里。</p></div></div><span class="connection-chip" :class="network?.status"><i></i>{{ currentNetworkLabel }}</span></header>
           <div class="tabs"><button :class="{ active: settingsTab === 'account' }" @click="settingsTab = 'account'">账号设置</button><button :class="{ active: settingsTab === 'network' }" @click="settingsTab = 'network'">网络配置</button><button :class="{ active: settingsTab === 'logs' }" @click="settingsTab = 'logs'">诊断日志</button></div>
-          <div v-if="settingsTab === 'account'" class="settings-grid"><article class="panel account-card"><header><b>{{ initials(snapshot?.me.display_name) }}</b><span><h2>{{ snapshot?.me.display_name }}</h2><p>@{{ snapshot?.me.username }}</p></span><i></i></header><dl><div><dt>协调服务器</dt><dd>{{ state?.config.coordinator_url }}</dd></div><div><dt>虚拟网卡</dt><dd>{{ state?.config.tun_name }}</dd></div></dl><section class="account-devices"><h3>已绑定设备</h3><div v-for="device in state?.devices || []" :key="device.id"><span><strong>{{ device.current ? '当前设备' : device.id }}</strong><small>{{ device.id }}</small></span><button v-if="!device.current" class="text-link" :disabled="busy" @click="removeAccountDevice(device.id)">移除</button></div></section><button class="button secondary" @click="reconfigure">重新配置或切换账号</button></article><article class="panel setup-checks"><h2>系统检查</h2><article><i :class="{ ok: preflight?.runtime_ready }"></i><span><strong>Go 联机核心与 Wintun</strong><small>{{ preflight?.message }}</small></span></article><article><i :class="{ ok: preflight?.administrator }"></i><span><strong>{{ preflight?.service_ready ? 'Windows 后台网络服务' : '管理员权限' }}</strong><small>{{ preflight?.service_ready ? '已开机自启，关闭界面不会断开网卡' : preflight?.administrator ? '权限已就绪' : preflight?.service_installed ? '服务已安装但未运行' : '连接时需要管理员权限' }}</small></span></article><article><i :class="{ ok: selectedRoomConnected }"></i><span><strong>虚拟网络</strong><small>{{ networkLabel }}</small></span></article><button class="text-link" @click="refreshPreflight">重新检测</button></article></div>
-          <div v-else-if="settingsTab === 'network'" class="settings-grid"><article class="panel config-card"><h2>自动网络配置</h2><label>协调服务器 URL<input :value="state?.config.coordinator_url" readonly></label><div class="config-pair"><label>STUN 地址<input :value="state?.config.stun" readonly></label><label>中继地址<input :value="state?.config.relay" readonly></label></div><p>旧版默认地址会在启动时自动升级；只有自建部署才需要手工修改。</p></article><article class="panel network-overview"><h2>当前连接</h2><dl><div><dt>虚拟网卡状态</dt><dd :class="network?.status">{{ currentNetworkLabel }}</dd></div><div><dt>虚拟 IP</dt><dd>{{ network?.virtual_ip || '—' }}</dd></div><div><dt>P2P 直连数量</dt><dd>{{ network?.direct_peers || 0 }}</dd></div><div><dt>中继回退</dt><dd>{{ network?.relay_available ? '服务器已确认' : '未确认可达' }}</dd></div></dl></article></div>
-          <div v-else class="logs-layout"><article class="panel diagnostics-summary"><h2>诊断摘要</h2><div><span>运行状态<strong>{{ network?.status }}</strong></span><span>虚拟 IP<strong>{{ network?.virtual_ip || '—' }}</strong></span><span>直连路径<strong>{{ network?.direct_peers || 0 }}</strong></span><span>中继状态<strong>{{ network?.relay_available ? '服务器已确认' : '未确认可达' }}</strong></span></div></article><article class="panel log-console"><header><h2>网络日志</h2><span>只用于排查连接问题</span></header><pre>{{ network?.logs?.join('\n') || '等待连接…' }}</pre></article></div>
+          <div v-if="settingsTab === 'account'" class="settings-grid"><article class="panel account-card"><header><b>{{ initials(snapshot?.me.display_name) }}</b><span><h2>{{ snapshot?.me.display_name }}</h2><p>@{{ snapshot?.me.username }}</p></span><i></i></header><dl><div><dt>协调服务器</dt><dd>{{ state?.config.coordinator_url }}</dd></div><div><dt>虚拟网卡</dt><dd>{{ state?.config.tun_name }}</dd></div></dl><section class="account-devices"><h3>已绑定设备</h3><div v-for="device in state?.devices || []" :key="device.id"><span><strong>{{ device.current ? '当前设备' : device.id }}</strong><small>{{ device.id }}</small></span><button v-if="!device.current" class="text-link" :disabled="busy" @click="removeAccountDevice(device.id)">移除</button></div></section><button class="button secondary" @click="reconfigure">重新配置或切换账号</button></article><article class="panel setup-checks"><h2>系统检查</h2><article><i :class="{ ok: preflight?.runtime_ready }"></i><span><strong>Go 联机核心与 Wintun</strong><small>{{ preflight?.message }}</small></span></article><article><i :class="{ ok: preflight?.administrator }"></i><span><strong>{{ preflight?.service_ready ? 'Windows 后台网络服务' : '管理员权限' }}</strong><small>{{ preflight?.service_ready ? '已开机自启，关闭界面不会断开网卡' : preflight?.administrator ? '权限已就绪' : preflight?.service_installed ? '服务已安装但未运行' : '连接时需要管理员权限' }}</small></span></article><article><i :class="{ ok: selectedRoomConnected }"></i><span><strong>虚拟网络</strong><small>{{ networkLabel }}</small></span></article><button class="text-link" @click="refreshPreflight">重新检测</button></article><article class="panel close-behavior-card"><h2>关闭窗口时</h2><p>选择点右上角关闭按钮或按 Alt+F4 后的行为。系统托盘菜单始终可以彻底退出。</p><label :class="{ active: closeBehavior === 'background' }"><input type="radio" name="close-behavior" value="background" :checked="closeBehavior === 'background'" @change="updateCloseBehavior('background')"><span><strong>后台运行</strong><small>隐藏到系统托盘，保留当前网络连接</small></span></label><label :class="{ active: closeBehavior === 'exit' }"><input type="radio" name="close-behavior" value="exit" :checked="closeBehavior === 'exit'" @change="updateCloseBehavior('exit')"><span><strong>直接关闭</strong><small>断开网络并退出 Virtual LAN</small></span></label></article></div>
+          <div v-else-if="settingsTab === 'network'" class="settings-grid"><article class="panel config-card"><h2>自动网络配置</h2><label>协调服务器 URL<input :value="state?.config.coordinator_url" readonly></label><div class="config-pair"><label>STUN 地址<input :value="state?.config.stun" readonly></label><label>中继地址<input :value="state?.config.relay" readonly></label></div><p>旧版默认地址会在启动时自动升级；只有自建部署才需要手工修改。</p></article><article class="panel network-overview"><h2>当前连接</h2><dl><div><dt>虚拟网卡状态</dt><dd :class="network?.status">{{ currentNetworkLabel }}</dd></div><div><dt>虚拟 IP</dt><dd>{{ network?.status === 'connected' ? network.virtual_ip || '正在分配' : '未启用' }}</dd></div><div><dt>P2P 直连数量</dt><dd>{{ network?.direct_peers || 0 }}</dd></div><div><dt>P2P 打洞地址</dt><dd>{{ currentDirectEndpointLabel }}</dd></div><div><dt>中继回退</dt><dd>{{ network?.relay_available ? '服务器已确认' : '未确认可达' }}</dd></div></dl></article></div>
+          <div v-else class="logs-layout"><article class="panel diagnostics-summary"><h2>诊断摘要</h2><div><span>运行状态<strong>{{ network?.status }}</strong></span><span>虚拟 IP<strong>{{ network?.status === 'connected' ? network.virtual_ip || '正在分配' : '未启用' }}</strong></span><span>直连路径<strong>{{ network?.direct_peers || 0 }}</strong></span><span>打洞地址<strong>{{ currentDirectEndpointLabel }}</strong></span><span>中继状态<strong>{{ network?.relay_available ? '服务器已确认' : '未确认可达' }}</strong></span></div></article><article class="panel log-console"><header><h2>网络日志</h2><span>只用于排查连接问题</span></header><pre>{{ network?.logs?.join('\n') || '等待连接…' }}</pre></article></div>
         </section>
         </div>
         </Transition>
       </main>
 
-      <footer class="statusbar"><span>Virtual LAN · {{ state?.error ? '服务异常' : '核心服务正常' }}</span><div><span>{{ selectedRoomConnected ? '虚拟网络已连接' : '虚拟网络未连接' }}</span><b>{{ network?.virtual_ip || '—' }}</b></div></footer>
+      <footer class="statusbar"><span>Virtual LAN{{ appVersion ? ` v${appVersion}` : '' }} · {{ state?.error ? '服务异常' : '核心服务正常' }}</span><div><span>{{ selectedRoomConnected ? '虚拟网络已连接' : selectedRoomTransportOnly ? 'P2P 打洞已建立，虚拟网卡未启动' : '虚拟网络未连接' }}</span><b>{{ selectedRoomConnected ? network?.virtual_ip || '—' : selectedRoomTransportOnly ? directEndpointLabel : '—' }}</b></div></footer>
     </div>
 
     <div v-if="voice.active.value" class="voice-overlay">

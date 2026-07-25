@@ -158,6 +158,12 @@ select { cursor: pointer; }
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 
+.startup-error-screen { flex: 1; display: grid; place-items: center; padding: 24px; }
+.startup-error-screen > section { width: min(470px, 92vw); padding: 30px; text-align: center; }
+.startup-error-screen > section > span { width: 54px; height: 54px; margin: 0 auto 16px; display: grid; place-items: center; border-radius: 9px; color: var(--danger); background: var(--danger-soft); }
+.startup-error-screen h1 { margin: 0; font-size: 21px; }
+.startup-error-screen p { margin: 10px 0 22px; color: var(--muted); line-height: 1.6; }
+
 .setup-screen {
   flex: 1;
   min-height: 0;
@@ -593,6 +599,7 @@ select { cursor: pointer; }
 .network-card dt, .account-card dt, .network-overview dt { color: var(--muted); }
 .network-card dd, .account-card dd, .network-overview dd { min-width: 0; margin: 0; text-align: right; overflow-wrap: anywhere; }
 .network-overview dd.connected { color: var(--success); }
+.network-overview dd.transport_only { color: var(--warning); }
 .network-overview dd.error { color: var(--danger); }
 .room-shortcuts { display: grid; gap: 8px; }
 .room-shortcuts button { min-height: 62px; display: flex; align-items: center; gap: 11px; padding: 11px 13px; border: 1px solid var(--line); border-radius: 11px; background: var(--surface); color: var(--primary); cursor: pointer; text-align: left; }
@@ -730,13 +737,22 @@ select { cursor: pointer; }
 .account-devices > div { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 0; }
 .account-devices span { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .account-devices small { overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+.close-behavior-card { grid-column: 1 / -1; }
+.close-behavior-card > p { margin: -6px 0 13px; color: var(--muted); font-size: 10px; line-height: 1.55; }
+.close-behavior-card > label { display: inline-flex; width: calc(50% - 6px); min-height: 68px; align-items: center; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface-2); cursor: pointer; vertical-align: top; }
+.close-behavior-card > label + label { margin-left: 8px; }
+.close-behavior-card > label.active { border-color: color-mix(in srgb, var(--primary) 50%, var(--line)); background: var(--primary-soft); }
+.close-behavior-card input { width: 15px; height: 15px; accent-color: var(--primary); }
+.close-behavior-card span { display: flex; flex-direction: column; gap: 4px; }
+.close-behavior-card strong { font-size: 11px; }
+.close-behavior-card small { color: var(--muted); font-size: 9px; line-height: 1.5; }
 .config-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .config-card p { color: var(--muted); font-size: 9px; line-height: 1.55; }
 .network-overview dl { padding: 0; }
 .logs-layout { display: grid; gap: 13px; }
-.diagnostics-summary > div { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.diagnostics-summary > div { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
 .diagnostics-summary span { min-height: 63px; padding: 11px; display: flex; flex-direction: column; justify-content: space-between; border-radius: 9px; color: var(--muted); background: var(--surface-2); font-size: 8px; }
-.diagnostics-summary strong { color: var(--text); font-size: 11px; }
+.diagnostics-summary strong { color: var(--text); font-size: 11px; overflow-wrap: anywhere; }
 .log-console > header { display: flex; justify-content: space-between; }
 .log-console header span { color: var(--muted); font-size: 9px; }
 .log-console pre { min-height: 230px; max-height: 390px; margin: 0; overflow: auto; padding: 14px; border-radius: 9px; background: #071010; color: #b9cbca; font: 10px/1.65 Consolas, "Cascadia Mono", monospace; white-space: pre-wrap; }
@@ -824,6 +840,8 @@ select { cursor: pointer; }
   .ready-banner { align-items: flex-start; flex-wrap: wrap; }
   .invite-code { width: calc(100% - 30px); margin-left: 30px; justify-content: flex-start; }
   .device-row, .config-pair, .diagnostics-summary > div { grid-template-columns: 1fr; }
+  .close-behavior-card > label { width: 100%; }
+  .close-behavior-card > label + label { margin: 8px 0 0; }
   .member-network { width: 95px; }
   .setup-content { padding-left: 28px; padding-right: 28px; }
   .welcome-features { grid-template-columns: 1fr; }

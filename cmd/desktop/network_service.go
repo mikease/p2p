@@ -20,6 +20,8 @@ import (
 
 const defaultNetworkServiceURL = "http://127.0.0.1:47821"
 
+var networkServiceInstalledCheck = networkServiceInstalled
+
 type networkServiceClient struct {
 	baseURL string
 	token   string

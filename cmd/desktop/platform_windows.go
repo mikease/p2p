@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 func elevateIfNeeded() (bool, error) {
@@ -48,6 +51,50 @@ func elevateIfNeeded() (bool, error) {
 func isAdministrator() bool {
 	admin, _, _ := syscall.NewLazyDLL("shell32.dll").NewProc("IsUserAnAdmin").Call()
 	return admin != 0
+}
+
+func networkServiceInstalled() bool {
+	advapi32 := syscall.NewLazyDLL("advapi32.dll")
+	openManager := advapi32.NewProc("OpenSCManagerW")
+	closeHandle := advapi32.NewProc("CloseServiceHandle")
+	manager, _, _ := openManager.Call(0, 0, 0x0001) // SC_MANAGER_CONNECT
+	if manager == 0 {
+		return false
+	}
+	defer closeHandle.Call(manager)
+	name, err := syscall.UTF16PtrFromString("VirtualLANNetwork")
+	if err != nil {
+		return false
+	}
+	service, _, _ := advapi32.NewProc("OpenServiceW").Call(manager, uintptr(unsafe.Pointer(name)), 0x0004) // SERVICE_QUERY_STATUS
+	if service == 0 {
+		return false
+	}
+	closeHandle.Call(service)
+	return true
+}
+
+func stopWhenParentExits(ctx context.Context, parentPID int, cancel context.CancelFunc) {
+	go func() {
+		handle, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(parentPID))
+		if err != nil {
+			cancel()
+			return
+		}
+		defer windows.CloseHandle(handle)
+		for {
+			result, err := windows.WaitForSingleObject(handle, 1000)
+			if err != nil || result == windows.WAIT_OBJECT_0 {
+				cancel()
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+		}
+	}()
 }
 
 func configureChildProcess(command *exec.Cmd) {
