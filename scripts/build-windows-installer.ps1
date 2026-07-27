@@ -1,6 +1,6 @@
 param(
-    [string]$PayloadDirectory = "bin\release-fixed-20260725-r5\virtual-lan-wails-windows-amd64",
-    [string]$OutputDirectory = "bin\installer-fixed-20260725-r5"
+    [string]$PayloadDirectory = "bin\release-1.0.3\virtual-lan-wails-windows-amd64",
+    [string]$OutputDirectory = "bin\installer-1.0.3"
 )
 
 $ErrorActionPreference = "Stop"
@@ -10,6 +10,7 @@ $outputRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot $OutputDirectory))
 $wailsRoot = Join-Path $repoRoot "cmd\wails-desktop"
 $stagingRoot = Join-Path $wailsRoot "build\windows\installer\payload"
 $installerProject = Join-Path $wailsRoot "build\windows\installer\project.nsi"
+$wailsConfigPath = Join-Path $wailsRoot "wails.json"
 $repoPrefix = $repoRoot.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
 
 foreach ($path in @($payloadSource, $outputRoot, $stagingRoot)) {
@@ -35,6 +36,15 @@ foreach ($scriptSource in $scriptSources) {
     }
 }
 $installerSource = Get-Content -LiteralPath $installerProject -Raw -Encoding UTF8
+$versionMatch = [regex]::Match($installerSource, '!define INFO_PRODUCTVERSION "([0-9]+\.[0-9]+\.[0-9]+)"')
+if (-not $versionMatch.Success) {
+    throw "Installer product version was not found in $installerProject"
+}
+$productVersion = $versionMatch.Groups[1].Value
+$wailsConfig = Get-Content -LiteralPath $wailsConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($wailsConfig.info.productVersion -ne $productVersion) {
+    throw "Wails product version $($wailsConfig.info.productVersion) does not match installer version $productVersion"
+}
 foreach ($unsafePattern in @('MUI_FINISHPAGE_RUN', 'MUI_PAGE_DIRECTORY', 'taskkill.exe')) {
     if ($installerSource.Contains($unsafePattern)) {
         throw "Unsafe installer pattern is not allowed: $unsafePattern"
@@ -73,9 +83,12 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot "install-network-service.ps1") -
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "uninstall-network-service.ps1") -Destination $stagingRoot
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "stop-installed-processes.ps1") -Destination $stagingRoot
 
-$goDirectory = Join-Path $repoRoot ".tmp-go2\go\bin"
+$goCommand = Get-Command go -ErrorAction Stop
+$nodeCommand = Get-Command node -ErrorAction Stop
+$goDirectory = Split-Path $goCommand.Source -Parent
+$nodeDirectory = Split-Path $nodeCommand.Source -Parent
 $nsisDirectory = "C:\Program Files (x86)\NSIS"
-$env:PATH = "$goDirectory;$nsisDirectory;C:\Program Files\nodejs;$env:PATH"
+$env:PATH = "$goDirectory;$nsisDirectory;$nodeDirectory;$env:PATH"
 $env:GOSUMDB = "sum.golang.org"
 $env:GOTOOLCHAIN = "auto"
 $wails = Join-Path $repoRoot "bin\tools\wails.exe"
@@ -99,7 +112,7 @@ try {
     [IO.File]::WriteAllBytes($wailsTools, $wailsToolsBackup)
 }
 
-$builtInstaller = Join-Path $wailsRoot "build\bin\Virtual-LAN-1.0.2-windows-amd64-setup.exe"
+$builtInstaller = Join-Path $wailsRoot "build\bin\Virtual-LAN-$productVersion-windows-amd64-setup.exe"
 if (-not (Test-Path -LiteralPath $builtInstaller -PathType Leaf)) {
     throw "Installer output was not found after build: $builtInstaller"
 }

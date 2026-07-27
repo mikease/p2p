@@ -497,3 +497,12 @@ Wails 窗口通过强类型 Go Binding 调用 loopback-only 本地服务，并�
 - 网络核心状态文件新增 `tun_error`。桌面服务以该字段区分完整 `connected`、已有直连但网卡失败的 `transport_only` 和没有可用虚拟网卡的 `error`；UI 在房间成员、聊天连接质量、设置页和状态标签中明确提示“P2P 已打洞但虚拟 IP 不可用”，并显示经过整理的 Wintun 错误，不再把公网打洞端点等同于可 Ping 的虚拟局域网。
 - 验证：新增“心跳只排队网卡工作、不在心跳内启动 Wintun”和网卡错误状态回归测试；根模块与 Wails 模块 `go test ./...`、`go vet ./...` 全部通过，Windows/amd64 的 TUN/客户端目标测试通过，Vue 类型检查与 Vite 生产构建通过，Wails 2.13.0 Windows/amd64 完整生产构建成功并生成 `cmd/wails-desktop/build/bin/virtual-lan.exe`。
 - 已知边界：本机无法在自动化会话中替代两台真实 Windows 主机验证 Wintun 驱动、跨 NAT 虚拟 IP Ping 和游戏流量；前端锁定依赖安装时 `npm audit` 报告 4 个高危上游依赖告警，本阶段没有执行可能破坏兼容性的强制升级。合并后应在两台不同网络电脑上确认心跳不再抖动、失败端持续在线、Wintun 恢复后自动转为 `connected`，随后单独评估依赖升级。
+
+### 2026-07-27：1.0.3 完整 Windows 内测包
+
+- 桌面显示版本、Wails 产品信息和 NSIS 安装器版本统一升级为 `1.0.3`。完整载荷包含 Wails/Vue 主界面、Go 桌面侧车、最新联机核心、开机自启网络服务、官方 amd64 Wintun、服务安装/卸载脚本和中文测试说明。
+- 修复安装包脚本写死旧 `1.0.2` 文件名、旧 `release-fixed-20260725-r5` 目录以及已不存在 `.tmp-go2` Go 路径的问题。脚本现在使用当前 `go`/`node`，从 NSIS 配置读取版本生成输出文件名，并强制校验 Wails 与安装器产品版本一致，避免下次升级混入旧二进制。
+- `START-HERE.txt` 现在分别说明一体化安装包和免安装 ZIP 的使用方式，补充虚拟 IP Ping、P2P/中继、`transport_only` 网卡故障、聊天、双方确认文件传输、双方接听语音和切换网络恢复的双机测试清单。
+- 完整发布目录为 `bin/release-1.0.3/virtual-lan-wails-windows-amd64`。安装包为 `bin/installer-1.0.3/Virtual-LAN-1.0.3-windows-amd64-setup.exe`，大小 `15,687,949` 字节，SHA-256 为 `8D9D9C01B8CAB73956DFBF94E7CE6D3E11C4EC88DA2B1B83AC4AF5B36556D031`；免安装包为 `bin/installer-1.0.3/Virtual-LAN-1.0.3-windows-amd64-portable.zip`，SHA-256 为 `E284F89E4D6BBE2FA6BA88AE2154F807A4F9CF33A534AEBA01532DBEAB408058`。
+- 验证：根模块与 Wails 模块 `go test ./...`、`go vet ./...` 全部通过；PowerShell 构建/安装/卸载脚本语法检查通过；Vue 类型检查、Vite 生产构建、Windows/amd64 完整载荷和 NSIS 一体化安装包构建成功；随包 `client.exe`、`desktop-service.exe`、`virtual-lan-network-service.exe` 启动冒烟退出码均为 0；随包 Wintun 架构和官方签名校验通过。
+- 剩余风险：没有自动执行需要 UAC 的真实安装、升级和卸载，以免覆盖当前用户环境；安装器自身尚未代码签名，Windows SmartScreen 可能显示未知发布者。下一步由用户在第一台电脑安装 1.0.3 并检查服务，再在第二台不同网络电脑安装，执行虚拟 IP Ping、直连/中继切换和长时间在线测试；出现问题时保留双方“设置与诊断”日志。

@@ -9,5 +9,12 @@
   "author": {
     "name": "Virtual LAN",
     "email": ""
+  },
+  "info": {
+    "companyName": "Virtual LAN",
+    "productName": "Virtual LAN",
+    "productVersion": "1.0.3",
+    "copyright": "Copyright (c) 2026 Virtual LAN",
+    "comments": "Encrypted peer-to-peer virtual LAN client"
   }
 }
