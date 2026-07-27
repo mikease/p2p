@@ -487,3 +487,13 @@ Wails 窗口通过强类型 Go Binding 调用 loopback-only 本地服务，并�
 - 服务安装健康检查同时校验响应中的服务身份和 SCM 最终状态，防止端口被其他进程占用时出现假阳性。首次创建服务后若健康检查失败会删除失败服务；NSIS 仍完成主程序、快捷方式和卸载项，显示可修复警告，而不是留下没有卸载入口的半安装目录。构建脚本会拒绝重新引入自动提权启动、目录选择页或 `taskkill.exe`，并在打包前解析全部 PowerShell 脚本。
 - 验证：根模块与 Wails 模块 `go test ./...`、`go vet ./...` 全部通过；旧令牌误判和父进程退出测试各连续执行 20 次通过；Vue 类型检查/Vite 生产构建、PowerShell 5.1 语法和 NSIS 安全规则检查通过。完整发布目录为 `bin/release-fixed-20260725-r5`；安装包为 `bin/installer-fixed-20260725-r5/Virtual-LAN-1.0.2-windows-amd64-setup.exe`，SHA-256 为 `A3D0CE53DBAEAC5960433A19725874F3CE3EA8DA85655A2B7E2C38DFEABA6041`。
 - 剩余边界：安装包仍需用户确认 UAC 且尚未代码签名；无法在当前非提升自动化会话中替用户完成真实 SCM 安装/卸载闭环。首次使用 1.0.2 前应从托盘退出旧进程；若旧提权进程无法退出，使用管理员任务管理器结束一次即可，之后单实例与父进程监控会防止同类残留再次发生。
+
+### 2026-07-27：联机心跳与 Wintun 生命周期解耦
+
+- 对比 GitHub `main` 与尚未合并的桌面生命周期分支后，先合入 1.0.2 的单实例、关闭偏好、真实启动错误页、后台侧车退出监控和安装器安全修复，再针对用户实测的“P2P 反复上线/离线且虚拟 IP 无法 Ping”继续修复网络核心。
+- 根因是协调器心跳协程同步创建和配置 Wintun。Windows 返回 `The device is not ready for use` 时，一次调用可能占用约 15 秒，而节点心跳周期为 2 秒、服务端在线租约为 15 秒，因此网卡故障会同时阻塞在线保活，造成 `direct path established`、`peer_offline` 和重新打洞循环出现。
+- Wintun 初始化、IPv4 配置和 WireGuard 对端更新现已移入独立后台循环。协调心跳只更新路由快照并投递一个非阻塞通知；适配器失败后每 5 秒独立重试，期间心跳、P2P 打洞、WSS/UDP Relay 和聊天控制面继续运行，重复错误日志会合并，恢复后记录明确的恢复事件。
+- 适配器名称恢复使用用户配置的稳定名称；Windows 端先尝试 `WintunOpenAdapter` 复用异常退出或注册延迟后遗留的适配器，再创建新适配器，避免每次重试生成随机隐藏网卡并进一步触发 SetupAPI `DEVICE_NOT_READY`。
+- 网络核心状态文件新增 `tun_error`。桌面服务以该字段区分完整 `connected`、已有直连但网卡失败的 `transport_only` 和没有可用虚拟网卡的 `error`；UI 在房间成员、聊天连接质量、设置页和状态标签中明确提示“P2P 已打洞但虚拟 IP 不可用”，并显示经过整理的 Wintun 错误，不再把公网打洞端点等同于可 Ping 的虚拟局域网。
+- 验证：新增“心跳只排队网卡工作、不在心跳内启动 Wintun”和网卡错误状态回归测试；根模块与 Wails 模块 `go test ./...`、`go vet ./...` 全部通过，Windows/amd64 的 TUN/客户端目标测试通过，Vue 类型检查与 Vite 生产构建通过，Wails 2.13.0 Windows/amd64 完整生产构建成功并生成 `cmd/wails-desktop/build/bin/virtual-lan.exe`。
+- 已知边界：本机无法在自动化会话中替代两台真实 Windows 主机验证 Wintun 驱动、跨 NAT 虚拟 IP Ping 和游戏流量；前端锁定依赖安装时 `npm audit` 报告 4 个高危上游依赖告警，本阶段没有执行可能破坏兼容性的强制升级。合并后应在两台不同网络电脑上确认心跳不再抖动、失败端持续在线、Wintun 恢复后自动转为 `connected`，随后单独评估依赖升级。

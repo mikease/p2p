@@ -62,6 +62,9 @@ type app struct {
 	tunStarted    bool
 	tunAddress    netip.Addr
 	tunNetwork    netip.Prefix
+	tunError      string
+	tunUpdates    chan struct{}
+	tunWG         sync.WaitGroup
 	announcedNet  string
 
 	peersMu sync.RWMutex
@@ -157,6 +160,7 @@ func main() {
 		publicKey: identity.PublicKey(), identity: identity, crypto: cryptoManager,
 		routes: routing.New(), tunEnabled: *tunEnabled, tunName: *tunName, tunDLL: *tunDLL,
 		peers:      make(map[string]protocol.Peer),
+		tunUpdates: make(chan struct{}, 1),
 		roomTicket: roomTicket, ticketFile: *ticketFile, statusFile: *statusFile,
 	}
 	logger.Printf("node=%s UDP=%s room=%s encrypted=true candidates=%v", a.nodeID, conn.LocalAddr(), a.room, a.candidates)
@@ -182,6 +186,13 @@ func main() {
 	go a.relayRegistrationLoop(ctx)
 	go a.relayWebSocketLoop(ctx)
 	go a.pathMaintenanceLoop(ctx)
+	if a.tunEnabled {
+		a.tunWG.Add(1)
+		go func() {
+			defer a.tunWG.Done()
+			a.tunLoop(ctx)
+		}()
+	}
 	if a.ticketFile != "" {
 		go a.ticketRefreshLoop(ctx)
 	}
@@ -190,6 +201,7 @@ func main() {
 		go a.automaticMessageLoop(ctx, *message, *messageInterval)
 	}
 	<-ctx.Done()
+	a.tunWG.Wait()
 	a.closeTun()
 	logger.Printf("stopping: %v", ctx.Err())
 }
@@ -274,11 +286,12 @@ func (a *app) heartbeat(ctx context.Context) error {
 		sort.Strings(directPeers)
 		a.tunMu.RLock()
 		tunReady := a.wgEngine != nil
+		tunError := a.tunError
 		a.tunMu.RUnlock()
 		status := protocol.ClientStatus{
 			RoomID: a.room, NodeID: a.nodeID, VirtualIP: result.VirtualIP, Network: result.Network,
 			Peers: append([]protocol.Peer(nil), validatedPeers...), DirectPeers: directPeers, DirectEndpoints: directEndpoints,
-			RelayAvailable: a.relayAvailable(), TunReady: tunReady, UpdatedAt: time.Now().UTC(),
+			RelayAvailable: a.relayAvailable(), TunReady: tunReady, TunError: tunError, UpdatedAt: time.Now().UTC(),
 		}
 		if err := writeClientStatus(a.statusFile, status); err != nil {
 			a.logger.Printf("write client status: %v", err)
@@ -296,23 +309,110 @@ func (a *app) heartbeat(ctx context.Context) error {
 		}
 	}
 	if a.tunEnabled {
-		if err := a.ensureTun(ctx); err != nil {
-			a.logger.Printf("start virtual adapter: %v", err)
-		} else {
-			a.tunMu.RLock()
-			engine := a.wgEngine
-			a.tunMu.RUnlock()
-			if engine != nil {
-				if err := engine.ConfigurePeers(next); err != nil {
-					return fmt.Errorf("configure WireGuard peers: %w", err)
-				}
-			}
-		}
+		a.requestTunSync()
 	}
 	for _, peer := range next {
 		a.punch(peer)
 	}
 	return nil
+}
+
+// requestTunSync deliberately never waits for Wintun. Windows can take many
+// seconds to create or register an adapter, while the coordinator heartbeat
+// must continue every two seconds to keep this node visible to its peers.
+func (a *app) requestTunSync() {
+	select {
+	case a.tunUpdates <- struct{}{}:
+	default:
+	}
+}
+
+func (a *app) tunLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-a.tunUpdates:
+		}
+
+		for {
+			err := a.syncTun(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			changed, recovered := a.setTunError(err)
+			if err == nil {
+				if recovered {
+					a.logger.Printf("virtual adapter connection restored")
+				}
+				break
+			}
+			if changed {
+				a.logger.Printf("start virtual adapter: %v", err)
+			}
+
+			// Coalesce heartbeat updates while waiting. A failed Windows adapter
+			// is retried independently without ever delaying peer liveness.
+			timer := time.NewTimer(5 * time.Second)
+		waitForRetry:
+			for {
+				select {
+				case <-ctx.Done():
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					return
+				case <-a.tunUpdates:
+					// The next retry will use the latest route and peer snapshot.
+				case <-timer.C:
+					break waitForRetry
+				}
+			}
+		}
+	}
+}
+
+func (a *app) syncTun(ctx context.Context) error {
+	if err := a.ensureTun(ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	a.tunMu.RLock()
+	engine := a.wgEngine
+	a.tunMu.RUnlock()
+	if engine == nil {
+		return errors.New("virtual adapter is not ready")
+	}
+	a.peersMu.RLock()
+	peers := make(map[string]protocol.Peer, len(a.peers))
+	for nodeID, peer := range a.peers {
+		peer.Candidates = append([]protocol.Candidate(nil), peer.Candidates...)
+		peers[nodeID] = peer
+	}
+	a.peersMu.RUnlock()
+	if err := engine.ConfigurePeers(peers); err != nil {
+		return fmt.Errorf("configure WireGuard peers: %w", err)
+	}
+	return nil
+}
+
+// setTunError publishes the last adapter failure to the desktop status file.
+// It also suppresses identical retry logs while retaining recovery reporting.
+func (a *app) setTunError(err error) (changed, recovered bool) {
+	next := ""
+	if err != nil {
+		next = err.Error()
+	}
+	a.tunMu.Lock()
+	previous := a.tunError
+	a.tunError = next
+	a.tunMu.Unlock()
+	return previous != next, previous != "" && next == ""
 }
 
 func (a *app) pathMaintenanceLoop(ctx context.Context) {
@@ -1013,10 +1113,9 @@ func (a *app) startTun(ctx context.Context) error {
 	if err != nil {
 		return failed(err)
 	}
-	// A unique adapter name avoids collisions with stale/hidden Wintun
-	// interfaces left behind by VPN clients, earlier crashes, or concurrent
-	// Virtual LAN processes on machines with complex networking setups.
-	adapterName := fmt.Sprintf("VirtualLAN-%d", time.Now().UnixNano())
+	// OpenWintun reuses this named adapter after an unclean shutdown. Keeping the
+	// configured name stable also prevents retries from leaving hidden adapters.
+	adapterName := strings.TrimSpace(a.tunName)
 	packetDevice, err := virtualtun.OpenWintun(a.tunDLL, adapterName)
 	if err != nil {
 		return failed(fmt.Errorf("open Wintun: %w", err))

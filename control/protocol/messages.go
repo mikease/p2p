@@ -54,5 +54,6 @@ type ClientStatus struct {
 	DirectEndpoints map[string]string `json:"direct_endpoints,omitempty"`
 	RelayAvailable  bool              `json:"relay_available"`
 	TunReady        bool              `json:"tun_ready"`
+	TunError        string            `json:"tun_error,omitempty"`
 	UpdatedAt       time.Time         `json:"updated_at"`
 }

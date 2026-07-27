@@ -6,18 +6,62 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"virtual-lan/client/device"
 	"virtual-lan/client/routing"
 	"virtual-lan/control/protocol"
 	"virtual-lan/transport/packet"
 	"virtual-lan/transport/pathmanager"
 	"virtual-lan/transport/stun"
+	"virtual-lan/tunnel/secure"
 )
+
+func TestHeartbeatQueuesVirtualAdapterWork(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/v1/heartbeat" {
+			http.NotFound(writer, request)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(writer).Encode(protocol.HeartbeatResponse{
+			VirtualIP: "10.231.0.2",
+			Network:   "10.231.0.0/16",
+		})
+	}))
+	defer server.Close()
+
+	identity, err := device.LoadOrCreate(filepath.Join(t.TempDir(), "identity.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cryptoManager, err := secure.New(identity.PrivateKey(), "alice", "room")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &app{
+		room: "room", nodeID: "alice", name: "Alice", coordURL: server.URL,
+		http: server.Client(), logger: log.New(io.Discard, "", 0), crypto: cryptoManager,
+		routes: routing.New(), paths: pathmanager.New(time.Minute), peers: make(map[string]protocol.Peer),
+		tunEnabled: true, tunUpdates: make(chan struct{}, 1),
+	}
+
+	if err := a.heartbeat(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.tunUpdates) != 1 {
+		t.Fatal("heartbeat did not queue virtual adapter work")
+	}
+	if a.tunStarted || a.wgEngine != nil {
+		t.Fatal("heartbeat started Wintun synchronously")
+	}
+}
 
 func TestWireGuardMTUFitsRelayedDatagramBudget(t *testing.T) {
 	a := &app{

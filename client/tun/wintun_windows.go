@@ -48,6 +48,7 @@ func OpenWintun(dllPath, adapterName string) (*Wintun, error) {
 		return nil, errors.New("Wintun DLL path and adapter name are required")
 	}
 	dll := syscall.NewLazyDLL(dllPath)
+	open := dll.NewProc("WintunOpenAdapter")
 	create := dll.NewProc("WintunCreateAdapter")
 	start := dll.NewProc("WintunStartSession")
 	getReadEvent := dll.NewProc("WintunGetReadWaitEvent")
@@ -56,9 +57,16 @@ func OpenWintun(dllPath, adapterName string) (*Wintun, error) {
 		return nil, err
 	}
 	tunnelType, _ := syscall.UTF16PtrFromString("VirtualLAN")
-	adapter, _, callErr := create.Call(
-		uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(tunnelType)), 0,
-	)
+	// Reuse our named adapter after an unclean shutdown or a transient Windows
+	// device-registration failure. Creating a new random adapter on every retry
+	// leaves hidden interfaces behind and can make SetupAPI return DEVICE_NOT_READY.
+	adapter, _, _ := open.Call(uintptr(unsafe.Pointer(name)))
+	var callErr error
+	if adapter == 0 {
+		adapter, _, callErr = create.Call(
+			uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(tunnelType)), 0,
+		)
+	}
 	if adapter == 0 {
 		return nil, fmt.Errorf("create Wintun adapter: %w", usefulCallError(callErr))
 	}

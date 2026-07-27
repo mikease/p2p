@@ -454,6 +454,8 @@ select { cursor: pointer; }
 .connection-chip.connected i { background: var(--success); box-shadow: 0 0 9px var(--success); }
 .connection-chip.starting { color: var(--warning); }
 .connection-chip.starting i { background: var(--warning); }
+.connection-chip.transport_only { color: var(--warning); }
+.connection-chip.transport_only i { background: var(--warning); }
 .connection-chip.error { color: var(--danger); }
 .connection-chip.error i { background: var(--danger); }
 .error-banner { display: flex; align-items: center; gap: 8px; padding: 10px 14px; color: var(--danger); background: var(--danger-soft); border-bottom: 1px solid color-mix(in srgb, var(--danger) 22%, transparent); font-size: 10px; }
@@ -576,6 +578,7 @@ select { cursor: pointer; }
 .member-network i { width: 7px; height: 7px; border-radius: 50%; background: var(--surface-4); }
 .member-network i.direct { background: var(--success); }
 .member-network i.relay { background: var(--warning); }
+.member-network i.transport_only { background: var(--warning); }
 .member-network i.no_path { background: var(--danger); }
 .member-network strong { font-size: 10px; }
 .member-network small { grid-column: 2; color: var(--muted); font-size: 9px; }
@@ -601,6 +604,11 @@ select { cursor: pointer; }
 .network-overview dd.connected { color: var(--success); }
 .network-overview dd.transport_only { color: var(--warning); }
 .network-overview dd.error { color: var(--danger); }
+.network-error-detail dd { max-width: 190px; color: var(--danger); }
+.network-warning { display: flex; gap: 9px; margin: 10px 0 14px; padding: 10px 11px; border: 1px solid color-mix(in srgb, var(--warning) 30%, var(--line)); border-radius: 9px; background: var(--warning-soft); color: var(--warning); }
+.network-warning span { min-width: 0; display: grid; gap: 3px; }
+.network-warning strong { font-size: 10px; }
+.network-warning small { color: var(--text); font-size: 9px; overflow-wrap: anywhere; }
 .room-shortcuts { display: grid; gap: 8px; }
 .room-shortcuts button { min-height: 62px; display: flex; align-items: center; gap: 11px; padding: 11px 13px; border: 1px solid var(--line); border-radius: 11px; background: var(--surface); color: var(--primary); cursor: pointer; text-align: left; }
 .room-shortcuts button:hover { border-color: color-mix(in srgb, var(--primary) 32%, var(--line)); }

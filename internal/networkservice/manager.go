@@ -215,6 +215,14 @@ func (manager *Manager) State() State {
 				state.RelayAvailable = status.RelayAvailable
 				if status.TunReady {
 					state.Status = "connected"
+					state.LastError = ""
+				} else if status.TunError != "" && state.Status != "stopping" {
+					state.LastError = status.TunError
+					if state.DirectPeers > 0 {
+						state.Status = "transport_only"
+					} else {
+						state.Status = "error"
+					}
 				} else if state.DirectPeers > 0 && state.Status != "stopping" {
 					state.Status = "transport_only"
 				}
