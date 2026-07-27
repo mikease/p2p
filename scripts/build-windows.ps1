@@ -25,12 +25,9 @@ try {
 
     & $go build -trimpath -ldflags="-s -w -H=windowsgui" -o (Join-Path $clientOutput "desktop.exe") ./cmd/desktop
     & $go build -trimpath -ldflags="-s -w" -o (Join-Path $clientOutput "client.exe") ./cmd/client
-    & $go build -trimpath -ldflags="-s -w -H=windowsgui" -o (Join-Path $clientOutput "virtual-lan-network-service.exe") ./cmd/network-service
     Copy-Item -Force $wintunSource (Join-Path $clientOutput "wintun.dll")
     & (Join-Path $PSScriptRoot "validate-wintun.ps1") -Path (Join-Path $clientOutput "wintun.dll")
     Copy-Item -Force .\packaging\windows\START-HERE.txt (Join-Path $clientOutput "START-HERE.txt")
-    Copy-Item -Force .\scripts\install-network-service.ps1 (Join-Path $clientOutput "install-network-service.ps1")
-    Copy-Item -Force .\scripts\uninstall-network-service.ps1 (Join-Path $clientOutput "uninstall-network-service.ps1")
 
     & $go build -trimpath -ldflags="-s -w" -o (Join-Path $serverOutput "coordinator.exe") ./cmd/coordinator
     & $go build -trimpath -ldflags="-s -w" -o (Join-Path $serverOutput "stun-server.exe") ./cmd/stun-server

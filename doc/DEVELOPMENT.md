@@ -1,6 +1,6 @@
 # Virtual LAN 开发文档
 
-最后更新：2026-07-25
+最后更新：2026-07-27
 
 ## 文档维护规则
 
@@ -523,3 +523,14 @@ Wails 窗口通过强类型 Go Binding 调用 loopback-only 本地服务，并�
 - 清理 `bin` 下约 5.8 GB 的旧安装包、旧发布目录、界面验收截图、临时浏览器配置、构建缓存和其他无用附件；现在只保留 `tools`、`release-1.0.5` 与 `installer-1.0.5`。这些旧文件使用永久删除方式清理，不在回收站中。
 - 验证：聊天兼容判断回归测试通过；根模块与 Wails 模块 `go test ./...`、`go vet ./...` 全部通过；Vue/Vite 生产构建、Windows/amd64 Wails 完整构建、NSIS 安装器构建和 Wintun 校验通过。
 - 已知边界：兼容重试用于支持尚未升级的协调服务器，长期方案仍是把公网 Docker 服务更新到与客户端相同的协议版本。真实消息收发需要安装 1.0.5 后连接现网再次确认；多设备账号不会使用旧协议降级。
+
+### 2026-07-27：1.0.6 应用生命周期直管虚拟网络
+
+- 按产品要求取消 Windows 后台网络服务。删除 `cmd/network-service`、`internal/networkservice`、桌面服务 IPC 客户端及服务安装脚本；Wails 主程序继续通过 `requireAdministrator` 获得 Wintun 所需权限，由同一应用会话直接启动 `client.exe`。
+- 登录成功后自动恢复上次连接的房间；没有历史记录时选择当前账号加入的第一个房间。创建或加入房间后，前端会先安全停止旧房间网络，再自动连接新房间，无需用户额外点击“连接”。
+- 关闭标题栏窗口、按 `Alt+F4` 或从托盘退出均不再隐藏到后台。Wails 关闭阶段会请求 `/api/network/disconnect`，等待联机核心停止；父进程退出路径也会等待 `client.exe`、WireGuard 和 Wintun 会话完成清理后再关闭本地服务。
+- 设置与首次引导移除后台服务状态和“关闭后后台运行”选项，改为明确展示管理员权限与应用网络生命周期。配置新增 `last_room_id`，切换账号时自动清空，避免新账号错误恢复旧账号房间。
+- Windows 构建与发布目录不再包含 `virtual-lan-network-service.exe` 或服务安装/卸载脚本。1.0.6 安装器仅在升级阶段临时运行兼容清理脚本，删除旧版 `VirtualLANNetwork` 服务和服务令牌；新安装只部署 `virtual-lan.exe`、`desktop-service.exe`、`client.exe`、`wintun.dll` 与中文说明。
+- 完整发布目录为 `bin/release-1.0.6/virtual-lan-wails-windows-amd64`。安装包 `bin/installer-1.0.6/Virtual-LAN-1.0.6-windows-amd64-setup.exe` 大小 `12,779,077` 字节，SHA-256 为 `67868698E8BD46D6CFDD425F9BBBA1A54FE4A82DAC20569EE782BAE943AF498F`；免安装包 `bin/installer-1.0.6/Virtual-LAN-1.0.6-windows-amd64-portable.zip` 大小 `11,225,808` 字节，SHA-256 为 `4849C1DF8A476B31CF7262E93E7F1BEEE5515970E21F6E4C2D42AB0378F7BD72`。
+- 验证：根模块和 Wails 模块 `go test ./...`、`go vet ./...` 全部通过；Vue 类型检查与 Vite 生产构建通过；PowerShell 打包脚本语法、Wails Windows/amd64 生产构建、NSIS 安装器和免安装 ZIP 构建成功。发布目录及 ZIP 均只含五个预期运行文件，`client.exe -h` 与 `desktop-service.exe -h` 正常退出，随包 amd64 Wintun 的 Authenticode 签名有效。
+- 剩余风险：没有在当前会话中执行需要 UAC 且会覆盖现有安装的真实升级/卸载闭环，也无法用单机自动化替代两台不同网络 Windows 主机验证 Wintun、虚拟 IP Ping、P2P/Relay 切换和游戏流量。由于不使用后台服务，每次启动都会显示一次管理员权限确认，这是当前生命周期设计的预期行为；主程序和安装器仍未代码签名。

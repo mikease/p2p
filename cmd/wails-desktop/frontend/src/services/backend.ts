@@ -1,4 +1,4 @@
-import { SetCloseBehavior, Status } from '../../wailsjs/go/main/App'
+import { Status } from '../../wailsjs/go/main/App'
 import { Bootstrap, CheckCoordinator, Logout, Preflight, RemoveDevice, Setup } from '../../wailsjs/go/main/SettingsService'
 import { Accept as AcceptFriend, Remove as RemoveFriend, RemoveRequest, Request as RequestFriend, Search as SearchFriends } from '../../wailsjs/go/main/PeerService'
 import { Create, Invite, Join, Leave, MarkRead, Messages, RemoveMember, SendMessage } from '../../wailsjs/go/main/RoomService'
@@ -21,7 +21,6 @@ const encode = (payload: unknown): string => JSON.stringify(payload)
 
 const realBackend = {
   status: () => Status(),
-  setCloseBehavior: (behavior: 'background' | 'exit') => SetCloseBehavior(behavior),
   bootstrap: async () => decode<BootstrapState>(await Bootstrap()),
   preflight: async () => decode<PreflightState>(await Preflight()),
   checkCoordinator: async (url: string) => decode<CoordinatorCheck>(await CheckCoordinator(url)),
@@ -134,13 +133,11 @@ const previewBackend = {
     return {
       ready: previewStartupMode !== 'slow' || previewStatusChecks >= 30,
       error: previewStartupMode === 'error' ? '测试：本地联机核心启动失败' : undefined,
-      close_behavior: 'background' as const,
-      version: '1.0.5',
+      version: '1.0.6',
     }
   },
-  setCloseBehavior: async () => undefined,
   bootstrap: async () => createPreviewState(),
-  preflight: async () => ({ runtime_ready: true, administrator: true, client_ready: true, wintun_ready: true, service_installed: true, service_ready: true, message: 'Windows 后台网络服务、联机核心与 Wintun 已就绪' }),
+  preflight: async () => ({ runtime_ready: true, administrator: true, client_ready: true, wintun_ready: true, message: '应用联机核心与 Wintun 已就绪；退出应用会同步断开虚拟网络' }),
   checkCoordinator: async () => ({ reachable: true, message: '协调服务连接正常' }),
   setup: async () => createPreviewState(), logout: async () => ({}),
   createRoom: async () => previewState.snapshot!.rooms[0], joinRoom: async () => previewState.snapshot!.rooms[0],

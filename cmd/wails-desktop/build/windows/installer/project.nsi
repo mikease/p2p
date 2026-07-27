@@ -3,7 +3,7 @@ Unicode true
 !define INFO_PROJECTNAME "Virtual-LAN"
 !define INFO_COMPANYNAME "Virtual LAN"
 !define INFO_PRODUCTNAME "Virtual LAN"
-!define INFO_PRODUCTVERSION "1.0.5"
+!define INFO_PRODUCTVERSION "1.0.6"
 !define INFO_COPYRIGHT "Copyright (c) 2026 Virtual LAN"
 !define PRODUCT_EXECUTABLE "virtual-lan.exe"
 !define UNINST_KEY_NAME "VirtualLAN"
@@ -92,19 +92,20 @@ Section
 
     !insertmacro wails.webview2runtime
 
-    SetOutPath $INSTDIR
-
-    File "payload\install-network-service.ps1"
+    ; Remove the legacy background service during an upgrade. New versions run
+    ; the network core only while the desktop application is open.
+    InitPluginsDir
+    SetOutPath "$PLUGINSDIR"
     File "payload\uninstall-network-service.ps1"
-    File "payload\stop-installed-processes.ps1"
-
-    ; Stop an older installation before replacing locked executables.
-    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\install-network-service.ps1" -TargetDirectory "$INSTDIR" -StopOnly'
+    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\uninstall-network-service.ps1" -KeepRuntimeFiles -RemoveLocalToken'
     Pop $0
     ${If} $0 != 0
-        MessageBox MB_ICONSTOP|MB_OK "The existing Virtual LAN Network Service could not be stopped (error $0)."
+        MessageBox MB_ICONSTOP|MB_OK "The legacy Virtual LAN Network Service could not be removed (error $0)."
         Abort
     ${EndIf}
+
+    SetOutPath $INSTDIR
+    File "payload\stop-installed-processes.ps1"
     nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\stop-installed-processes.ps1" -TargetDirectory "$INSTDIR"'
     Pop $0
     ${If} $0 != 0
@@ -116,16 +117,8 @@ Section
 
     File "payload\client.exe"
     File "payload\desktop-service.exe"
-    File "payload\virtual-lan-network-service.exe"
     File "payload\wintun.dll"
     File "payload\START-HERE.txt"
-
-    DetailPrint "Installing and starting Virtual LAN Network Service..."
-    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\install-network-service.ps1" -SourceDirectory "$INSTDIR" -TargetDirectory "$INSTDIR"'
-    Pop $0
-    ${If} $0 != 0
-        MessageBox MB_ICONEXCLAMATION|MB_OK "Virtual LAN was installed, but its background network service is unavailable (error $0). Re-run this installer to repair it."
-    ${EndIf}
 
     CreateShortcut "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
     CreateShortCut "$DESKTOP\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
@@ -143,13 +136,6 @@ Section "uninstall"
 		Abort
 	uninstall_path_ok:
 
-    DetailPrint "Stopping and removing Virtual LAN Network Service..."
-    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\uninstall-network-service.ps1" -KeepRuntimeFiles'
-    Pop $0
-    ${If} $0 != 0
-        MessageBox MB_ICONSTOP|MB_OK "The Virtual LAN Network Service could not be removed (error $0). See the uninstaller details."
-        Abort
-    ${EndIf}
     nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\stop-installed-processes.ps1" -TargetDirectory "$INSTDIR"'
     Pop $0
     ${If} $0 != 0

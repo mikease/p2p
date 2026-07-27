@@ -36,4 +36,4 @@ if ($RemoveLocalToken) {
         Remove-Item -LiteralPath $tokenFile -Force
     }
 }
-Write-Host "Virtual LAN Network Service was removed. Account, chat, and device data were preserved."
+Write-Host "Legacy Virtual LAN Network Service was removed. Account, chat, and device data were preserved."

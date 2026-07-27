@@ -70,6 +70,42 @@ func TestAutomaticNetworkConfigurationPreservesCustomDeployment(t *testing.T) {
 	}
 }
 
+func TestPreferredRoomRestoresLastRoomAndFallsBack(t *testing.T) {
+	rooms := []social.RoomView{{ID: "room-a", Name: "A"}, {ID: "room-b", Name: "B"}}
+	selected, ok := preferredRoom(rooms, "room-b")
+	if !ok || selected.ID != "room-b" {
+		t.Fatalf("preferred room=%#v ok=%v", selected, ok)
+	}
+	selected, ok = preferredRoom(rooms, "missing")
+	if !ok || selected.ID != "room-a" {
+		t.Fatalf("fallback room=%#v ok=%v", selected, ok)
+	}
+	if _, ok := preferredRoom(nil, "room-a"); ok {
+		t.Fatal("empty room list reported an automatic network target")
+	}
+}
+
+func TestRememberLastRoomPersistsApplicationNetworkTarget(t *testing.T) {
+	directory := t.TempDir()
+	desktop := &Desktop{
+		configDir:  directory,
+		configPath: filepath.Join(directory, "desktop.json"),
+		config:     Config{CoordinatorURL: defaultCoordinatorURL, TunName: "VirtualLAN"},
+	}
+	desktop.rememberLastRoom("room-b")
+	data, err := os.ReadFile(desktop.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved Config
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.LastRoomID != "room-b" {
+		t.Fatalf("last room=%q", saved.LastRoomID)
+	}
+}
+
 func TestLegacyChatEnvelopeMismatchDetection(t *testing.T) {
 	for _, test := range []struct {
 		name    string

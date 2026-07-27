@@ -55,7 +55,6 @@ const messages = ref<ChatMessage[]>([])
 const transfers = ref<FileTransfer[]>([])
 const fileRecipient = ref('')
 const settingsTab = ref<'account' | 'network' | 'logs'>('account')
-const closeBehavior = ref<'background' | 'exit'>('background')
 const appVersion = ref('')
 
 let refreshTimer = 0
@@ -207,7 +206,6 @@ async function initialise() {
     while (request === startupSequence && Date.now() < deadline) {
       const status = await backend.status()
       appVersion.value = status.version || ''
-      if (status.close_behavior === 'background' || status.close_behavior === 'exit') closeBehavior.value = status.close_behavior
       if (status.ready) {
         ready = true
         break
@@ -229,19 +227,14 @@ async function initialise() {
   }
 }
 
-async function updateCloseBehavior(behavior: 'background' | 'exit') {
-  const previous = closeBehavior.value
-  closeBehavior.value = behavior
-  try {
-    await backend.setCloseBehavior(behavior)
-    notify(behavior === 'background' ? '关闭窗口后将在系统托盘继续运行' : '关闭窗口后将断开网络并退出程序')
-  } catch (error) {
-    closeBehavior.value = previous
-    notify(errorText(error), true)
-  }
-}
-
 function closeWindow() { Quit() }
+
+async function connectRoomAutomatically(roomID: string) {
+  if (state.value?.network.status && state.value.network.status !== 'stopped') {
+    await backend.disconnect()
+  }
+  await backend.connect(roomID)
+}
 
 async function createRoom() {
   if (!roomName.value.trim()) return
@@ -253,7 +246,9 @@ async function createRoom() {
     roomName.value = ''
     openChatSection('room')
     await refresh()
-    notify('房间创建成功，可以邀请好友了')
+    await connectRoomAutomatically(room.id)
+    await refresh()
+    notify('房间创建成功，虚拟网络正在启动')
   } catch (error) { notify(errorText(error), true) } finally { busy.value = false }
 }
 
@@ -267,7 +262,9 @@ async function joinRoom() {
     inviteCode.value = ''
     openChatSection('messages')
     await refresh()
-    notify('已加入房间')
+    await connectRoomAutomatically(room.id)
+    await refresh()
+    notify('已加入房间，虚拟网络正在启动')
   } catch (error) { notify(errorText(error), true) } finally { busy.value = false }
 }
 
@@ -652,7 +649,7 @@ onBeforeUnmount(() => {
         <button title="切换主题" @click="toggleTheme"><AppIcon :name="dark ? 'moon' : 'sun'" :size="17" /></button>
         <button title="最小化" @click="WindowMinimise"><span class="minimise-line"></span></button>
         <button title="最大化" @click="WindowToggleMaximise"><span class="maximise-box"></span></button>
-        <button class="close" :title="closeBehavior === 'background' ? '隐藏到系统托盘' : '退出程序'" @click="closeWindow">×</button>
+        <button class="close" title="断开网络并退出程序" @click="closeWindow">×</button>
       </div>
     </header>
 
@@ -677,7 +674,7 @@ onBeforeUnmount(() => {
         </div>
         <div v-else-if="setupStep === 3" class="setup-content">
           <span class="setup-icon"><AppIcon name="shield" :size="28" /></span><h1>检查联机环境</h1><p>确认网络核心、虚拟网卡组件和管理员权限。</p>
-          <div class="setup-checks"><article><i :class="{ ok: preflight?.runtime_ready }"></i><span><strong>Go 联机核心与 Wintun</strong><small>{{ preflight?.message || '点击下方按钮开始检测' }}</small></span></article><article><i :class="{ ok: preflight?.administrator }"></i><span><strong>{{ preflight?.service_ready ? 'Windows 后台网络服务' : '管理员权限' }}</strong><small>{{ preflight?.service_ready ? '服务已运行，虚拟网卡不依赖界面窗口' : preflight?.administrator ? '权限已就绪' : preflight?.service_installed ? '服务已安装但未运行' : preflight ? '需要安装后台服务或以管理员身份运行' : '等待检测' }}</small></span></article></div>
+          <div class="setup-checks"><article><i :class="{ ok: preflight?.runtime_ready }"></i><span><strong>Go 联机核心与 Wintun</strong><small>{{ preflight?.message || '点击下方按钮开始检测' }}</small></span></article><article><i :class="{ ok: preflight?.administrator }"></i><span><strong>管理员权限</strong><small>{{ preflight?.administrator ? '权限已就绪，应用可直接管理虚拟网卡' : preflight ? '请重新启动并同意 Windows 权限确认' : '等待检测' }}</small></span></article></div>
           <div class="automatic-config-note"><AppIcon name="check" :size="18" /><span><strong>联机参数将自动配置</strong><small>无需填写服务器、STUN、中继或虚拟网卡参数。</small></span></div>
         </div>
         <div v-else class="setup-content">
@@ -780,7 +777,7 @@ onBeforeUnmount(() => {
         <section v-else class="page settings-page">
           <header class="page-header"><div><span class="page-icon"><AppIcon name="settings" :size="24" /></span><div><h1>设置与诊断</h1><p>账号、网络配置与排障信息集中在这里。</p></div></div><span class="connection-chip" :class="network?.status"><i></i>{{ currentNetworkLabel }}</span></header>
           <div class="tabs"><button :class="{ active: settingsTab === 'account' }" @click="settingsTab = 'account'">账号设置</button><button :class="{ active: settingsTab === 'network' }" @click="settingsTab = 'network'">网络配置</button><button :class="{ active: settingsTab === 'logs' }" @click="settingsTab = 'logs'">诊断日志</button></div>
-          <div v-if="settingsTab === 'account'" class="settings-grid"><article class="panel account-card"><header><b>{{ initials(snapshot?.me.display_name) }}</b><span><h2>{{ snapshot?.me.display_name }}</h2><p>@{{ snapshot?.me.username }}</p></span><i></i></header><dl><div><dt>协调服务器</dt><dd>{{ state?.config.coordinator_url }}</dd></div><div><dt>虚拟网卡</dt><dd>{{ state?.config.tun_name }}</dd></div></dl><section class="account-devices"><h3>已绑定设备</h3><div v-for="device in state?.devices || []" :key="device.id"><span><strong>{{ device.current ? '当前设备' : device.id }}</strong><small>{{ device.id }}</small></span><button v-if="!device.current" class="text-link" :disabled="busy" @click="removeAccountDevice(device.id)">移除</button></div></section><button class="button secondary" @click="reconfigure">重新配置或切换账号</button></article><article class="panel setup-checks"><h2>系统检查</h2><article><i :class="{ ok: preflight?.runtime_ready }"></i><span><strong>Go 联机核心与 Wintun</strong><small>{{ preflight?.message }}</small></span></article><article><i :class="{ ok: preflight?.administrator }"></i><span><strong>{{ preflight?.service_ready ? 'Windows 后台网络服务' : '管理员权限' }}</strong><small>{{ preflight?.service_ready ? '已开机自启，关闭界面不会断开网卡' : preflight?.administrator ? '权限已就绪' : preflight?.service_installed ? '服务已安装但未运行' : '连接时需要管理员权限' }}</small></span></article><article><i :class="{ ok: selectedRoomConnected }"></i><span><strong>虚拟网络</strong><small>{{ networkLabel }}</small></span></article><button class="text-link" @click="refreshPreflight">重新检测</button></article><article class="panel close-behavior-card"><h2>关闭窗口时</h2><p>选择点右上角关闭按钮或按 Alt+F4 后的行为。系统托盘菜单始终可以彻底退出。</p><label :class="{ active: closeBehavior === 'background' }"><input type="radio" name="close-behavior" value="background" :checked="closeBehavior === 'background'" @change="updateCloseBehavior('background')"><span><strong>后台运行</strong><small>隐藏到系统托盘，保留当前网络连接</small></span></label><label :class="{ active: closeBehavior === 'exit' }"><input type="radio" name="close-behavior" value="exit" :checked="closeBehavior === 'exit'" @change="updateCloseBehavior('exit')"><span><strong>直接关闭</strong><small>断开网络并退出 Virtual LAN</small></span></label></article></div>
+          <div v-if="settingsTab === 'account'" class="settings-grid"><article class="panel account-card"><header><b>{{ initials(snapshot?.me.display_name) }}</b><span><h2>{{ snapshot?.me.display_name }}</h2><p>@{{ snapshot?.me.username }}</p></span><i></i></header><dl><div><dt>协调服务器</dt><dd>{{ state?.config.coordinator_url }}</dd></div><div><dt>虚拟网卡</dt><dd>{{ state?.config.tun_name }}</dd></div></dl><section class="account-devices"><h3>已绑定设备</h3><div v-for="device in state?.devices || []" :key="device.id"><span><strong>{{ device.current ? '当前设备' : device.id }}</strong><small>{{ device.id }}</small></span><button v-if="!device.current" class="text-link" :disabled="busy" @click="removeAccountDevice(device.id)">移除</button></div></section><button class="button secondary" @click="reconfigure">重新配置或切换账号</button></article><article class="panel setup-checks"><h2>系统检查</h2><article><i :class="{ ok: preflight?.runtime_ready }"></i><span><strong>Go 联机核心与 Wintun</strong><small>{{ preflight?.message }}</small></span></article><article><i :class="{ ok: preflight?.administrator }"></i><span><strong>管理员权限</strong><small>{{ preflight?.administrator ? '应用已获得虚拟网卡管理权限' : '请重新启动并同意 Windows 权限确认' }}</small></span></article><article><i :class="{ ok: selectedRoomConnected }"></i><span><strong>虚拟网络</strong><small>{{ networkLabel }}</small></span></article><button class="text-link" @click="refreshPreflight">重新检测</button></article><article class="panel lifecycle-card"><h2>网络生命周期</h2><p>Virtual LAN 不安装 Windows 后台服务。打开应用时会恢复上次房间网络，关闭窗口或按 Alt+F4 时会同步断开虚拟网卡并退出。</p></article></div>
           <div v-else-if="settingsTab === 'network'" class="settings-grid"><article class="panel config-card"><h2>自动网络配置</h2><label>协调服务器 URL<input :value="state?.config.coordinator_url" readonly></label><div class="config-pair"><label>STUN 地址<input :value="state?.config.stun" readonly></label><label>中继地址<input :value="state?.config.relay" readonly></label></div><p>旧版默认地址会在启动时自动升级；只有自建部署才需要手工修改。</p></article><article class="panel network-overview"><h2>当前连接</h2><div v-if="networkErrorHint && ['error', 'transport_only'].includes(network?.status || '')" class="network-warning"><AppIcon name="alert" :size="17" /><span><strong>虚拟网卡未就绪</strong><small>{{ networkErrorHint }}</small></span></div><dl><div><dt>虚拟网卡状态</dt><dd :class="network?.status">{{ currentNetworkLabel }}</dd></div><div><dt>虚拟 IP</dt><dd>{{ network?.status === 'connected' ? network.virtual_ip || '正在分配' : '未启用' }}</dd></div><div><dt>P2P 直连数量</dt><dd>{{ network?.direct_peers || 0 }}</dd></div><div><dt>P2P 打洞地址</dt><dd>{{ currentDirectEndpointLabel }}</dd></div><div><dt>中继回退</dt><dd>{{ network?.relay_available ? '服务器已确认' : '未确认可达' }}</dd></div></dl></article></div>
           <div v-else class="logs-layout"><article class="panel diagnostics-summary"><h2>诊断摘要</h2><div><span>运行状态<strong>{{ network?.status }}</strong></span><span>虚拟 IP<strong>{{ network?.status === 'connected' ? network.virtual_ip || '正在分配' : '未启用' }}</strong></span><span>直连路径<strong>{{ network?.direct_peers || 0 }}</strong></span><span>打洞地址<strong>{{ currentDirectEndpointLabel }}</strong></span><span>中继状态<strong>{{ network?.relay_available ? '服务器已确认' : '未确认可达' }}</strong></span></div></article><article class="panel log-console"><header><h2>网络日志</h2><span>只用于排查连接问题</span></header><pre>{{ network?.logs?.join('\n') || '等待连接…' }}</pre></article></div>
         </section>

@@ -5,7 +5,7 @@
 - Wails v2.13.0 承载 WebView2 窗口和强类型 Go Binding。
 - Vue 3 + TypeScript 实现玩家大厅、房间、好友、聊天、文件和设置页面。
 - 迁移期间继续使用现有 Go 桌面服务作为 Sidecar，保留已经验证过的 P2P、Wintun、聊天、文件和语音后端行为。
-- Windows 后台网络服务独立持有虚拟网卡权限，关闭 Wails 窗口不会停止服务托管的网络。
+- 桌面应用以管理员权限直接管理 Wintun；启动时恢复虚拟网络，关闭时同步断开，不安装后台网络服务。
 
 在仓库根目录构建：
 
@@ -25,13 +25,11 @@ bin/release/virtual-lan-wails-windows-amd64
 virtual-lan.exe
 desktop-service.exe
 client.exe
-virtual-lan-network-service.exe
 wintun.dll
-install-network-service.ps1
-uninstall-network-service.ps1
+START-HERE.txt
 ```
 
-首次使用时以管理员身份运行 `install-network-service.ps1`，以后可以用普通权限启动 `virtual-lan.exe`。
+双击 `virtual-lan.exe` 并同意管理员权限确认即可。创建或加入房间会自动启动网络，再次打开软件会恢复上次房间；关闭窗口会断开网络并退出。
 
 在此目录执行独立检查：
 

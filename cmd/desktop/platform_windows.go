@@ -53,27 +53,6 @@ func isAdministrator() bool {
 	return admin != 0
 }
 
-func networkServiceInstalled() bool {
-	advapi32 := syscall.NewLazyDLL("advapi32.dll")
-	openManager := advapi32.NewProc("OpenSCManagerW")
-	closeHandle := advapi32.NewProc("CloseServiceHandle")
-	manager, _, _ := openManager.Call(0, 0, 0x0001) // SC_MANAGER_CONNECT
-	if manager == 0 {
-		return false
-	}
-	defer closeHandle.Call(manager)
-	name, err := syscall.UTF16PtrFromString("VirtualLANNetwork")
-	if err != nil {
-		return false
-	}
-	service, _, _ := advapi32.NewProc("OpenServiceW").Call(manager, uintptr(unsafe.Pointer(name)), 0x0004) // SERVICE_QUERY_STATUS
-	if service == 0 {
-		return false
-	}
-	closeHandle.Call(service)
-	return true
-}
-
 func stopWhenParentExits(ctx context.Context, parentPID int, cancel context.CancelFunc) {
 	go func() {
 		handle, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(parentPID))

@@ -1,6 +1,6 @@
 param(
-    [string]$PayloadDirectory = "bin\release-1.0.5\virtual-lan-wails-windows-amd64",
-    [string]$OutputDirectory = "bin\installer-1.0.5"
+    [string]$PayloadDirectory = "bin\release-1.0.6\virtual-lan-wails-windows-amd64",
+    [string]$OutputDirectory = "bin\installer-1.0.6"
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,7 +23,6 @@ if (-not (Test-Path -LiteralPath $payloadSource -PathType Container)) {
 }
 
 $scriptSources = @(
-    (Join-Path $PSScriptRoot "install-network-service.ps1"),
     (Join-Path $PSScriptRoot "uninstall-network-service.ps1"),
     (Join-Path $PSScriptRoot "stop-installed-processes.ps1")
 )
@@ -50,7 +49,7 @@ foreach ($unsafePattern in @('MUI_FINISHPAGE_RUN', 'MUI_PAGE_DIRECTORY', 'taskki
         throw "Unsafe installer pattern is not allowed: $unsafePattern"
     }
 }
-foreach ($requiredPattern in @('InstallDir "$PROGRAMFILES64\Virtual LAN"', 'stop-installed-processes.ps1')) {
+foreach ($requiredPattern in @('InstallDir "$PROGRAMFILES64\Virtual LAN"', 'stop-installed-processes.ps1', 'uninstall-network-service.ps1')) {
     if (-not $installerSource.Contains($requiredPattern)) {
         throw "Required installer safeguard is missing: $requiredPattern"
     }
@@ -59,7 +58,6 @@ foreach ($requiredPattern in @('InstallDir "$PROGRAMFILES64\Virtual LAN"', 'stop
 $payloadFiles = @(
     "client.exe",
     "desktop-service.exe",
-    "virtual-lan-network-service.exe",
     "wintun.dll",
     "START-HERE.txt"
 )
@@ -79,7 +77,6 @@ New-Item -ItemType Directory -Force -Path $stagingRoot, $outputRoot | Out-Null
 foreach ($name in $payloadFiles) {
     Copy-Item -LiteralPath (Join-Path $payloadSource $name) -Destination (Join-Path $stagingRoot $name)
 }
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot "install-network-service.ps1") -Destination $stagingRoot
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "uninstall-network-service.ps1") -Destination $stagingRoot
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "stop-installed-processes.ps1") -Destination $stagingRoot
 
@@ -121,3 +118,25 @@ Copy-Item -LiteralPath $builtInstaller -Destination $destination -Force
 $hash = Get-FileHash -Algorithm SHA256 -LiteralPath $destination
 Write-Host "Installer: $destination"
 Write-Host "SHA-256: $($hash.Hash)"
+
+$portableName = "Virtual-LAN-$productVersion-windows-amd64-portable"
+$portableRoot = Join-Path $outputRoot $portableName
+$portableZip = Join-Path $outputRoot "$portableName.zip"
+if (Test-Path -LiteralPath $portableRoot) {
+    Remove-Item -LiteralPath $portableRoot -Recurse -Force
+}
+if (Test-Path -LiteralPath $portableZip) {
+    Remove-Item -LiteralPath $portableZip -Force
+}
+New-Item -ItemType Directory -Force -Path $portableRoot | Out-Null
+foreach ($name in @("virtual-lan.exe") + $payloadFiles) {
+    $source = Join-Path $payloadSource $name
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+        throw "Portable package is missing: $name"
+    }
+    Copy-Item -LiteralPath $source -Destination (Join-Path $portableRoot $name)
+}
+Compress-Archive -Path (Join-Path $portableRoot "*") -DestinationPath $portableZip -CompressionLevel Optimal
+$portableHash = Get-FileHash -Algorithm SHA256 -LiteralPath $portableZip
+Write-Host "Portable ZIP: $portableZip"
+Write-Host "SHA-256: $($portableHash.Hash)"

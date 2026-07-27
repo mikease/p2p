@@ -6,8 +6,6 @@ export function Exit():Promise<void>;
 
 export function Services():Promise<Array<any>>;
 
-export function SetCloseBehavior(arg1:string):Promise<void>;
-
 export function Show():Promise<void>;
 
 export function Status():Promise<main.AppStatus>;

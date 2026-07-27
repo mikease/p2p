@@ -1,57 +1,44 @@
-# Virtual LAN Windows 后台网络服务
+# Windows 网络生命周期
 
-`VirtualLANNetwork` 是只负责虚拟网卡、P2P/Relay 和 `client.exe` 生命周期的 Windows 服务。Wails 界面、托盘、文件选择和聊天加密仍运行在当前用户会话，避免把交互界面放进 Windows Session 0。
+从 1.0.6 开始，Virtual LAN 不再安装或运行 Windows 后台网络服务。桌面应用自身以管理员权限启动联机核心并管理 Wintun，网络状态与应用生命周期保持一致。
 
-## 安装
+## 用户看到的行为
 
-完整 Wails 发布目录包含：
+- 打开应用并登录后，自动恢复上次使用的房间网络；没有上次记录时选择账号加入的第一个房间。
+- 创建或加入房间后，自动切换到该房间并启动虚拟网络。
+- 关闭主窗口、按 `Alt+F4` 或选择退出时，同步结束 `client.exe`、关闭 WireGuard/Wintun 会话并退出应用。
+- 软件关闭后不保留托盘后台联机，不设置开机启动的网络服务。
+- 设置页仍保留手动连接和断开能力，用于切换房间或故障恢复。
 
-- `virtual-lan-network-service.exe`
-- `client.exe`
-- `wintun.dll`
-- `install-network-service.ps1`
-- `uninstall-network-service.ps1`
+## 为什么仍需要管理员权限
 
-首次使用时退出旧版 Virtual LAN，右键用 PowerShell 运行 `install-network-service.ps1` 并同意管理员授权。脚本会：
+Windows 创建和配置 Wintun 虚拟网卡需要管理员权限。`virtual-lan.exe` 的清单声明了 `requireAdministrator`，所以每次启动会显示 Windows 权限确认。这是直接管理虚拟网卡所需的权限，不代表程序会安装后台服务。
 
-1. 将三个网络运行文件复制到受普通用户保护的 `%ProgramFiles%\Virtual LAN`，避免 LocalSystem 从可写下载目录运行程序。
-2. 在当前用户 `%AppData%\virtual-lan` 创建 256 位本机 IPC 令牌，并只允许当前用户、SYSTEM 和管理员读取。
-3. 注册自动启动、失败自动重启的 `VirtualLANNetwork` 服务。
-4. 立即启动服务；控制端仅监听 `127.0.0.1:47821`。
+## 发布目录
 
-验证：
+安装版和免安装版的运行文件为：
 
-```powershell
-Get-Service VirtualLANNetwork
-Get-Content "$env:APPDATA\virtual-lan\network-service.log" -Tail 50
+```text
+virtual-lan.exe
+desktop-service.exe
+client.exe
+wintun.dll
+START-HERE.txt
 ```
 
-应用“设置与诊断”应显示“Windows 后台网络服务已运行”。安装后 Wails 不需要以管理员身份启动；关闭 Wails 窗口不会停止服务托管的虚拟网卡。重新打开界面会重新读取服务状态。
+这些文件必须保持在同一目录。用户只需启动 `virtual-lan.exe`。
 
-## 更新
+## 从旧版本升级
 
-新版本发布后，在新发布目录再次以管理员身份运行 `install-network-service.ps1`。脚本会停止旧服务、覆盖 Program Files 中的受保护运行文件、更新服务命令行并重新启动，不会删除账号、设备身份、聊天记录或文件任务。
+1.0.6 安装器会在覆盖文件前停止旧进程，并删除旧版本注册的 `VirtualLANNetwork` 服务和本地服务令牌。账号、设备身份、聊天记录、房间数据及收到的文件不会被删除。
 
-## 卸载
+免安装版不会自行修改系统中旧服务。如果电脑曾安装 1.0.5 或更早版本，建议先运行 1.0.6 安装包完成一次清理，再按需改用免安装版。
 
-以管理员身份运行：
+## 诊断
 
-```powershell
-.\uninstall-network-service.ps1
-```
+如果应用显示“虚拟网络未连接”：
 
-默认删除 Windows 服务及 Program Files 中的网络运行文件，保留用户数据和 IPC 令牌。确实需要删除本机服务令牌时使用：
-
-```powershell
-.\uninstall-network-service.ps1 -RemoveLocalToken
-```
-
-该参数不会删除 `identity.json`、`desktop.json`、聊天记录或已接收文件。
-
-## 安全边界
-
-- 服务端 API 只接受回环地址请求，并要求至少 256 位随机 Bearer Token。
-- 服务只从管理员保护的 Program Files 目录运行 `client.exe` 和加载 `wintun.dll`，控制请求不能指定其他可执行文件或 DLL。
-- 服务的状态目录在安装时固定到当前用户 Virtual LAN 目录，普通 IPC 请求不能切换身份文件或任意写入路径。
-- 房间票据仍由桌面端向 Coordinator 申请并自动续期；Windows 服务只持有当前网络会话所需的短期票据。
-- 当前阶段仍以单个活动房间作为网络授权范围。登录即加入全局授权网络需要下一阶段把房间 ACL、稳定虚拟 IP 和多房间节点集合下沉到网络核心，不能用“自动点击所有房间”代替。
+1. 重新启动 `virtual-lan.exe`，确认同意了管理员权限。
+2. 检查 `client.exe` 和 `wintun.dll` 是否与主程序位于同一目录。
+3. 在“设置与诊断”重新检测环境，并复制联机日志。
+4. 分清“P2P 直连/加密中继已建立”和“虚拟网卡已连接”：前者只表示传输路径可用，只有 Wintun 成功启动后虚拟 IP 才能互相访问。

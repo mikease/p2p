@@ -4,7 +4,7 @@ Virtual LAN 是一个面向 Windows 玩家的虚拟局域网联机工具。用�
 
 项目架构、开发路线、稳定性标准和每次开发进度统一记录在[开发文档](doc/DEVELOPMENT.md)中。
 
-> 当前版本仍采用“房间级虚拟网络”：成员进入同一房间后点击“连接房间”。Windows 后台服务已经完成，但“登录后自动加入全局设备网络”的 Tailscale 式全局组网仍在后续开发中。
+> 当前版本采用“应用生命周期内的房间级虚拟网络”：启动软件会自动恢复上次房间，创建或加入房间会自动连接；关闭软件时同步断开网络，不安装 Windows 后台网络服务。
 
 ## 下载
 
@@ -13,7 +13,7 @@ Windows 内测版可直接从 GitHub Releases 下载：
 - [Virtual LAN v0.1.0 内测版](https://github.com/mikease/p2p/releases/tag/v0.1.0)
 - [Windows amd64 客户端 ZIP](https://github.com/mikease/p2p/releases/download/v0.1.0/Virtual-LAN-v0.1.0-windows-amd64.zip)
 
-首次使用时解压全部文件，以管理员身份运行 `install-network-service.ps1`，以后直接启动 `virtual-lan.exe`。
+首次使用时解压全部文件，双击 `virtual-lan.exe` 并同意管理员权限确认。安装版和免安装版都不需要单独配置网络服务。
 
 ## 已实现功能
 
@@ -21,7 +21,7 @@ Windows 内测版可直接从 GitHub Releases 下载：
 
 - Wails v2 + Vue 3 + TypeScript 原生 Windows 桌面界面。
 - Material 风格导航、深色/浅色主题、系统托盘和首次运行引导。
-- Windows 后台网络服务开机自启并持有虚拟网卡权限；关闭界面不会停止服务托管的网络。
+- 桌面应用直接持有虚拟网卡权限，启动时恢复上次网络，关闭窗口时同步断开。
 - 自动配置 `shuan.space` 协调服务、多 STUN 回退，以及 UDP/WSS 双中继地址。
 
 ### 好友、房间与聊天
@@ -59,7 +59,7 @@ Windows 内测版可直接从 GitHub Releases 下载：
 └──────────────────┬───────────────────┘
                    │ Token 保护的回环接口
 ┌──────────────────▼───────────────────┐
-│ Windows 后台网络服务                 │
+│ Go 联机核心（随应用启动与关闭）        │
 │ Wintun、WireGuard、打洞、路径与中继    │
 └──────────────────┬───────────────────┘
                    │
@@ -83,22 +83,18 @@ Windows 内测版可直接从 GitHub Releases 下载：
 virtual-lan.exe
 desktop-service.exe
 client.exe
-virtual-lan-network-service.exe
 wintun.dll
-install-network-service.ps1
-uninstall-network-service.ps1
 START-HERE.txt
 ```
 
-安装后台服务：
+启动客户端：
 
-1. 关闭正在运行的旧版 Virtual LAN。
-2. 保持上述文件位于同一目录。
-3. 以管理员身份运行 `install-network-service.ps1`。
-4. 确认服务 `VirtualLANNetwork` 已启动。
-5. 以后使用普通权限运行 `virtual-lan.exe`。
+1. 保持上述文件位于同一目录。
+2. 运行 `virtual-lan.exe` 并同意管理员权限确认。
+3. 登录后会自动恢复上次房间网络；创建或加入房间也会自动连接。
+4. 关闭窗口或按 Alt+F4 会同步断开网络并退出。
 
-安装脚本会把网络核心复制到受保护的 `%ProgramFiles%\Virtual LAN`，并注册开机自启和失败自动重启。详细说明见 [Windows 后台服务文档](doc/WINDOWS_SERVICE.md)。
+安装包升级时会自动清理旧版本遗留的 `VirtualLANNetwork` 服务。详细说明见 [Windows 网络生命周期文档](doc/WINDOWS_SERVICE.md)。
 
 ### 从源码构建
 
@@ -180,7 +176,7 @@ go build -o .\bin\desktop-console.exe .\cmd\desktop
 .\bin\desktop-console.exe -no-elevate
 ```
 
-`-no-elevate` 只适合不创建 Wintun 的 UI 开发。真正使用虚拟网卡时，应安装 Windows 后台网络服务或使用管理员权限运行兼容启动器。
+`-no-elevate` 只适合不创建 Wintun 的 UI 开发。真正使用虚拟网卡时，应直接以管理员权限运行桌面应用。
 
 ### 无 UI 协议诊断
 
@@ -257,7 +253,6 @@ virtual-lan/
 │  ├─ client/             网络核心客户端
 │  ├─ desktop/            Go 本地桌面服务与兼容 Web UI
 │  ├─ wails-desktop/      Wails + Vue Windows 桌面应用
-│  ├─ network-service/    Windows 后台网络服务
 │  ├─ coordinator/        账号、房间和网络协调服务
 │  ├─ stun-server/        STUN Binding 服务
 │  └─ relay-server/       UDP/WSS 中继服务
@@ -275,7 +270,6 @@ virtual-lan/
 │  ├─ filetransfer/       文件传输与断点恢复
 │  ├─ routing/            虚拟 IPv4 路由和反欺骗
 │  └─ tun/                Windows Wintun
-├─ internal/networkservice/ Windows 服务网络进程管理
 └─ tunnel/
    ├─ wireguard/          wireguard-go、TUN 和自定义 Bind
    ├─ secure/             加密功能消息通道
