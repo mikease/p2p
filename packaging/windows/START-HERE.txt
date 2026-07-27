@@ -1,7 +1,7 @@
-Virtual LAN 1.0.6 Windows 客户端
+Virtual LAN 1.0.7 Windows 客户端
 ================================
 
-推荐使用 Virtual-LAN-1.0.6-windows-amd64-setup.exe 安装。安装程序会请求管理员权限，把完整程序写入 Program Files，并创建桌面与开始菜单快捷方式。升级安装会自动删除 1.0.5 及更早版本遗留的 VirtualLANNetwork 服务。
+推荐使用 Virtual-LAN-1.0.7-windows-amd64-setup.exe 安装。安装程序会请求管理员权限，把完整程序写入 Program Files，并创建桌面与开始菜单快捷方式。升级安装会自动删除 1.0.5 及更早版本遗留的 VirtualLANNetwork 服务。
 
 如果使用免安装 ZIP：
 1. 解压整个文件夹，不要单独复制 virtual-lan.exe。

@@ -105,6 +105,27 @@ func TestPublicFileTransferDoesNotExposeAccessToken(t *testing.T) {
 	}
 }
 
+func TestAutomaticFileDestinationUsesSafeUniqueName(t *testing.T) {
+	dir := t.TempDir()
+	first, err := automaticFileDestinationIn(dir, `..\world.zip`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(first) != dir || filepath.Base(first) != "world.zip" {
+		t.Fatalf("unexpected automatic destination: %q", first)
+	}
+	if err := os.WriteFile(first, []byte("existing"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	second, err := automaticFileDestinationIn(dir, "world.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Base(second) != "world (1).zip" {
+		t.Fatalf("expected collision suffix, got %q", second)
+	}
+}
+
 func TestPublicFileTransferReportsDirectRelayAndETA(t *testing.T) {
 	desktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
 	if err != nil {

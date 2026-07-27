@@ -133,7 +133,7 @@ const previewBackend = {
     return {
       ready: previewStartupMode !== 'slow' || previewStatusChecks >= 30,
       error: previewStartupMode === 'error' ? '测试：本地联机核心启动失败' : undefined,
-      version: '1.0.6',
+      version: '1.0.7',
     }
   },
   bootstrap: async () => createPreviewState(),

@@ -101,25 +101,26 @@ type NetworkPeerState struct {
 }
 
 type Desktop struct {
-	mu           sync.Mutex
-	launchMu     sync.Mutex
-	configPath   string
-	configDir    string
-	config       Config
-	network      NetworkState
-	command      *exec.Cmd
-	stopFile     string
-	ticketFile   string
-	statusFile   string
-	directPeers  map[string]struct{}
-	chatHistory  *chatcrypto.HistoryStore
-	fileMu       sync.Mutex
-	fileServer   *filetransfer.Server
-	filePicks    map[string]pickedFile
-	fileJobs     map[string]*fileJob
-	fileJobStore *filetransfer.JobStore
-	logger       *log.Logger
-	http         *http.Client
+	mu            sync.Mutex
+	launchMu      sync.Mutex
+	configPath    string
+	configDir     string
+	config        Config
+	network       NetworkState
+	command       *exec.Cmd
+	stopFile      string
+	ticketFile    string
+	statusFile    string
+	directPeers   map[string]struct{}
+	chatHistory   *chatcrypto.HistoryStore
+	fileMu        sync.Mutex
+	fileServer    *filetransfer.Server
+	filePicks     map[string]pickedFile
+	fileJobs      map[string]*fileJob
+	fileAccepting map[string]struct{}
+	fileJobStore  *filetransfer.JobStore
+	logger        *log.Logger
+	http          *http.Client
 }
 
 type bootstrapResponse struct {
@@ -215,11 +216,12 @@ func newDesktop(configDir string, logger *log.Logger) (*Desktop, error) {
 	d := &Desktop{
 		configDir: configDir, configPath: filepath.Join(configDir, "desktop.json"),
 		logger: logger, http: &http.Client{Timeout: 8 * time.Second},
-		network:     NetworkState{Status: "stopped", Logs: []string{}},
-		directPeers: make(map[string]struct{}),
-		fileServer:  filetransfer.NewServer(),
-		filePicks:   make(map[string]pickedFile),
-		fileJobs:    make(map[string]*fileJob),
+		network:       NetworkState{Status: "stopped", Logs: []string{}},
+		directPeers:   make(map[string]struct{}),
+		fileServer:    filetransfer.NewServer(),
+		filePicks:     make(map[string]pickedFile),
+		fileJobs:      make(map[string]*fileJob),
+		fileAccepting: make(map[string]struct{}),
 	}
 	data, err := os.ReadFile(d.configPath)
 	hadConfig := err == nil
@@ -915,6 +917,7 @@ func (d *Desktop) events(local *websocket.Conn) {
 		}
 		if event.Transfer != nil {
 			d.applyFileEvent(*event.Transfer)
+			d.scheduleAutomaticFileAccept(*event.Transfer)
 			public := event.Transfer
 			public.AccessToken = ""
 			event.Transfer = public

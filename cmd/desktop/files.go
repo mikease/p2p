@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -75,6 +76,7 @@ func (d *Desktop) listFiles(w http.ResponseWriter, r *http.Request) {
 	roomID := strings.TrimSpace(r.URL.Query().Get("room_id"))
 	for _, transfer := range transfers {
 		d.applyFileEvent(transfer)
+		d.scheduleAutomaticFileAccept(transfer)
 		if transfer.Status == "accepted" {
 			d.syncFileCompletion(transfer.ID)
 		}
@@ -234,41 +236,41 @@ func (d *Desktop) acceptFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	destination, err = filetransfer.ValidateDestination(destination)
-	if err != nil {
-		writeLocalError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	status, err := d.readClientStatus(transfer.RoomID)
+	accepted, err := d.acceptFileTransfer(r.Context(), transfer, destination)
 	if err != nil {
 		writeLocalError(w, http.StatusConflict, err.Error())
 		return
 	}
+	writeLocalJSON(w, http.StatusOK, d.publicFileTransfer(accepted))
+}
+
+func (d *Desktop) acceptFileTransfer(ctx context.Context, transfer social.FileTransferView, destination string) (social.FileTransferView, error) {
+	destination, err := filetransfer.ValidateDestination(destination)
+	if err != nil {
+		return social.FileTransferView{}, err
+	}
+	status, err := d.readClientStatus(transfer.RoomID)
+	if err != nil {
+		return social.FileTransferView{}, err
+	}
 	peerIP := peerVirtualIP(status, transfer.SenderNodeID)
 	if peerIP == "" {
-		writeLocalError(w, http.StatusConflict, "发送方当前不在线或虚拟路由尚未就绪")
-		return
+		return social.FileTransferView{}, errors.New("发送方当前不在线或虚拟路由尚未就绪")
 	}
-	job := &fileJob{
-		Direction: "incoming", Status: "accepting", RoomID: transfer.RoomID, Destination: destination,
-		Endpoint: net.JoinHostPort(peerIP, fmt.Sprint(transfer.SenderPort)), Manifest: manifestFromTransfer(transfer),
-		UpdatedAt: time.Now().UTC(),
-	}
+	job := &fileJob{Direction: "incoming", Status: "accepting", RoomID: transfer.RoomID, Destination: destination,
+		Endpoint: net.JoinHostPort(peerIP, fmt.Sprint(transfer.SenderPort)), Manifest: manifestFromTransfer(transfer), UpdatedAt: time.Now().UTC()}
 	if !d.reserveIncomingJob(transfer.ID, job) {
-		writeLocalError(w, http.StatusTooManyRequests, "最多同时接收两个文件")
-		return
+		return social.FileTransferView{}, errors.New("最多同时接收两个文件")
 	}
-	accepted, err := d.updateFileTransfer(r.Context(), transfer.ID, "accept")
+	accepted, err := d.updateFileTransfer(ctx, transfer.ID, "accept")
 	if err != nil {
 		d.releaseReservedIncomingJob(transfer.ID, job)
-		writeLocalError(w, http.StatusBadGateway, err.Error())
-		return
+		return social.FileTransferView{}, err
 	}
 	d.fileMu.Lock()
 	if d.fileJobs[accepted.ID] != job || job.Status != "accepting" {
 		d.fileMu.Unlock()
-		writeLocalError(w, http.StatusConflict, "传输在接受期间已被取消")
-		return
+		return social.FileTransferView{}, errors.New("传输在接受期间已被取消")
 	}
 	job.Status = "transferring"
 	job.Endpoint = net.JoinHostPort(peerIP, fmt.Sprint(accepted.SenderPort))
@@ -281,11 +283,72 @@ func (d *Desktop) acceptFile(w http.ResponseWriter, r *http.Request) {
 		d.fileMu.Lock()
 		delete(d.fileJobs, accepted.ID)
 		d.fileMu.Unlock()
-		writeLocalError(w, http.StatusInternalServerError, "无法安全保存接收任务，已撤销本次传输")
-		return
+		return social.FileTransferView{}, errors.New("无法安全保存接收任务，已撤销本次传输")
 	}
 	d.startFileReceive(accepted.ID)
-	writeLocalJSON(w, http.StatusOK, d.publicFileTransfer(accepted))
+	return accepted, nil
+}
+
+func (d *Desktop) scheduleAutomaticFileAccept(transfer social.FileTransferView) {
+	d.mu.Lock()
+	userID := d.config.UserID
+	d.mu.Unlock()
+	if transfer.Status != "proposed" || transfer.Recipient.ID != userID || transfer.Sender.ID == userID {
+		return
+	}
+	d.fileMu.Lock()
+	if _, running := d.fileAccepting[transfer.ID]; running {
+		d.fileMu.Unlock()
+		return
+	}
+	d.fileAccepting[transfer.ID] = struct{}{}
+	d.fileMu.Unlock()
+	go func() {
+		defer func() {
+			d.fileMu.Lock()
+			delete(d.fileAccepting, transfer.ID)
+			d.fileMu.Unlock()
+		}()
+		destination, err := automaticFileDestination(transfer.FileName)
+		if err == nil {
+			_, err = d.acceptFileTransfer(context.Background(), transfer, destination)
+		}
+		if err != nil && d.logger != nil {
+			d.logger.Printf("automatic file receive %s: %v", transfer.ID, err)
+		}
+	}()
+}
+
+func automaticFileDestination(fileName string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return automaticFileDestinationIn(filepath.Join(home, "Downloads", "Virtual LAN"), fileName)
+}
+
+func automaticFileDestinationIn(dir, fileName string) (string, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	name := filepath.Base(strings.TrimSpace(fileName))
+	if name == "." || name == "" {
+		name = "received-file"
+	}
+	ext := filepath.Ext(name)
+	base := strings.TrimSuffix(name, ext)
+	for index := 0; ; index++ {
+		candidateName := name
+		if index > 0 {
+			candidateName = fmt.Sprintf("%s (%d)%s", base, index, ext)
+		}
+		candidate := filepath.Join(dir, candidateName)
+		if _, err := os.Stat(candidate); errors.Is(err, os.ErrNotExist) {
+			return candidate, nil
+		} else if err != nil {
+			return "", err
+		}
+	}
 }
 
 func (d *Desktop) rejectFile(w http.ResponseWriter, r *http.Request) {

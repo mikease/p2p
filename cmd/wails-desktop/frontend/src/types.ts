@@ -142,7 +142,15 @@ export interface VoiceSignal {
   payload: {
     description?: RTCSessionDescriptionInit
     reason?: string
+    participants?: VoiceParticipant[]
+    group?: boolean
+    mesh?: boolean
   }
+}
+
+export interface VoiceParticipant {
+  id: string
+  display_name: string
 }
 
 export interface BackendEvent {

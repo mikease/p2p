@@ -532,5 +532,15 @@ Wails 窗口通过强类型 Go Binding 调用 loopback-only 本地服务，并�
 - 设置与首次引导移除后台服务状态和“关闭后后台运行”选项，改为明确展示管理员权限与应用网络生命周期。配置新增 `last_room_id`，切换账号时自动清空，避免新账号错误恢复旧账号房间。
 - Windows 构建与发布目录不再包含 `virtual-lan-network-service.exe` 或服务安装/卸载脚本。1.0.6 安装器仅在升级阶段临时运行兼容清理脚本，删除旧版 `VirtualLANNetwork` 服务和服务令牌；新安装只部署 `virtual-lan.exe`、`desktop-service.exe`、`client.exe`、`wintun.dll` 与中文说明。
 - 完整发布目录为 `bin/release-1.0.6/virtual-lan-wails-windows-amd64`。安装包 `bin/installer-1.0.6/Virtual-LAN-1.0.6-windows-amd64-setup.exe` 大小 `12,779,077` 字节，SHA-256 为 `67868698E8BD46D6CFDD425F9BBBA1A54FE4A82DAC20569EE782BAE943AF498F`；免安装包 `bin/installer-1.0.6/Virtual-LAN-1.0.6-windows-amd64-portable.zip` 大小 `11,225,808` 字节，SHA-256 为 `4849C1DF8A476B31CF7262E93E7F1BEEE5515970E21F6E4C2D42AB0378F7BD72`。
+
+### 2026-07-27：1.0.7 聊天大厅、自动文件接收与群组语音
+
+- 聊天入口改为两级结构：先显示方块房间卡片，点击后再进入群聊会话；打开“聊天”导航不会立即展示历史消息。房间信息独立页面和“消息/文件/房间信息”同级标签已删除。
+- 会话工具栏与成员操作区提供文件、语音和邀请入口。文件传输改为弹窗，可直接选择在线成员；接收方无需操作，文件仅在明确指定给当前账号时自动保存到 Windows `下载\Virtual LAN`，重名文件自动添加序号。
+- 语音弹窗支持选择一个成员进行一对一通话，也支持选择多个在线成员发起小型群组语音。群组语音沿用房间内加密信令，并在虚拟 IP 上为参与者建立多条 WebRTC 音频链路；不使用协调服务器转发音频内容。
+- 主页面与聊天的“房间大厅 → 会话”切换使用淡入和位移动画；文件、语音及通话浮层增加独立的淡入缩放过渡。
+- 安全边界：自动接收不接受广播或未知接收者文件，协调端仍校验双方房间成员身份；本地只生成安全的下载目标路径，不允许发送方指定任意写入位置。远程桌面与远程控制仍不在项目范围内。
+- 验证：Vue TypeScript 类型检查和生产构建通过；全部 Go 测试通过；使用本地预览实际检查了房间卡片、群聊、文件弹窗和群组语音多选状态。
+- 完整发布目录为 `bin/release-1.0.7/virtual-lan-wails-windows-amd64`。安装包 `bin/installer-1.0.7/Virtual-LAN-1.0.7-windows-amd64-setup.exe` 大小 `12,782,837` 字节，SHA-256 为 `20737ED65E0A73D9F733F30DFDB02A26308144416207E46FEFDDD30E40386FFD`；免安装包 `bin/installer-1.0.7/Virtual-LAN-1.0.7-windows-amd64-portable.zip` 大小 `11,228,844` 字节，SHA-256 为 `D68CE4538869D6177240ECE093DD2E574A68D9E709348A52042DE451BAA40BA6`。
 - 验证：根模块和 Wails 模块 `go test ./...`、`go vet ./...` 全部通过；Vue 类型检查与 Vite 生产构建通过；PowerShell 打包脚本语法、Wails Windows/amd64 生产构建、NSIS 安装器和免安装 ZIP 构建成功。发布目录及 ZIP 均只含五个预期运行文件，`client.exe -h` 与 `desktop-service.exe -h` 正常退出，随包 amd64 Wintun 的 Authenticode 签名有效。
 - 剩余风险：没有在当前会话中执行需要 UAC 且会覆盖现有安装的真实升级/卸载闭环，也无法用单机自动化替代两台不同网络 Windows 主机验证 Wintun、虚拟 IP Ping、P2P/Relay 切换和游戏流量。由于不使用后台服务，每次启动都会显示一次管理员权限确认，这是当前生命周期设计的预期行为；主程序和安装器仍未代码签名。
