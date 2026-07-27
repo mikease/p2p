@@ -3,7 +3,7 @@ Unicode true
 !define INFO_PROJECTNAME "Virtual-LAN"
 !define INFO_COMPANYNAME "Virtual LAN"
 !define INFO_PRODUCTNAME "Virtual LAN"
-!define INFO_PRODUCTVERSION "1.0.7"
+!define INFO_PRODUCTVERSION "1.0.8"
 !define INFO_COPYRIGHT "Copyright (c) 2026 Virtual LAN"
 !define PRODUCT_EXECUTABLE "virtual-lan.exe"
 !define UNINST_KEY_NAME "VirtualLAN"

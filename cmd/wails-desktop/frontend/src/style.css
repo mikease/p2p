@@ -287,6 +287,9 @@ select { cursor: pointer; }
 }
 .setup-checks i { width: 12px; height: 12px; border-radius: 50%; background: var(--surface-4); }
 .setup-checks i.ok { background: var(--success); box-shadow: 0 0 12px color-mix(in srgb, var(--success) 45%, transparent); }
+.setup-checks i.failed { background: var(--danger); box-shadow: 0 0 12px color-mix(in srgb, var(--danger) 40%, transparent); }
+.setup-checks i.checking { background: var(--primary); animation: setup-check-pulse 0.85s ease-in-out infinite alternate; }
+@keyframes setup-check-pulse { to { opacity: 0.35; transform: scale(0.72); } }
 .setup-checks article span { display: flex; flex-direction: column; gap: 4px; }
 .setup-checks small { color: var(--muted); }
 .automatic-config-note {
@@ -929,15 +932,15 @@ textarea {
 .setup-card {
   width: min(640px, 92vw);
   min-height: 470px;
-  margin-top: 18px;
+  margin-top: 0;
   border-radius: 8px;
   box-shadow: var(--shadow);
 }
-.setup-content { padding: 42px 50px 20px; }
+.setup-content { padding: 28px 50px 20px; }
 .setup-content > .setup-icon {
   width: 52px;
   height: 52px;
-  margin: -70px auto 28px;
+  margin: 0 auto 20px;
   color: #fff;
   background: var(--primary-strong);
   box-shadow: 0 7px 18px color-mix(in srgb, var(--primary) 25%, transparent);
@@ -1193,12 +1196,12 @@ textarea {
 @media (max-height: 720px) {
   .setup-screen { gap: 14px; padding-top: 22px; }
   .setup-progress > div { margin-top: 8px; }
-  .setup-card { min-height: 0; margin-top: 8px; flex-shrink: 0; }
-  .setup-content { padding: 32px 42px 12px; }
+  .setup-card { min-height: 0; margin-top: 0; flex-shrink: 0; }
+  .setup-content { padding: 20px 42px 12px; }
   .setup-content > .setup-icon {
     width: 46px;
     height: 46px;
-    margin: -56px auto 15px;
+    margin: 0 auto 12px;
   }
   .setup-content h1 { font-size: 22px; }
   .setup-content > p { margin: 5px 0 14px; }

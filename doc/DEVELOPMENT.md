@@ -544,3 +544,14 @@ Wails 窗口通过强类型 Go Binding 调用 loopback-only 本地服务，并�
 - 完整发布目录为 `bin/release-1.0.7/virtual-lan-wails-windows-amd64`。安装包 `bin/installer-1.0.7/Virtual-LAN-1.0.7-windows-amd64-setup.exe` 大小 `12,782,837` 字节，SHA-256 为 `20737ED65E0A73D9F733F30DFDB02A26308144416207E46FEFDDD30E40386FFD`；免安装包 `bin/installer-1.0.7/Virtual-LAN-1.0.7-windows-amd64-portable.zip` 大小 `11,228,844` 字节，SHA-256 为 `D68CE4538869D6177240ECE093DD2E574A68D9E709348A52042DE451BAA40BA6`。
 - 验证：根模块和 Wails 模块 `go test ./...`、`go vet ./...` 全部通过；Vue 类型检查与 Vite 生产构建通过；PowerShell 打包脚本语法、Wails Windows/amd64 生产构建、NSIS 安装器和免安装 ZIP 构建成功。发布目录及 ZIP 均只含五个预期运行文件，`client.exe -h` 与 `desktop-service.exe -h` 正常退出，随包 amd64 Wintun 的 Authenticode 签名有效。
 - 剩余风险：没有在当前会话中执行需要 UAC 且会覆盖现有安装的真实升级/卸载闭环，也无法用单机自动化替代两台不同网络 Windows 主机验证 Wintun、虚拟 IP Ping、P2P/Relay 切换和游戏流量。由于不使用后台服务，每次启动都会显示一次管理员权限确认，这是当前生命周期设计的预期行为；主程序和安装器仍未代码签名。
+
+### 2026-07-27：1.0.8 首次引导账号验证修复
+
+- 修复首次引导第 3 步只检测协调服务器、Wintun 和管理员权限，却在第 4 步才真正登录账号的问题。现在“验证账号与联机环境”会按顺序检查协调服务、本机联机组件、管理员权限，并实际执行账号注册或登录；任一项失败都会停留在第 3 步。
+- 第 3 步新增独立“玩家账号”状态。错误密码会显示“账号或密码不正确，请返回账号步骤重新输入”，不会再提前展示“检测通过”；只有登录或注册成功后才进入第 4 步，并同时显示“账号验证通过”和“联机环境检测通过”。
+- 第 4 步不再重复提交用户名和密码，只负责读取已建立的本地会话并进入大厅。验证成功后暂停引导页的后台状态刷新，避免网络自动启动事件跳过最终确认；程序若在确认页关闭，下次启动仍可使用已安全保存的会话。
+- 修复步骤进度线与圆形图标仍有视觉重叠的问题。图标现在完整位于卡片内部；1280×720 实测中进度线底部为 101px、图标顶部为 135.7px，二者没有交叠。
+- 本地浏览器分别验证了错误账号和成功账号路径：错误账号停留在第 3 步且最终页数量为 0；成功账号进入第 4 步、显示 `@shuan123`、两项绿色通过状态，并隐藏不可安全回退的按钮。
+- 桌面显示版本、Wails 产品版本、NSIS 安装器版本、预览版本与构建脚本默认目录统一升级为 `1.0.8`。完整发布目录为 `bin/release-1.0.8/virtual-lan-wails-windows-amd64`；安装包 `bin/installer-1.0.8/Virtual-LAN-1.0.8-windows-amd64-setup.exe` 大小 `12,783,216` 字节，SHA-256 为 `1A26ABBFC6FC6D4AB26CEC76B234C5D0514C5D597AD1B4E2D414482D4DE8A090`；免安装包 `bin/installer-1.0.8/Virtual-LAN-1.0.8-windows-amd64-portable.zip` 大小 `11,229,214` 字节，SHA-256 为 `27821ED95D05E65BA324C068C864656A692A0EBDD20E0DB11B1D1740DE436B2D`。
+- 验证：根模块和 Wails 模块 `go test ./...`、`go vet ./...` 全部通过；Vue TypeScript 类型检查和 Vite 生产构建通过；Windows/amd64 Wails 完整构建、NSIS 安装器与免安装 ZIP 构建成功；ZIP 只包含五个预期运行文件，`client.exe -h` 与 `desktop-service.exe -h` 正常退出，官方 amd64 Wintun 签名有效。
+- 剩余风险：本次修复不会替用户重置或猜测账号密码；现有账号密码确实错误时仍必须输入正确密码。当前会话没有执行需要 UAC 的真实升级安装，也不能替代两台不同网络 Windows 主机的虚拟 IP Ping、P2P/Relay、文件和语音实测。下一步安装 1.0.8 后先复验 `shuan123` 的正确密码登录，再继续双机联机稳定性矩阵。

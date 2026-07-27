@@ -7,7 +7,7 @@ import (
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const appVersion = "1.0.7"
+const appVersion = "1.0.8"
 
 // App owns the Wails lifecycle and the typed service bindings exposed to Vue.
 // The existing Go desktop service remains the source of truth during the UI

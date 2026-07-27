@@ -24,7 +24,7 @@ const realBackend = {
   bootstrap: async () => decode<BootstrapState>(await Bootstrap()),
   preflight: async () => decode<PreflightState>(await Preflight()),
   checkCoordinator: async (url: string) => decode<CoordinatorCheck>(await CheckCoordinator(url)),
-  setup: async (payload: unknown) => decode<BootstrapState>(await Setup(encode(payload))),
+  setup: async (payload: unknown) => { decode(await Setup(encode(payload))) },
   logout: async () => decode(await Logout()),
   removeDevice: async (deviceId: string) => decode(await RemoveDevice(encode({ device_id: deviceId }))),
   createRoom: async (name: string) => decode<any>(await Create(encode({ name }))),
@@ -60,6 +60,7 @@ export const visualPreview = import.meta.env.DEV && new URLSearchParams(window.l
 const previewParams = new URLSearchParams(window.location.search)
 const previewNetworkMode = previewParams.get('network')
 const previewStartupMode = previewParams.get('startup')
+const previewSetupAuth = previewParams.get('setupAuth')
 let previewStatusChecks = 0
 
 const previewState: BootstrapState = {
@@ -133,13 +134,16 @@ const previewBackend = {
     return {
       ready: previewStartupMode !== 'slow' || previewStatusChecks >= 30,
       error: previewStartupMode === 'error' ? '测试：本地联机核心启动失败' : undefined,
-      version: '1.0.7',
+      version: '1.0.8',
     }
   },
   bootstrap: async () => createPreviewState(),
   preflight: async () => ({ runtime_ready: true, administrator: true, client_ready: true, wintun_ready: true, message: '应用联机核心与 Wintun 已就绪；退出应用会同步断开虚拟网络' }),
   checkCoordinator: async () => ({ reachable: true, message: '协调服务连接正常' }),
-  setup: async () => createPreviewState(), logout: async () => ({}),
+  setup: async () => {
+    if (previewSetupAuth === 'fail') throw new Error('服务器返回 401 Unauthorized: unauthorized')
+  },
+  logout: async () => ({}),
   createRoom: async () => previewState.snapshot!.rooms[0], joinRoom: async () => previewState.snapshot!.rooms[0],
   requestFriend: async () => ({}), acceptFriend: async () => ({}), removeFriend: async () => ({}), removeFriendRequest: async () => ({}),
   searchFriends: async () => ({ users: previewState.snapshot!.friends }),
