@@ -10,6 +10,10 @@ export function Services() {
   return window['go']['main']['App']['Services']();
 }
 
+export function SetCloseBehavior(arg1) {
+  return window['go']['main']['App']['SetCloseBehavior'](arg1);
+}
+
 export function Show() {
   return window['go']['main']['App']['Show']();
 }

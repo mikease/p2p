@@ -414,6 +414,14 @@ type LoginRequest struct {
 	Password        string `json:"password,omitempty"`
 }
 
+type PasswordResetRequest struct {
+	Username        string `json:"username"`
+	Credential      string `json:"credential"`
+	DeviceID        string `json:"device_id"`
+	DevicePublicKey string `json:"device_public_key"`
+	NewPassword     string `json:"new_password"`
+}
+
 type Session struct {
 	Token string   `json:"token"`
 	User  UserView `json:"user"`
@@ -612,6 +620,59 @@ func (s *Store) Login(req LoginRequest) (Session, error) {
 		return Session{}, err
 	}
 	return Session{Token: token, User: s.userViewLocked(userID, now)}, nil
+}
+
+// ResetPassword allows an already-bound device to replace a forgotten
+// password by proving possession of both its pinned identity key and its local
+// high-entropy credential. Every existing session and room ticket is revoked.
+func (s *Store) ResetPassword(req PasswordResetRequest) (AccountStatus, error) {
+	username := strings.ToLower(strings.TrimSpace(req.Username))
+	credentialHash, err := hashCredential(req.Credential)
+	if err != nil || req.DeviceID == "" || !validDevicePublicKey(req.DevicePublicKey) {
+		return AccountStatus{}, ErrUnauthorized
+	}
+	passwordHash, err := hashPassword(req.NewPassword)
+	if err != nil || passwordHash == "" {
+		return AccountStatus{}, ErrInvalidInput
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	userID := s.state.Usernames[username]
+	user := s.state.Users[userID]
+	if user == nil {
+		return AccountStatus{}, ErrUnauthorized
+	}
+	if user.Disabled {
+		return AccountStatus{}, ErrAccountDisabled
+	}
+	device, exists := userDevice(user, req.DeviceID)
+	if !exists || subtle.ConstantTimeCompare([]byte(device.PublicKey), []byte(req.DevicePublicKey)) != 1 || subtle.ConstantTimeCompare([]byte(device.CredentialHash), []byte(credentialHash)) != 1 {
+		return AccountStatus{}, ErrUnauthorized
+	}
+
+	originalUser := cloneUser(user)
+	originalSessions := cloneStringMap(s.state.Sessions)
+	originalSessionDevices := cloneStringMap(s.state.SessionDevices)
+	user.PasswordHash = passwordHash
+	user.SecurityVersion = nextSecurityVersion(user.SecurityVersion)
+	revoked := s.revokeUserSessionsLocked(user.ID)
+	if err := s.saveLocked(); err != nil {
+		s.state.Users[userID] = originalUser
+		s.state.Sessions = originalSessions
+		s.state.SessionDevices = originalSessionDevices
+		return AccountStatus{}, err
+	}
+	delete(s.lastSeen, user.ID)
+	for key := range s.lastSeenDevices {
+		if strings.HasPrefix(key, user.ID+"\x00") {
+			delete(s.lastSeenDevices, key)
+		}
+	}
+	return AccountStatus{
+		UserID: user.ID, Username: user.Username, Disabled: user.Disabled,
+		RevokedSessions: revoked, SecurityVersion: user.SecurityVersion,
+	}, nil
 }
 
 func validateRegistration(username, displayName, deviceID, devicePublicKey, credential string) (string, error) {

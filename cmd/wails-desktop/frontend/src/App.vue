@@ -34,6 +34,7 @@ const toastError = ref(false)
 const dark = ref(previewTheme ? previewTheme !== 'light' : localStorage.getItem('theme') !== 'light')
 const setupStep = ref(previewSetupStep || 1)
 const setupMode = ref<'register' | 'login'>('register')
+const setupRecovery = ref(false)
 const setupPassword = ref('')
 const setupPasswordConfirm = ref('')
 const serverCheck = ref<CoordinatorCheck | null>(null)
@@ -61,6 +62,7 @@ const transfers = ref<FileTransfer[]>([])
 const fileRecipient = ref('')
 const voiceRecipients = ref<string[]>([])
 const settingsTab = ref<'account' | 'network' | 'logs'>('account')
+const closeBehavior = ref<'background' | 'exit'>('background')
 const appVersion = ref('')
 
 let refreshTimer = 0
@@ -104,7 +106,7 @@ const setupPasswordValid = computed(() => {
   const length = new TextEncoder().encode(setupPassword.value).length
   return length >= 8 && length <= 64 && !/[\r\n\0]/.test(setupPassword.value)
 })
-const setupAccountValid = computed(() => setupUsernameValid.value && setupPasswordValid.value && (setupMode.value === 'login' || setupPassword.value === setupPasswordConfirm.value))
+const setupAccountValid = computed(() => setupUsernameValid.value && setupPasswordValid.value && ((setupMode.value === 'login' && !setupRecovery.value) || setupPassword.value === setupPasswordConfirm.value))
 const networkLabel = computed(() => {
   if (selectedRoomConnected.value) return `已连接 · ${network.value?.virtual_ip || '正在分配地址'}`
   if (selectedRoomTransportOnly.value) return 'P2P 打洞成功 · 虚拟网卡失败'
@@ -216,6 +218,7 @@ async function initialise() {
     while (request === startupSequence && Date.now() < deadline) {
       const status = await backend.status()
       appVersion.value = status.version || ''
+      if (status.close_behavior === 'background' || status.close_behavior === 'exit') closeBehavior.value = status.close_behavior
       if (status.ready) {
         ready = true
         break
@@ -234,6 +237,18 @@ async function initialise() {
     const remaining = visualPreview ? 0 : 850 - (performance.now() - startedAt)
     if (remaining > 0) await wait(remaining)
     if (request === startupSequence) loading.value = false
+  }
+}
+
+async function updateCloseBehavior(behavior: 'background' | 'exit') {
+  const previous = closeBehavior.value
+  closeBehavior.value = behavior
+  try {
+    await backend.setCloseBehavior(behavior)
+    notify(behavior === 'background' ? '关闭窗口后将在系统托盘继续运行' : '关闭窗口后将断开网络并退出程序')
+  } catch (error) {
+    closeBehavior.value = previous
+    notify(errorText(error), true)
   }
 }
 
@@ -500,6 +515,27 @@ async function advanceSetup() {
     return
   }
   if (setupStep.value === 2) {
+    if (setupRecovery.value) {
+      checkingServer.value = true
+      serviceError.value = ''
+      try {
+        setup.username = setup.username.trim().toLowerCase()
+        await backend.resetPassword(setup.username, setupPassword.value)
+        setupRecovery.value = false
+        setupMode.value = 'login'
+        setupPasswordConfirm.value = ''
+        preflight.value = null
+        setupAccountStatus.value = 'idle'
+        setupAccountMessage.value = '新密码已保存，等待登录验证'
+        setupVerified.value = false
+        setupStep.value = 3
+        notify('密码已重置，旧登录和联机票据已失效')
+      } catch (error) {
+        serviceError.value = friendlySetupError(error)
+        notify(serviceError.value, true)
+      } finally { checkingServer.value = false }
+      return
+    }
     preflight.value = null
     setupAccountStatus.value = 'idle'
     setupAccountMessage.value = '等待验证账号'
@@ -543,6 +579,13 @@ async function advanceSetup() {
 
 function previousSetupStep() {
   if (setupStep.value <= 1 || setupStep.value >= 4) return
+  if (setupStep.value === 2 && setupRecovery.value) {
+    setupRecovery.value = false
+    setupPassword.value = ''
+    setupPasswordConfirm.value = ''
+    serviceError.value = ''
+    return
+  }
   setupStep.value--
   if (setupStep.value <= 2) {
     preflight.value = null
@@ -559,6 +602,7 @@ async function reconfigure() {
     if (voice.active.value) await voice.hangup()
     await backend.logout()
     setupStep.value = 1
+    setupRecovery.value = false
     setupPassword.value = ''
     setupPasswordConfirm.value = ''
     setupAccountStatus.value = 'idle'
@@ -626,6 +670,15 @@ function memberPath(member: RoomMemberView) {
   return { label: peer.path === 'direct' ? 'P2P 直连' : peer.path === 'relay' ? '加密中继' : '无可用路径', tone: peer.path, ip: peer.virtual_ip || '—' }
 }
 
+function startPasswordRecovery() {
+  setupRecovery.value = true
+  setupPassword.value = ''
+  setupPasswordConfirm.value = ''
+  serviceError.value = ''
+  setupAccountStatus.value = 'idle'
+  setupAccountMessage.value = '等待重置密码'
+}
+
 function memberEndpoint(member: RoomMemberView) {
   if (member.user.id === snapshot.value?.me.id) return selectedRoomConnected.value ? `本机虚拟网卡 · ${network.value?.virtual_ip || '正在分配'}` : '本机网络尚未连接'
   const deviceIDs = new Set((selectedRoom.value?.members || []).filter(item => item.user.id === member.user.id).map(item => item.device_id))
@@ -677,6 +730,7 @@ watch(fileRecipients, recipients => {
 }, { immediate: true })
 watch(() => setup.coordinator_url, () => { serverCheck.value = null; serviceError.value = ''; setupVerified.value = false })
 watch(setupMode, () => {
+  setupRecovery.value = false
   setupPasswordConfirm.value = ''
   setupAccountStatus.value = 'idle'
   setupAccountMessage.value = '等待验证账号'
@@ -729,7 +783,7 @@ onBeforeUnmount(() => {
         <button title="切换主题" @click="toggleTheme"><AppIcon :name="dark ? 'moon' : 'sun'" :size="17" /></button>
         <button title="最小化" @click="WindowMinimise"><span class="minimise-line"></span></button>
         <button title="最大化" @click="WindowToggleMaximise"><span class="maximise-box"></span></button>
-        <button class="close" title="断开网络并退出程序" @click="closeWindow">×</button>
+        <button class="close" :title="closeBehavior === 'background' ? '隐藏到系统托盘' : '断开网络并退出程序'" @click="closeWindow">×</button>
       </div>
     </header>
 
@@ -738,31 +792,36 @@ onBeforeUnmount(() => {
     <main v-else-if="!state" class="startup-error-screen"><section class="panel"><span><AppIcon name="alert" :size="28" /></span><h1>联机核心未能启动</h1><p>{{ serviceError || '本地服务暂时没有响应' }}</p><button class="button primary" @click="initialise">重新检测</button></section></main>
 
     <main v-else-if="state.setup_required" class="setup-screen">
-      <div class="setup-progress"><span>第 {{ setupStep }} 步 / 共 4 步</span><strong>{{ ['欢迎使用', setupMode === 'register' ? '注册账号' : '登录账号', '账号与环境验证', '进入大厅'][setupStep - 1] }}</strong><div><i v-for="step in 4" :key="step" :class="{ active: step <= setupStep }"></i></div></div>
+      <div class="setup-progress"><span>第 {{ setupStep }} 步 / 共 4 步</span><strong>{{ ['欢迎使用', setupRecovery ? '重置密码' : setupMode === 'register' ? '注册账号' : '登录账号', '账号与环境验证', '进入大厅'][setupStep - 1] }}</strong><div><i v-for="step in 4" :key="step" :class="{ active: step <= setupStep }"></i></div></div>
       <section class="setup-card">
-        <div v-if="setupStep === 1" class="setup-content">
+        <Transition name="setup-step" mode="out-in">
+        <div v-if="setupStep === 1" key="welcome" class="setup-content">
           <span class="setup-icon"><AppIcon name="wifi" :size="28" /></span><h1>欢迎使用 Virtual LAN</h1><p>创建账号后，即可和好友组建安全的虚拟局域网。</p>
           <div class="welcome-features"><article><AppIcon name="users" :size="21" /><span><strong>好友与房间</strong><small>创建房间、邀请好友，一键开始联机</small></span></article><article><AppIcon name="lock" :size="21" /><span><strong>安全连接</strong><small>聊天、文件与联机流量均经过加密保护</small></span></article></div>
           <p v-if="serverCheck" class="server-check" :class="{ ok: serverCheck.reachable }">{{ serverCheck.message }}</p>
         </div>
-        <div v-else-if="setupStep === 2" class="setup-content identity-step">
-          <span class="setup-icon"><AppIcon name="users" :size="28" /></span><h1>{{ setupMode === 'register' ? '创建玩家账号' : '登录玩家账号' }}</h1><p>{{ setupMode === 'register' ? '账号名称同时是好友看到的昵称。' : '使用已注册的用户名和密码继续。' }}</p>
-          <div class="auth-mode" role="tablist" aria-label="账号操作"><button :class="{ active: setupMode === 'register' }" role="tab" :aria-selected="setupMode === 'register'" @click="setupMode = 'register'">注册账号</button><button :class="{ active: setupMode === 'login' }" role="tab" :aria-selected="setupMode === 'login'" @click="setupMode = 'login'">登录账号</button></div>
+        <div v-else-if="setupStep === 2" key="account" class="setup-content identity-step">
+          <span class="setup-icon"><AppIcon :name="setupRecovery ? 'shield' : 'users'" :size="28" /></span><h1>{{ setupRecovery ? '重置账号密码' : setupMode === 'register' ? '创建玩家账号' : '登录玩家账号' }}</h1><p>{{ setupRecovery ? '使用这台电脑保存的绑定身份验证账号并设置新密码。' : setupMode === 'register' ? '账号名称同时是好友看到的昵称。' : '使用已注册的用户名和密码继续。' }}</p>
+          <div v-if="!setupRecovery" class="auth-mode" role="tablist" aria-label="账号操作"><button :class="{ active: setupMode === 'register' }" role="tab" :aria-selected="setupMode === 'register'" @click="setupMode = 'register'">注册账号</button><button :class="{ active: setupMode === 'login' }" role="tab" :aria-selected="setupMode === 'login'" @click="setupMode = 'login'">登录账号</button></div>
+          <div v-else class="recovery-note"><AppIcon name="shield" :size="17" /><span><strong>仅限已绑定电脑</strong><small>重置后会让全部旧登录和房间票据失效。若重装系统或删除了本机身份数据，需要管理员协助恢复。</small></span></div>
           <label>用户名<input v-model="setup.username" maxlength="24" pattern="[A-Za-z0-9_]{3,24}" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="输入账号名称"></label><small class="field-help" :class="{ invalid: setup.username.length > 0 && !setupUsernameValid }">3–24 位英文字母、数字或下划线，保存后统一转为小写</small>
-          <label>密码<input v-model="setupPassword" type="password" maxlength="64" :autocomplete="setupMode === 'register' ? 'new-password' : 'current-password'" placeholder="输入 8–64 位密码"></label><small class="field-help" :class="{ invalid: setupPassword.length > 0 && !setupPasswordValid }">密码长度为 8–64 个字符，请妥善保管</small>
-          <template v-if="setupMode === 'register'"><label>确认密码<input v-model="setupPasswordConfirm" type="password" maxlength="64" autocomplete="new-password" placeholder="再次输入密码" @keyup.enter="advanceSetup"></label><small class="field-help" :class="{ invalid: setupPasswordConfirm.length > 0 && setupPasswordConfirm !== setupPassword }">{{ setupPasswordConfirm && setupPasswordConfirm !== setupPassword ? '两次输入的密码不一致' : '再次输入密码以避免输错' }}</small></template>
+          <label>{{ setupRecovery ? '新密码' : '密码' }}<input v-model="setupPassword" type="password" maxlength="64" :autocomplete="setupMode === 'register' || setupRecovery ? 'new-password' : 'current-password'" placeholder="输入 8–64 位密码"></label><small class="field-help" :class="{ invalid: setupPassword.length > 0 && !setupPasswordValid }">密码长度为 8–64 个字符，请妥善保管</small>
+          <template v-if="setupMode === 'register' || setupRecovery"><label>确认密码<input v-model="setupPasswordConfirm" type="password" maxlength="64" autocomplete="new-password" placeholder="再次输入密码" @keyup.enter="advanceSetup"></label><small class="field-help" :class="{ invalid: setupPasswordConfirm.length > 0 && setupPasswordConfirm !== setupPassword }">{{ setupPasswordConfirm && setupPasswordConfirm !== setupPassword ? '两次输入的密码不一致' : '再次输入密码以避免输错' }}</small></template>
+          <button v-if="setupMode === 'login' && !setupRecovery" class="password-recovery-link" type="button" @click="startPasswordRecovery">忘记密码？</button>
+          <p v-if="serviceError" class="setup-error">{{ serviceError }}</p>
         </div>
-        <div v-else-if="setupStep === 3" class="setup-content">
+        <div v-else-if="setupStep === 3" key="verification" class="setup-content">
           <span class="setup-icon"><AppIcon name="shield" :size="28" /></span><h1>验证账号与联机环境</h1><p>同时验证账号密码、联机服务、虚拟网卡组件和管理员权限。</p>
           <div class="setup-checks"><article><i :class="{ ok: serverCheck?.reachable }"></i><span><strong>协调服务</strong><small>{{ serverCheck?.reachable ? '协调服务器连接正常' : '等待检测服务连接' }}</small></span></article><article><i :class="{ ok: preflight?.runtime_ready }"></i><span><strong>Go 联机核心与 Wintun</strong><small>{{ preflight?.message || '点击下方按钮开始检测' }}</small></span></article><article><i :class="{ ok: preflight?.administrator }"></i><span><strong>管理员权限</strong><small>{{ preflight?.administrator ? '权限已就绪，应用可直接管理虚拟网卡' : preflight ? '请重新启动并同意 Windows 权限确认' : '等待检测' }}</small></span></article><article><i :class="{ ok: setupAccountStatus === 'verified', failed: setupAccountStatus === 'failed', checking: setupAccountStatus === 'checking' }"></i><span><strong>玩家账号</strong><small>{{ setupAccountMessage }}</small></span></article></div>
           <div class="automatic-config-note"><AppIcon name="check" :size="18" /><span><strong>联机参数将自动配置</strong><small>无需填写服务器、STUN、中继或虚拟网卡参数。</small></span></div>
         </div>
-        <div v-else class="setup-content">
+        <div v-else key="complete" class="setup-content">
           <span class="setup-icon"><AppIcon name="check" :size="28" /></span><h1>准备进入联机大厅</h1><p>账号和联机环境均已验证，以后打开软件可以直接进入。</p>
           <div class="setup-review"><span>玩家账号<strong>@{{ setup.username.toLowerCase() }}</strong></span><span>账号操作<strong>{{ setupMode === 'register' ? '新账号已创建' : '已有账号已登录' }}</strong></span><span>账号验证<strong class="ready-text">验证通过</strong></span><span>联机环境<strong class="ready-text">检测通过</strong></span></div>
           <p v-if="serviceError" class="setup-error">{{ serviceError }}</p>
         </div>
-        <footer class="setup-actions"><button v-if="setupStep > 1 && setupStep < 4" class="button secondary" @click="previousSetupStep">返回</button><button v-if="setupStep < 4" class="button primary" :disabled="checkingServer || (setupStep === 2 && !setupAccountValid)" @click="advanceSetup">{{ checkingServer ? (setupStep === 3 ? '正在验证…' : '正在检测…') : setupStep === 1 ? '开始使用' : setupStep === 3 ? '验证账号与联机环境' : '继续' }} <span>→</span></button><button v-else class="button primary" :disabled="busy || !setupVerified" @click="completeSetup">{{ busy ? '正在进入…' : '进入联机大厅' }} <span>→</span></button></footer>
+        </Transition>
+        <footer class="setup-actions"><button v-if="setupStep > 1 && setupStep < 4" class="button secondary" @click="previousSetupStep">{{ setupStep === 2 && setupRecovery ? '返回登录' : '返回' }}</button><button v-if="setupStep < 4" class="button primary" :disabled="checkingServer || (setupStep === 2 && !setupAccountValid)" @click="advanceSetup">{{ checkingServer ? (setupStep === 2 && setupRecovery ? '正在重置…' : setupStep === 3 ? '正在验证…' : '正在检测…') : setupStep === 1 ? '开始使用' : setupStep === 2 && setupRecovery ? '重置密码并继续' : setupStep === 3 ? '验证账号与联机环境' : '继续' }} <span>→</span></button><button v-else class="button primary" :disabled="busy || !setupVerified" @click="completeSetup">{{ busy ? '正在进入…' : '进入联机大厅' }} <span>→</span></button></footer>
       </section>
       <div class="setup-security"><span><AppIcon name="lock" :size="14" /> 端到端加密</span><span><AppIcon name="activity" :size="14" /> 低延迟架构</span></div>
     </main>
@@ -838,7 +897,7 @@ onBeforeUnmount(() => {
         <section v-else class="page settings-page">
           <header class="page-header"><div><span class="page-icon"><AppIcon name="settings" :size="24" /></span><div><h1>设置与诊断</h1><p>账号、网络配置与排障信息集中在这里。</p></div></div><span class="connection-chip" :class="network?.status"><i></i>{{ currentNetworkLabel }}</span></header>
           <div class="tabs"><button :class="{ active: settingsTab === 'account' }" @click="settingsTab = 'account'">账号设置</button><button :class="{ active: settingsTab === 'network' }" @click="settingsTab = 'network'">网络配置</button><button :class="{ active: settingsTab === 'logs' }" @click="settingsTab = 'logs'">诊断日志</button></div>
-          <div v-if="settingsTab === 'account'" class="settings-grid"><article class="panel account-card"><header><b>{{ initials(snapshot?.me.display_name) }}</b><span><h2>{{ snapshot?.me.display_name }}</h2><p>@{{ snapshot?.me.username }}</p></span><i></i></header><dl><div><dt>协调服务器</dt><dd>{{ state?.config.coordinator_url }}</dd></div><div><dt>虚拟网卡</dt><dd>{{ state?.config.tun_name }}</dd></div></dl><section class="account-devices"><h3>已绑定设备</h3><div v-for="device in state?.devices || []" :key="device.id"><span><strong>{{ device.current ? '当前设备' : device.id }}</strong><small>{{ device.id }}</small></span><button v-if="!device.current" class="text-link" :disabled="busy" @click="removeAccountDevice(device.id)">移除</button></div></section><button class="button secondary" @click="reconfigure">重新配置或切换账号</button></article><article class="panel setup-checks"><h2>系统检查</h2><article><i :class="{ ok: preflight?.runtime_ready }"></i><span><strong>Go 联机核心与 Wintun</strong><small>{{ preflight?.message }}</small></span></article><article><i :class="{ ok: preflight?.administrator }"></i><span><strong>管理员权限</strong><small>{{ preflight?.administrator ? '应用已获得虚拟网卡管理权限' : '请重新启动并同意 Windows 权限确认' }}</small></span></article><article><i :class="{ ok: selectedRoomConnected }"></i><span><strong>虚拟网络</strong><small>{{ networkLabel }}</small></span></article><button class="text-link" @click="refreshPreflight">重新检测</button></article><article class="panel lifecycle-card"><h2>网络生命周期</h2><p>Virtual LAN 不安装 Windows 后台服务。打开应用时会恢复上次房间网络，关闭窗口或按 Alt+F4 时会同步断开虚拟网卡并退出。</p></article></div>
+          <div v-if="settingsTab === 'account'" class="settings-grid"><article class="panel account-card"><header><b>{{ initials(snapshot?.me.display_name) }}</b><span><h2>{{ snapshot?.me.display_name }}</h2><p>@{{ snapshot?.me.username }}</p></span><i></i></header><dl><div><dt>协调服务器</dt><dd>{{ state?.config.coordinator_url }}</dd></div><div><dt>虚拟网卡</dt><dd>{{ state?.config.tun_name }}</dd></div></dl><section class="account-devices"><h3>已绑定设备</h3><div v-for="device in state?.devices || []" :key="device.id"><span><strong>{{ device.current ? '当前设备' : device.id }}</strong><small>{{ device.id }}</small></span><button v-if="!device.current" class="text-link" :disabled="busy" @click="removeAccountDevice(device.id)">移除</button></div></section><button class="button secondary" @click="reconfigure">重新配置或切换账号</button></article><article class="panel setup-checks"><h2>系统检查</h2><article><i :class="{ ok: preflight?.runtime_ready }"></i><span><strong>Go 联机核心与 Wintun</strong><small>{{ preflight?.message }}</small></span></article><article><i :class="{ ok: preflight?.administrator }"></i><span><strong>管理员权限</strong><small>{{ preflight?.administrator ? '应用已获得虚拟网卡管理权限' : '请重新启动并同意 Windows 权限确认' }}</small></span></article><article><i :class="{ ok: selectedRoomConnected }"></i><span><strong>虚拟网络</strong><small>{{ networkLabel }}</small></span></article><button class="text-link" @click="refreshPreflight">重新检测</button></article><article class="panel close-behavior-card"><h2>关闭窗口时</h2><p>最小化按钮只会最小化。右上角关闭按钮与 Alt+F4 按下面的选择执行；托盘菜单“退出”始终会关闭虚拟网卡和程序。</p><label :class="{ active: closeBehavior === 'background' }"><input type="radio" name="close-behavior" value="background" :checked="closeBehavior === 'background'" @change="updateCloseBehavior('background')"><span><strong>后台运行</strong><small>隐藏到系统托盘，保留当前联机和虚拟网卡</small></span></label><label :class="{ active: closeBehavior === 'exit' }"><input type="radio" name="close-behavior" value="exit" :checked="closeBehavior === 'exit'" @change="updateCloseBehavior('exit')"><span><strong>直接关闭</strong><small>程序退出时同步断开联机核心和虚拟网卡</small></span></label></article></div>
           <div v-else-if="settingsTab === 'network'" class="settings-grid"><article class="panel config-card"><h2>自动网络配置</h2><label>协调服务器 URL<input :value="state?.config.coordinator_url" readonly></label><div class="config-pair"><label>STUN 地址<input :value="state?.config.stun" readonly></label><label>中继地址<input :value="state?.config.relay" readonly></label></div><p>旧版默认地址会在启动时自动升级；只有自建部署才需要手工修改。</p></article><article class="panel network-overview"><h2>当前连接</h2><div v-if="networkErrorHint && ['error', 'transport_only'].includes(network?.status || '')" class="network-warning"><AppIcon name="alert" :size="17" /><span><strong>虚拟网卡未就绪</strong><small>{{ networkErrorHint }}</small></span></div><dl><div><dt>虚拟网卡状态</dt><dd :class="network?.status">{{ currentNetworkLabel }}</dd></div><div><dt>虚拟 IP</dt><dd>{{ network?.status === 'connected' ? network.virtual_ip || '正在分配' : '未启用' }}</dd></div><div><dt>P2P 直连数量</dt><dd>{{ network?.direct_peers || 0 }}</dd></div><div><dt>P2P 打洞地址</dt><dd>{{ currentDirectEndpointLabel }}</dd></div><div><dt>中继回退</dt><dd>{{ network?.relay_available ? '服务器已确认' : '未确认可达' }}</dd></div></dl></article></div>
           <div v-else class="logs-layout"><article class="panel diagnostics-summary"><h2>诊断摘要</h2><div><span>运行状态<strong>{{ network?.status }}</strong></span><span>虚拟 IP<strong>{{ network?.status === 'connected' ? network.virtual_ip || '正在分配' : '未启用' }}</strong></span><span>直连路径<strong>{{ network?.direct_peers || 0 }}</strong></span><span>打洞地址<strong>{{ currentDirectEndpointLabel }}</strong></span><span>中继状态<strong>{{ network?.relay_available ? '服务器已确认' : '未确认可达' }}</strong></span></div></article><article class="panel log-console"><header><h2>网络日志</h2><span>只用于排查连接问题</span></header><pre>{{ network?.logs?.join('\n') || '等待连接…' }}</pre></article></div>
         </section>

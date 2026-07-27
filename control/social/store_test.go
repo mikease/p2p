@@ -1,6 +1,7 @@
 package social
 
 import (
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -515,6 +516,59 @@ func TestPasswordLoginRotatesCredentialAndMigratesLegacyAccount(t *testing.T) {
 	legacyLogin.Credential = rotated
 	if _, err := store.Login(legacyLogin); err != nil {
 		t.Fatalf("migrated password login failed: %v", err)
+	}
+}
+
+func TestPasswordResetRequiresBoundDeviceAndRevokesSessionsAndTickets(t *testing.T) {
+	store, _ := NewStore("")
+	registration := registerRequest("forgotten_password", "Forgotten Password", "device-recovery", 44)
+	registration.Password = "old-password-2026"
+	session, err := store.Register(registration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID, _ := store.Authenticate(session.Token)
+	room, _ := store.CreateRoom(userID, "Recovery Room")
+	grant, err := store.RoomDeviceAccessWithIdentity(userID, room.ID, registration.DeviceID, registration.DevicePublicKey, registration.Credential)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bad := PasswordResetRequest{
+		Username: registration.Username, Credential: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{99}, 32)),
+		DeviceID: registration.DeviceID, DevicePublicKey: registration.DevicePublicKey, NewPassword: "new-password-2026",
+	}
+	if _, err := store.ResetPassword(bad); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("wrong device proof error=%v", err)
+	}
+	if _, err := store.Authenticate(session.Token); err != nil {
+		t.Fatalf("failed recovery revoked session: %v", err)
+	}
+
+	request := PasswordResetRequest{
+		Username: registration.Username, Credential: registration.Credential,
+		DeviceID: registration.DeviceID, DevicePublicKey: registration.DevicePublicKey, NewPassword: "new-password-2026",
+	}
+	status, err := store.ResetPassword(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.RevokedSessions != 1 || status.SecurityVersion <= grant.AccountVersion {
+		t.Fatalf("unexpected reset status=%#v grant=%#v", status, grant)
+	}
+	if _, err := store.Authenticate(session.Token); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("old session error=%v", err)
+	}
+	if err := store.AuthorizeTicket(userID, room.ID, registration.DeviceID, grant.AccessVersion, grant.AccountVersion); !errors.Is(err, ErrRoomAccessDenied) {
+		t.Fatalf("old ticket error=%v", err)
+	}
+	login := LoginRequest{Username: registration.Username, Credential: registration.Credential, DeviceID: registration.DeviceID, DevicePublicKey: registration.DevicePublicKey, Password: registration.Password}
+	if _, err := store.Login(login); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("old password error=%v", err)
+	}
+	login.Password = request.NewPassword
+	if _, err := store.Login(login); err != nil {
+		t.Fatalf("new password login: %v", err)
 	}
 }
 

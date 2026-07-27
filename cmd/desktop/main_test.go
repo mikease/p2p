@@ -170,7 +170,18 @@ func TestDesktopSetupCreateRoomAndBootstrap(t *testing.T) {
 	if response.Code != http.StatusBadGateway || !strings.Contains(response.Body.String(), "401 Unauthorized") {
 		t.Fatalf("wrong-password status=%d body=%s", response.Code, response.Body.String())
 	}
+	response = localJSONRequest(t, localMux, http.MethodPost, "/api/password/reset", map[string]string{
+		"username": "alice_player", "new_password": "recovered-password-2026",
+	})
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"reset":true`) {
+		t.Fatalf("password reset status=%d body=%s", response.Code, response.Body.String())
+	}
 	setup["password"] = "correct-horse-2026"
+	response = localJSONRequest(t, localMux, http.MethodPost, "/api/setup", setup)
+	if response.Code != http.StatusBadGateway || !strings.Contains(response.Body.String(), "401 Unauthorized") {
+		t.Fatalf("old-password-after-reset status=%d body=%s", response.Code, response.Body.String())
+	}
+	setup["password"] = "recovered-password-2026"
 	response = localJSONRequest(t, localMux, http.MethodPost, "/api/setup", setup)
 	if response.Code != http.StatusOK {
 		t.Fatalf("login status=%d body=%s", response.Code, response.Body.String())

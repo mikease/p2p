@@ -1,5 +1,5 @@
-import { Status } from '../../wailsjs/go/main/App'
-import { Bootstrap, CheckCoordinator, Logout, Preflight, RemoveDevice, Setup } from '../../wailsjs/go/main/SettingsService'
+import { SetCloseBehavior, Status } from '../../wailsjs/go/main/App'
+import { Bootstrap, CheckCoordinator, Logout, Preflight, RemoveDevice, ResetPassword, Setup } from '../../wailsjs/go/main/SettingsService'
 import { Accept as AcceptFriend, Remove as RemoveFriend, RemoveRequest, Request as RequestFriend, Search as SearchFriends } from '../../wailsjs/go/main/PeerService'
 import { Create, Invite, Join, Leave, MarkRead, Messages, RemoveMember, SendMessage } from '../../wailsjs/go/main/RoomService'
 import { Connect, Disconnect } from '../../wailsjs/go/main/TunnelService'
@@ -21,10 +21,12 @@ const encode = (payload: unknown): string => JSON.stringify(payload)
 
 const realBackend = {
   status: () => Status(),
+  setCloseBehavior: (behavior: 'background' | 'exit') => SetCloseBehavior(behavior),
   bootstrap: async () => decode<BootstrapState>(await Bootstrap()),
   preflight: async () => decode<PreflightState>(await Preflight()),
   checkCoordinator: async (url: string) => decode<CoordinatorCheck>(await CheckCoordinator(url)),
   setup: async (payload: unknown) => { decode(await Setup(encode(payload))) },
+  resetPassword: async (username: string, newPassword: string) => decode(await ResetPassword(encode({ username, new_password: newPassword }))),
   logout: async () => decode(await Logout()),
   removeDevice: async (deviceId: string) => decode(await RemoveDevice(encode({ device_id: deviceId }))),
   createRoom: async (name: string) => decode<any>(await Create(encode({ name }))),
@@ -134,7 +136,8 @@ const previewBackend = {
     return {
       ready: previewStartupMode !== 'slow' || previewStatusChecks >= 30,
       error: previewStartupMode === 'error' ? '测试：本地联机核心启动失败' : undefined,
-      version: '1.0.8',
+      close_behavior: 'background',
+      version: '1.0.9',
     }
   },
   bootstrap: async () => createPreviewState(),
@@ -143,6 +146,8 @@ const previewBackend = {
   setup: async () => {
     if (previewSetupAuth === 'fail') throw new Error('服务器返回 401 Unauthorized: unauthorized')
   },
+  resetPassword: async () => ({ reset: true }),
+  setCloseBehavior: async () => undefined,
   logout: async () => ({}),
   createRoom: async () => previewState.snapshot!.rooms[0], joinRoom: async () => previewState.snapshot!.rooms[0],
   requestFriend: async () => ({}), acceptFriend: async () => ({}), removeFriend: async () => ({}), removeFriendRequest: async () => ({}),

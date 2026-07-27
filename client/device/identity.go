@@ -24,13 +24,27 @@ type Identity struct {
 	private *ecdh.PrivateKey
 }
 
+// Load reads an existing device identity without creating a replacement. It is
+// used by account recovery, where silently creating a new key would make the
+// server-side device proof fail and could confuse the user.
+func Load(path string) (*Identity, error) {
+	if path == "" {
+		return nil, errors.New("identity path is empty")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return parse(data)
+}
+
 // LoadOrCreate reads an identity from path or atomically creates a new one.
 func LoadOrCreate(path string) (*Identity, error) {
 	if path == "" {
 		return nil, errors.New("identity path is empty")
 	}
-	if data, err := os.ReadFile(path); err == nil {
-		return parse(data)
+	if identity, err := Load(path); err == nil {
+		return identity, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}

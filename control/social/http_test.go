@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -48,6 +49,31 @@ func TestSocialAPIRegistrationAndAuthenticatedSnapshot(t *testing.T) {
 	}
 	if snapshot.Me.Username != "alice" || snapshot.Rooms == nil || snapshot.Friends == nil {
 		t.Fatalf("unexpected snapshot: %#v", snapshot)
+	}
+}
+
+func TestSocialAPIPasswordResetUsesBoundDeviceProof(t *testing.T) {
+	store, _ := NewStore("")
+	registration := registerRequest("api_recovery", "API Recovery", "device-api-recovery", 45)
+	registration.Password = "old-password-2026"
+	session, err := store.Register(registration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	(&API{Store: store}).Register(mux)
+	body, _ := json.Marshal(PasswordResetRequest{
+		Username: registration.Username, Credential: registration.Credential,
+		DeviceID: registration.DeviceID, DevicePublicKey: registration.DevicePublicKey, NewPassword: "new-password-2026",
+	})
+	request := httptest.NewRequest(http.MethodPost, "/v1/social/password/reset", bytes.NewReader(body))
+	response := httptest.NewRecorder()
+	mux.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"revoked_sessions":1`) {
+		t.Fatalf("reset status=%d body=%s", response.Code, response.Body.String())
+	}
+	if _, err := store.Authenticate(session.Token); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("reset retained old session: %v", err)
 	}
 }
 

@@ -22,6 +22,10 @@ export function RemoveDevice(arg1) {
   return window['go']['main']['SettingsService']['RemoveDevice'](arg1);
 }
 
+export function ResetPassword(arg1) {
+  return window['go']['main']['SettingsService']['ResetPassword'](arg1);
+}
+
 export function Setup(arg1) {
   return window['go']['main']['SettingsService']['Setup'](arg1);
 }

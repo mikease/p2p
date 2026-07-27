@@ -258,6 +258,7 @@ func (d *Desktop) registerAPI(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/preflight", d.preflight)
 	mux.HandleFunc("GET /api/coordinator/check", d.checkCoordinator)
 	mux.HandleFunc("POST /api/setup", d.setup)
+	mux.HandleFunc("POST /api/password/reset", d.resetPassword)
 	mux.HandleFunc("POST /api/logout", d.logout)
 	mux.HandleFunc("POST /api/devices/remove", d.removeDevice)
 	mux.HandleFunc("GET /api/users", d.searchUsers)
@@ -470,6 +471,53 @@ type setupRequest struct {
 	Mode            string `json:"mode,omitempty"`
 	Password        string `json:"password,omitempty"`
 	TunName         string `json:"tun_name"`
+}
+
+type passwordResetRequest struct {
+	Username    string `json:"username"`
+	NewPassword string `json:"new_password"`
+}
+
+func (d *Desktop) resetPassword(w http.ResponseWriter, r *http.Request) {
+	var request passwordResetRequest
+	if !decodeLocalJSON(w, r, &request) {
+		return
+	}
+	request.Username = strings.ToLower(strings.TrimSpace(request.Username))
+	passwordLength := len([]byte(request.NewPassword))
+	if request.Username == "" || passwordLength < 8 || passwordLength > 64 || strings.ContainsAny(request.NewPassword, "\x00\r\n") {
+		writeLocalError(w, http.StatusBadRequest, "请填写账号，并设置 8–64 个字符的新密码")
+		return
+	}
+	d.mu.Lock()
+	config := d.config
+	d.mu.Unlock()
+	if strings.ToLower(strings.TrimSpace(config.Username)) != request.Username || config.Credential == "" {
+		writeLocalError(w, http.StatusForbidden, "这台电脑没有保存该账号的登录身份，无法在本机重置密码")
+		return
+	}
+	identity, err := device.Load(filepath.Join(d.configDir, "identity.json"))
+	if err != nil {
+		writeLocalError(w, http.StatusForbidden, "本机账号身份已丢失，无法安全重置密码")
+		return
+	}
+	var status social.AccountStatus
+	err = d.remoteJSONWithConfig(r.Context(), config, http.MethodPost, "/v1/social/password/reset", social.PasswordResetRequest{
+		Username: request.Username, Credential: config.Credential,
+		DeviceID: identity.NodeID(), DevicePublicKey: identity.PublicKey(), NewPassword: request.NewPassword,
+	}, &status, false)
+	if err != nil {
+		var remoteErr *remoteAPIError
+		if errors.As(err, &remoteErr) && (remoteErr.StatusCode == http.StatusUnauthorized || remoteErr.StatusCode == http.StatusForbidden) {
+			writeLocalError(w, http.StatusForbidden, "无法验证这台电脑的账号身份，请确认这是以前登录过该账号的电脑")
+			return
+		}
+		writeLocalError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	d.invalidateSession("账号密码已重置，旧会话和房间票据已失效")
+	d.stopNetworkAndWait(r.Context())
+	writeLocalJSON(w, http.StatusOK, map[string]any{"reset": true, "account": status})
 }
 
 func (d *Desktop) setup(w http.ResponseWriter, r *http.Request) {

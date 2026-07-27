@@ -20,6 +20,9 @@ func (s *SettingsService) CheckCoordinator(coordinatorURL string) (string, error
 func (s *SettingsService) Setup(payload string) (string, error) {
 	return s.gateway.Call(http.MethodPost, "/api/setup", payload)
 }
+func (s *SettingsService) ResetPassword(payload string) (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/password/reset", payload)
+}
 func (s *SettingsService) Logout() (string, error) {
 	return s.gateway.Call(http.MethodPost, "/api/logout", "{}")
 }

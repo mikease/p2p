@@ -30,6 +30,7 @@ type API struct {
 func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/social/register", a.register)
 	mux.HandleFunc("POST /v1/social/login", a.login)
+	mux.HandleFunc("POST /v1/social/password/reset", a.resetPassword)
 	mux.HandleFunc("GET /v1/social/snapshot", a.auth(a.snapshot))
 	mux.HandleFunc("GET /v1/social/devices", a.auth(a.listDevices))
 	mux.HandleFunc("DELETE /v1/social/devices/{deviceID}", a.auth(a.removeDevice))
@@ -129,6 +130,26 @@ func (a *API) login(w http.ResponseWriter, r *http.Request) {
 	}
 	a.recordAudit(audit.Event{Action: "account_login", Outcome: "success", ActorID: session.User.ID, Remote: r.RemoteAddr})
 	writeJSON(w, http.StatusOK, session)
+}
+
+func (a *API) resetPassword(w http.ResponseWriter, r *http.Request) {
+	if a.AllowLogin != nil && !a.AllowLogin(authRateKey(r)) {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "account recovery rate limit exceeded", http.StatusTooManyRequests)
+		return
+	}
+	var request PasswordResetRequest
+	if !decodeJSON(w, r, &request) {
+		return
+	}
+	status, err := a.Store.ResetPassword(request)
+	if err != nil {
+		a.recordAudit(audit.Event{Action: "account_password_reset", Outcome: "denied", Remote: r.RemoteAddr, Detail: "invalid_device_proof_or_password"})
+		writeError(w, err)
+		return
+	}
+	a.recordAudit(audit.Event{Action: "account_password_reset", Outcome: "success", ActorID: status.UserID, Remote: r.RemoteAddr, Detail: "sessions_revoked"})
+	writeJSON(w, http.StatusOK, status)
 }
 
 func (a *API) snapshot(w http.ResponseWriter, _ *http.Request, actorID string) {

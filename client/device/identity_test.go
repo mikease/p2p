@@ -1,6 +1,7 @@
 package device
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -25,6 +26,16 @@ func TestLoadOrCreatePersistsIdentity(t *testing.T) {
 	}
 	if info.Size() == 0 {
 		t.Fatal("identity file is empty")
+	}
+}
+
+func TestLoadDoesNotCreateMissingIdentity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing", "identity.json")
+	if _, err := Load(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Load missing identity error=%v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Load created identity unexpectedly: %v", err)
 	}
 }
 

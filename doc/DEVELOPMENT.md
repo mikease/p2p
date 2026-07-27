@@ -555,3 +555,14 @@ Wails 窗口通过强类型 Go Binding 调用 loopback-only 本地服务，并�
 - 桌面显示版本、Wails 产品版本、NSIS 安装器版本、预览版本与构建脚本默认目录统一升级为 `1.0.8`。完整发布目录为 `bin/release-1.0.8/virtual-lan-wails-windows-amd64`；安装包 `bin/installer-1.0.8/Virtual-LAN-1.0.8-windows-amd64-setup.exe` 大小 `12,783,216` 字节，SHA-256 为 `1A26ABBFC6FC6D4AB26CEC76B234C5D0514C5D597AD1B4E2D414482D4DE8A090`；免安装包 `bin/installer-1.0.8/Virtual-LAN-1.0.8-windows-amd64-portable.zip` 大小 `11,229,214` 字节，SHA-256 为 `27821ED95D05E65BA324C068C864656A692A0EBDD20E0DB11B1D1740DE436B2D`。
 - 验证：根模块和 Wails 模块 `go test ./...`、`go vet ./...` 全部通过；Vue TypeScript 类型检查和 Vite 生产构建通过；Windows/amd64 Wails 完整构建、NSIS 安装器与免安装 ZIP 构建成功；ZIP 只包含五个预期运行文件，`client.exe -h` 与 `desktop-service.exe -h` 正常退出，官方 amd64 Wintun 签名有效。
 - 剩余风险：本次修复不会替用户重置或猜测账号密码；现有账号密码确实错误时仍必须输入正确密码。当前会话没有执行需要 UAC 的真实升级安装，也不能替代两台不同网络 Windows 主机的虚拟 IP Ping、P2P/Relay、文件和语音实测。下一步安装 1.0.8 后先复验 `shuan123` 的正确密码登录，再继续双机联机稳定性矩阵。
+
+### 2026-07-27：1.0.9 关闭行为恢复、引导动画与绑定设备密码重置
+
+- 恢复原有窗口行为选择：最小化按钮始终只最小化；右上角关闭按钮与 `Alt+F4` 可选择“后台运行”或“直接关闭”，默认后台运行并隐藏到系统托盘，保留当前联机和虚拟网卡。托盘菜单“退出 Virtual LAN”始终是真正退出，并在程序退出阶段同步停止联机核心、WireGuard 与 Wintun，不再把“关闭窗口”和“退出程序”混为一谈。
+- 关闭偏好保存到当前用户的 `wails-ui.json`，重启后继续生效；设置页补充了两种行为的明确说明。Wails 回归测试覆盖默认值、持久化、非法值回退以及直接退出路径。
+- 首次使用四步引导加入按步骤键控的淡入和水平位移动画，“开始使用”进入账号页、账号页进入环境验证、验证页进入最终确认均有过渡，并继续尊重系统的减少动态效果设置。使用本地实际浏览器完成欢迎页、登录页、密码恢复页、验证页和设置页检查，1280×720 下无横向或纵向溢出，控制台无应用错误。
+- 登录页新增“忘记密码”。恢复流程只允许账号已经绑定的同一台电脑使用本机高熵设备凭据和已固定的设备公钥证明身份；服务器不会保存或返回明文密码。重置成功会更新密码哈希、提升账号安全版本、撤销全部旧登录会话并让旧房间票据失效，然后要求用新密码完成正常登录验证。
+- 如果重装系统、删除 `%AppData%\virtual-lan` 中的身份数据或换到未绑定的新电脑，客户端不会静默创建新身份绕过验证，也不能自行重置密码；此时仍需要后续管理员恢复能力。部署 1.0.9 客户端前，公网协调服务器也必须更新到包含 `/v1/social/password/reset` 的同版本代码。
+- 验证：根模块和 Wails 模块 `go test ./...`、`go vet ./...` 全部通过；Vue TypeScript 类型检查与 Vite 生产构建通过；Windows/amd64 Wails 完整构建、NSIS 安装器和免安装 ZIP 构建成功；随包 `client.exe -h` 与 `desktop-service.exe -h` 均正常退出，官方 amd64 Wintun 的 Authenticode 签名有效。
+- 完整发布目录为 `bin/release-1.0.9/virtual-lan-wails-windows-amd64`。安装包 `bin/installer-1.0.9/Virtual-LAN-1.0.9-windows-amd64-setup.exe` 大小 `12,792,245` 字节，SHA-256 为 `8F115ED661863F40BE1E3C862FB81700075976919F53C1DEFB5E9B78A4641361`；免安装包 `bin/installer-1.0.9/Virtual-LAN-1.0.9-windows-amd64-portable.zip` 大小 `11,005,276` 字节，SHA-256 为 `D85D4D60CE4E58246347FD62C61C2A8D0093D69B789F9AF085D696F3AB98D071`。
+- 剩余风险：当前自动化会话没有执行需要 UAC 的真实安装/升级，也不能代替两台不同网络 Windows 主机验证虚拟 IP Ping、P2P/Relay 切换与游戏流量。主程序和安装器仍未代码签名；绑定设备丢失后的管理员恢复入口尚未实现。

@@ -11,4 +11,6 @@ export function Preflight():Promise<string>;
 
 export function RemoveDevice(arg1:string):Promise<string>;
 
+export function ResetPassword(arg1:string):Promise<string>;
+
 export function Setup(arg1:string):Promise<string>;
