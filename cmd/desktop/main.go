@@ -732,6 +732,9 @@ func (d *Desktop) sendRoomMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	recipients := make(map[string]string, len(room.Members))
+	legacyRecipients := make(map[string]string, len(room.Members))
+	legacyDevices := make(map[string]string, len(room.Members))
+	legacyCompatible := true
 	for _, member := range room.Members {
 		if member.User.ID == "" || member.DevicePublicKey == "" {
 			writeLocalError(w, http.StatusConflict, "房间成员设备密钥尚未就绪，请让成员重新登录后再试")
@@ -742,6 +745,12 @@ func (d *Desktop) sendRoomMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		recipients[member.DeviceID] = member.DevicePublicKey
+		if previousDevice, exists := legacyDevices[member.User.ID]; exists && previousDevice != member.DeviceID {
+			legacyCompatible = false
+		} else {
+			legacyDevices[member.User.ID] = member.DeviceID
+			legacyRecipients[member.User.ID] = member.DevicePublicKey
+		}
 	}
 	envelope, err := chatcrypto.Encrypt(room.ID, snapshot.Me.ID, request.ClientID, room.ChatKeyEpoch, request.Text, recipients)
 	if err != nil {
@@ -753,15 +762,33 @@ func (d *Desktop) sendRoomMessage(w http.ResponseWriter, r *http.Request) {
 		Confirmed bool                   `json:"confirmed"`
 		Duplicate bool                   `json:"duplicate"`
 	}
-	if err := d.socialJSON(r.Context(), http.MethodPost, "/v1/social/rooms/"+url.PathEscape(request.RoomID)+"/messages", map[string]any{
+	messagePath := "/v1/social/rooms/" + url.PathEscape(request.RoomID) + "/messages"
+	err = d.socialJSON(r.Context(), http.MethodPost, messagePath, map[string]any{
 		"client_id": request.ClientID, "envelope": envelope,
-	}, &confirmation); err != nil {
+	}, &confirmation)
+	if err != nil && legacyCompatible && isLegacyChatEnvelopeMismatch(err) {
+		legacyEnvelope, legacyErr := chatcrypto.Encrypt(room.ID, snapshot.Me.ID, request.ClientID, room.ChatKeyEpoch, request.Text, legacyRecipients)
+		if legacyErr == nil {
+			err = d.socialJSON(r.Context(), http.MethodPost, messagePath, map[string]any{
+				"client_id": request.ClientID, "envelope": legacyEnvelope,
+			}, &confirmation)
+		}
+	}
+	if err != nil {
 		writeLocalError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	confirmation.Message = d.decryptChatMessageForUser(confirmation.Message, snapshot.Me.ID)
 	d.cacheChatMessages([]social.ChatMessageView{confirmation.Message})
 	writeLocalJSON(w, http.StatusOK, confirmation)
+}
+
+func isLegacyChatEnvelopeMismatch(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "400 bad request") && strings.Contains(message, "invalid input")
 }
 
 func (d *Desktop) markRoomRead(w http.ResponseWriter, r *http.Request) {

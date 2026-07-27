@@ -515,3 +515,11 @@ Wails 窗口通过强类型 Go Binding 调用 loopback-only 本地服务，并�
 - 桌面显示版本、Wails 产品版本、预览数据、NSIS 版本与构建脚本默认目录统一升级为 `1.0.4`。完整发布目录为 `bin/release-1.0.4/virtual-lan-wails-windows-amd64`；安装包 `bin/installer-1.0.4/Virtual-LAN-1.0.4-windows-amd64-setup.exe` 大小 `15,690,323` 字节，SHA-256 为 `30F7FB2AD1C68F1CB060B794CEA624261CC6D3A9195E251966E04FEECC17A5EE`；免安装包 `bin/installer-1.0.4/Virtual-LAN-1.0.4-windows-amd64-portable.zip` 大小 `14,227,509` 字节，SHA-256 为 `BD54C5404C7A10CFAB9FD3D311DC27A5B6061613C959F28FBAFEDC8DB735328F`。
 - 验证：Vue 类型检查与 Vite 生产构建通过；根模块和 Wails 模块 `go test ./...`、`go vet ./...` 全部通过；Windows/amd64 完整 Wails 构建和 NSIS 安装器构建成功；随包三个命令行组件帮助启动均正常退出；官方 amd64 Wintun 的 PE 架构和 Authenticode 签名校验通过。
 - 已知边界：当前 Codex 会话没有可用的浏览器实例，未能自动生成本轮页面截图；仍需在真实 Wails/WebView2 窗口检查 100%/125%/150% DPI、超长群名、中文输入法和窄窗口。安装器没有代码签名，真实安装、Wintun、跨网络 Ping、直连转中继、聊天、文件和语音仍需两台 Windows 电脑完成最终验收。
+
+### 2026-07-27：1.0.5 聊天兼容修复与发布目录清理
+
+- 修复新桌面端向旧版协调服务器发送群聊消息时返回 `400 Bad Request: invalid input` 的问题。新客户端仍优先按设备 ID 封装端到端加密密钥；只有服务端明确返回该旧版校验错误、且房间内每个账号只有一个设备时，才自动改用旧版账号 ID 封装并重试同一客户端消息 ID，避免掩盖鉴权、限流或其他输入错误，也避免多设备房间错误降级。
+- 桌面显示版本、Wails 产品版本、NSIS 安装器版本和构建脚本默认目录统一升级为 `1.0.5`。安装包为 `bin/installer-1.0.5/Virtual-LAN-1.0.5-windows-amd64-setup.exe`，大小 `15,691,528` 字节，SHA-256 为 `79E9CA54C3550E50049FCEB12947A8C84AF8D125139ADF93028E31E1BF90D549`；免安装包为 `bin/installer-1.0.5/Virtual-LAN-1.0.5-windows-amd64-portable.zip`，大小 `14,228,536` 字节，SHA-256 为 `E7C14E696968C715F3DDFB3E2573F20F857507A0B59FD24B514B25E1111D512A`。
+- 清理 `bin` 下约 5.8 GB 的旧安装包、旧发布目录、界面验收截图、临时浏览器配置、构建缓存和其他无用附件；现在只保留 `tools`、`release-1.0.5` 与 `installer-1.0.5`。这些旧文件使用永久删除方式清理，不在回收站中。
+- 验证：聊天兼容判断回归测试通过；根模块与 Wails 模块 `go test ./...`、`go vet ./...` 全部通过；Vue/Vite 生产构建、Windows/amd64 Wails 完整构建、NSIS 安装器构建和 Wintun 校验通过。
+- 已知边界：兼容重试用于支持尚未升级的协调服务器，长期方案仍是把公网 Docker 服务更新到与客户端相同的协议版本。真实消息收发需要安装 1.0.5 后连接现网再次确认；多设备账号不会使用旧协议降级。

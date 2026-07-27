@@ -135,7 +135,7 @@ const previewBackend = {
       ready: previewStartupMode !== 'slow' || previewStatusChecks >= 30,
       error: previewStartupMode === 'error' ? '测试：本地联机核心启动失败' : undefined,
       close_behavior: 'background' as const,
-      version: '1.0.4',
+      version: '1.0.5',
     }
   },
   setCloseBehavior: async () => undefined,

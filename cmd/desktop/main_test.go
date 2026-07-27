@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -66,6 +67,25 @@ func TestAutomaticNetworkConfigurationPreservesCustomDeployment(t *testing.T) {
 	}
 	if applyPackagedNetworkDefaults(&config) {
 		t.Fatalf("custom deployment was unexpectedly rewritten: %#v", config)
+	}
+}
+
+func TestLegacyChatEnvelopeMismatchDetection(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		err     error
+		matches bool
+	}{
+		{name: "old coordinator envelope validation", err: errors.New("服务器返回 400 Bad Request: invalid input"), matches: true},
+		{name: "authentication failure", err: errors.New("服务器返回 401 Unauthorized: unauthorized")},
+		{name: "unrelated bad request", err: errors.New("服务器返回 400 Bad Request: message rate limited")},
+		{name: "no error", err: nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := isLegacyChatEnvelopeMismatch(test.err); got != test.matches {
+				t.Fatalf("isLegacyChatEnvelopeMismatch(%v)=%v want %v", test.err, got, test.matches)
+			}
+		})
 	}
 }
 
