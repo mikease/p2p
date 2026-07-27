@@ -1,4 +1,4 @@
-export type Page = 'home' | 'room' | 'friends' | 'chat' | 'files' | 'settings'
+export type Page = 'home' | 'friends' | 'chat' | 'links' | 'settings'
 
 export interface UserView {
   id: string

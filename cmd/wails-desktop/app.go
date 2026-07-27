@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	appVersion              = "1.0.3"
+	appVersion              = "1.0.4"
 	closeBehaviorBackground = "background"
 	closeBehaviorExit       = "exit"
 )

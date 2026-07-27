@@ -8,14 +8,14 @@ import type { BackendEvent, BootstrapState, ChatMessage, CoordinatorCheck, FileT
 
 const nav: { page: Page; label: string; icon: string }[] = [
   { page: 'home', label: '首页', icon: 'home' },
-  { page: 'room', label: '房间', icon: 'room' },
   { page: 'friends', label: '好友', icon: 'users' },
   { page: 'chat', label: '聊天', icon: 'chat' },
-  { page: 'files', label: '文件', icon: 'folder' },
+  { page: 'links', label: '链接', icon: 'link' },
   { page: 'settings', label: '设置与诊断', icon: 'settings' },
 ]
 const validPages = new Set<Page>(nav.map(item => item.page))
-const storedPage = localStorage.getItem('activePage') as Page | null
+const legacyStoredPage = localStorage.getItem('activePage')
+const storedPage = (legacyStoredPage === 'room' || legacyStoredPage === 'files' ? 'chat' : legacyStoredPage) as Page | null
 const previewParams = visualPreview ? new URLSearchParams(window.location.search) : null
 const previewPage = previewParams?.get('page') as Page | null
 const previewSetupStep = Math.min(4, Math.max(0, Number(previewParams?.get('setup') || 0)))
@@ -49,6 +49,8 @@ const friendQuery = ref('')
 const friendResults = ref<UserView[]>([])
 const friendTab = ref<'all' | 'pending'>('all')
 const chatText = ref('')
+const storedChatSection = localStorage.getItem('chatSection')
+const chatSection = ref<'messages' | 'files' | 'room'>(storedChatSection === 'files' || storedChatSection === 'room' ? storedChatSection : 'messages')
 const messages = ref<ChatMessage[]>([])
 const transfers = ref<FileTransfer[]>([])
 const fileRecipient = ref('')
@@ -89,6 +91,7 @@ const activeTransfers = computed(() => transfers.value.filter(item => !['complet
 const transferHistory = computed(() => transfers.value.filter(item => ['completed', 'cancelled', 'rejected'].includes(item.local?.status || item.status)))
 const unreadMessages = computed(() => rooms.value.reduce((sum, room) => sum + (room.unread_count || 0), 0))
 const pendingFiles = computed(() => transfers.value.filter(item => ['proposed', 'accepted', 'transferring', 'paused', 'failed'].includes(item.local?.status || item.status)).length)
+const communicationBadge = computed(() => unreadMessages.value + pendingFiles.value)
 const setupUsernameValid = computed(() => /^[a-zA-Z0-9_]{3,24}$/.test(setup.username.trim()))
 const setupPasswordValid = computed(() => {
   const length = new TextEncoder().encode(setupPassword.value).length
@@ -139,8 +142,13 @@ const voice = useVoice({
 function choosePage(page: Page) {
   activePage.value = page
   localStorage.setItem('activePage', page)
-  if (page === 'chat') void loadMessages()
-  if (page === 'files') void loadFiles()
+  if (page === 'chat') { void loadMessages(); void loadFiles() }
+}
+
+function openChatSection(section: 'messages' | 'files' | 'room') {
+  chatSection.value = section
+  localStorage.setItem('chatSection', section)
+  choosePage('chat')
 }
 
 function chooseRoom(id: string) {
@@ -211,8 +219,7 @@ async function initialise() {
     await refresh(true)
     if (!state.value) throw new Error(serviceError.value || '无法读取联机大厅状态')
     preflight.value = await backend.preflight()
-    if (activePage.value === 'chat') await loadMessages()
-    if (activePage.value === 'files') await loadFiles()
+    if (activePage.value === 'chat') { await loadMessages(); await loadFiles() }
   } catch (error) {
     if (request === startupSequence) serviceError.value = errorText(error)
   } finally {
@@ -244,7 +251,7 @@ async function createRoom() {
     selectedRoomId.value = room.id
     showCreate.value = false
     roomName.value = ''
-    choosePage('room')
+    openChatSection('room')
     await refresh()
     notify('房间创建成功，可以邀请好友了')
   } catch (error) { notify(errorText(error), true) } finally { busy.value = false }
@@ -258,7 +265,7 @@ async function joinRoom() {
     selectedRoomId.value = room.id
     showJoin.value = false
     inviteCode.value = ''
-    choosePage('room')
+    openChatSection('messages')
     await refresh()
     notify('已加入房间')
   } catch (error) { notify(errorText(error), true) } finally { busy.value = false }
@@ -556,6 +563,23 @@ function memberPath(member: RoomMemberView) {
   return { label: peer.path === 'direct' ? 'P2P 直连' : peer.path === 'relay' ? '加密中继' : '无可用路径', tone: peer.path, ip: peer.virtual_ip || '—' }
 }
 
+function memberEndpoint(member: RoomMemberView) {
+  if (member.user.id === snapshot.value?.me.id) return selectedRoomConnected.value ? `本机虚拟网卡 · ${network.value?.virtual_ip || '正在分配'}` : '本机网络尚未连接'
+  const deviceIDs = new Set((selectedRoom.value?.members || []).filter(item => item.user.id === member.user.id).map(item => item.device_id))
+  for (const deviceID of deviceIDs) {
+    const endpoint = network.value?.direct_endpoints?.[deviceID]
+    if (endpoint) return endpoint
+  }
+  const peer = (network.value?.peers || []).find(item => deviceIDs.has(item.node_id))
+  if (peer?.path === 'relay') return '经服务器加密中继转发'
+  if (peer?.path === 'no_path') return '尚未找到可用传输路径'
+  return member.user.online ? '正在协商连接端点' : '设备离线'
+}
+
+function memberDeviceCount(member: RoomMemberView) {
+  return new Set((selectedRoom.value?.members || []).filter(item => item.user.id === member.user.id).map(item => item.device_id)).size
+}
+
 function transferPerson(item: FileTransfer) {
   const otherID = item.sender_id === snapshot.value?.me.id ? item.recipient_id : item.sender_id
   return selectedRoom.value?.members.find(member => member.user.id === otherID)?.user.display_name || '房间成员'
@@ -598,8 +622,7 @@ onMounted(async () => {
   refreshTimer = window.setInterval(() => {
     if (!state.value) return
     void refresh()
-    if (activePage.value === 'chat') void loadMessages()
-    if (activePage.value === 'files') void loadFiles()
+    if (activePage.value === 'chat') { void loadMessages(); void loadFiles() }
   }, 2200)
   if (!visualPreview) unlisten = EventsOn('backend:event', (raw: string | BackendEvent) => {
     try {
@@ -607,8 +630,7 @@ onMounted(async () => {
       if (event.type === 'voice_signal' && event.voice) void voice.handleSignal(event.voice)
     } catch { /* refresh below still reconciles durable state */ }
     void refresh()
-    if (activePage.value === 'chat') void loadMessages()
-    if (activePage.value === 'files') void loadFiles()
+    if (activePage.value === 'chat') { void loadMessages(); void loadFiles() }
   })
 })
 
@@ -671,7 +693,7 @@ onBeforeUnmount(() => {
     <div v-else class="workspace">
       <aside class="sidebar">
         <div class="profile-card"><b>{{ initials(snapshot?.me.display_name) }}</b><span><strong>{{ snapshot?.me.display_name }}</strong><small><i></i> 在线</small></span></div>
-        <nav aria-label="主导航"><button v-for="item in nav" :key="item.page" :title="item.label" :aria-current="activePage === item.page ? 'page' : undefined" :class="{ active: activePage === item.page }" @click="choosePage(item.page)"><AppIcon :name="item.icon" :size="21" /><span>{{ item.label }}</span><em v-if="item.page === 'friends' && snapshot?.incoming.length">{{ snapshot.incoming.length }}</em><em v-else-if="item.page === 'chat' && unreadMessages">{{ unreadMessages }}</em><em v-else-if="item.page === 'files' && pendingFiles">{{ pendingFiles }}</em></button></nav>
+        <nav aria-label="主导航"><button v-for="item in nav" :key="item.page" :title="item.label" :aria-current="activePage === item.page ? 'page' : undefined" :class="{ active: activePage === item.page }" @click="choosePage(item.page)"><AppIcon :name="item.icon" :size="21" /><span>{{ item.label }}</span><em v-if="item.page === 'friends' && snapshot?.incoming.length">{{ snapshot.incoming.length }}</em><em v-else-if="item.page === 'chat' && communicationBadge">{{ communicationBadge }}</em></button></nav>
         <div class="sidebar-spacer"></div>
         <button class="new-room-button" @click="showCreate = true"><AppIcon name="plus" :size="20" /> 创建房间</button>
         <div class="sidebar-status" :class="{ error: !!state?.error, connected: !state?.error }"><i></i><span>{{ state?.error ? '服务连接异常' : '协调服务已连接' }}</span></div>
@@ -683,22 +705,23 @@ onBeforeUnmount(() => {
         <Transition name="page" mode="out-in">
         <div :key="activePage" class="page-stage">
         <section v-if="activePage === 'home'" class="page home-page">
-          <header class="home-header"><div><p>{{ greeting }}</p><h1>现在能不能和朋友一起玩？</h1></div><span class="connection-chip" :class="selectedNetworkStatus"><i></i>{{ networkLabel }}</span></header>
+          <header class="home-header"><div><h1 class="greeting-title">{{ greeting }}</h1></div><span class="connection-chip" :class="selectedNetworkStatus"><i></i>{{ networkLabel }}</span></header>
           <div class="home-grid">
             <div class="home-main-grid">
               <button class="create-action" @click="showCreate = true"><span class="action-icon"><AppIcon name="plus" :size="26" /></span><div><h2>创建房间</h2><p>建立新的虚拟局域网，邀请好友一起联机。</p></div><b>立即开始 →</b></button>
-              <article class="join-action"><span class="action-icon"><AppIcon name="room" :size="25" /></span><h2>加入房间</h2><form @submit.prevent="joinRoom"><input v-model="inviteCode" maxlength="8" placeholder="输入 8 位邀请码"><button class="button outline" :disabled="inviteCode.trim().length !== 8">确认加入</button></form></article>
-              <article class="current-room-card"><span class="room-visual"><AppIcon name="activity" :size="34" /></span><template v-if="selectedRoom"><div class="room-summary"><span class="card-heading"><small>当前房间</small><h2>{{ selectedRoom.name }}</h2></span><p>{{ selectedMembers.filter(member => member.user.online).length }}/{{ selectedMembers.length }} 人在线 · {{ selectedRoomConnected || selectedRoomTransportOnly ? networkLabel : '尚未连接虚拟网络' }}</p></div><div class="room-actions"><button class="button success" @click="choosePage('room')">进入房间</button><button class="button secondary" :disabled="busy" @click="toggleTunnel">{{ selectedRoomConnected || selectedRoomTransportOnly ? '断开连接' : '连接房间' }}</button></div></template><div v-else class="room-summary empty"><h2>还没有房间</h2><p>创建或加入房间后，这里会显示联机状态。</p></div></article>
+              <article class="join-action"><span class="action-icon"><AppIcon name="room" :size="25" /></span><h2>加入房间</h2><form @submit.prevent="joinRoom"><input v-model="inviteCode" maxlength="8" autocapitalize="characters" spellcheck="false" placeholder="输入 8 位邀请码"><button class="button outline join-submit" :disabled="inviteCode.trim().length !== 8">确认加入</button></form></article>
+              <article class="current-room-card"><span class="room-visual"><AppIcon name="activity" :size="34" /></span><template v-if="selectedRoom"><div class="room-summary"><span class="card-heading"><small>当前房间</small><h2>{{ selectedRoom.name }}</h2></span><p>{{ selectedMembers.filter(member => member.user.online).length }}/{{ selectedMembers.length }} 人在线 · {{ selectedRoomConnected || selectedRoomTransportOnly ? networkLabel : '尚未连接虚拟网络' }}</p></div><div class="room-actions"><button class="button primary" @click="openChatSection('messages')">进入房间</button><button class="button secondary" :disabled="busy" @click="toggleTunnel">{{ selectedRoomConnected || selectedRoomTransportOnly ? '断开连接' : '连接房间' }}</button></div></template><div v-else class="room-summary empty"><h2>还没有房间</h2><p>创建或加入房间后，这里会显示联机状态。</p></div></article>
             </div>
             <aside class="home-side">
               <article class="side-card panel"><header><h3>在线好友</h3><span>{{ onlineFriends.length }} 人在线</span></header><div v-if="onlineFriends.length" class="online-list"><button v-for="friend in onlineFriends.slice(0, 4)" :key="friend.id" @click="choosePage('friends')"><b>{{ initials(friend.display_name) }}</b><span><strong>{{ friend.display_name }}</strong><small>在线 · 可以邀请联机</small></span><i></i></button></div><div v-else class="small-empty">暂时没有在线好友</div><button class="text-link" @click="choosePage('friends')">查看全部好友</button></article>
-              <article class="side-card panel"><header><h3>最近访问的房间</h3><span>{{ rooms.length }} 个</span></header><div v-if="rooms.length" class="recent-list"><button v-for="room in rooms.slice(0, 3)" :key="room.id" @click="chooseRoom(room.id); choosePage('room')"><span><strong>{{ room.name }}</strong><small>{{ memberCount(room) }} 位成员</small></span><em>{{ room.unread_count ? `${room.unread_count} 条未读` : '进入 →' }}</em></button></div><div v-else class="small-empty">还没有访问过房间</div></article>
+              <article class="side-card panel"><header><h3>最近访问的房间</h3><span>{{ rooms.length }} 个</span></header><div v-if="rooms.length" class="recent-list"><button v-for="room in rooms.slice(0, 3)" :key="room.id" @click="chooseRoom(room.id); openChatSection('messages')"><span><strong>{{ room.name }}</strong><small>{{ memberCount(room) }} 位成员</small></span><em v-if="room.unread_count">{{ room.unread_count }} 条未读</em></button></div><div v-else class="small-empty">还没有访问过房间</div></article>
               <article class="service-summary panel" :class="{ failed: !!state?.error }"><span><AppIcon :name="state?.error ? 'alert' : 'check'" :size="20" /></span><div><strong>服务状态摘要</strong><small>{{ state?.error || '所有核心服务运行正常' }}</small></div></article>
             </aside>
           </div>
         </section>
 
-        <section v-else-if="activePage === 'room'" class="page room-page">
+        <section v-else-if="activePage === 'chat' && chatSection === 'room'" class="page room-page">
+          <div class="chat-hub-nav"><strong>{{ selectedRoom?.name || '聊天' }}</strong><div><button @click="openChatSection('messages')">消息</button><button @click="openChatSection('files')">文件 <em v-if="pendingFiles">{{ pendingFiles }}</em></button><button class="active" @click="openChatSection('room')">房间信息</button></div></div>
           <div v-if="!selectedRoom" class="full-empty"><span><AppIcon name="room" :size="38" /></span><h1>还没有房间</h1><p>创建房间，或者使用好友发来的 8 位邀请码加入。</p><div><button class="button primary" @click="showCreate = true">创建房间</button><button class="button secondary" @click="showJoin = true">加入房间</button></div></div>
           <template v-else>
             <header class="room-header"><div><span class="eyebrow">活动房间</span><h1>{{ selectedRoom.name }}</h1><p><AppIcon name="lock" :size="14" /> 加密虚拟局域网 · {{ selectedMembers.length }} 位成员</p></div><div><button v-if="isOwner" class="button secondary" @click="showInvite = true"><AppIcon name="users" :size="17" /> 邀请好友</button><button class="button secondary danger" :disabled="busy" @click="leaveRoom"><AppIcon name="trash" :size="16" /> {{ isOwner ? '删除房间' : '退出房间' }}</button><button class="button primary" :class="{ danger: selectedRoomConnected || selectedRoomTransportOnly }" :disabled="busy" @click="toggleTunnel">{{ selectedRoomConnected || selectedRoomTransportOnly ? '断开连接' : selectedNetworkStatus === 'starting' ? '正在连接…' : '连接房间' }}</button></div></header>
@@ -708,7 +731,7 @@ onBeforeUnmount(() => {
               <aside class="room-side-column">
                 <section class="voice-card panel"><header><span><AppIcon name="mic" :size="20" /></span><div><h3>一对一语音</h3><small>通话通过当前虚拟网络传输</small></div></header><div v-if="selectedRoomConnected" class="voice-ready"><strong>{{ voice.active.value ? voice.statusLabel.value : '选择在线成员发起通话' }}</strong><small>只有点击呼叫或接听后才会申请麦克风权限。</small></div><div v-else class="voice-ready disabled"><strong>连接房间后可用</strong><small>语音不会绕过虚拟网络单独连接。</small></div></section>
                 <section class="network-card panel"><header><h3>连接概览</h3><span :class="selectedNetworkStatus">{{ networkLabel }}</span></header><dl><div><dt>本机虚拟 IP</dt><dd>{{ selectedRoomConnected ? network?.virtual_ip : '—' }}</dd></div><div><dt>P2P 直连</dt><dd>{{ selectedRoomConnected || selectedRoomTransportOnly ? network?.direct_peers : 0 }}</dd></div><div v-if="selectedRoomTransportOnly"><dt>打洞端点</dt><dd>{{ directEndpointLabel }}</dd></div><div><dt>中继回退</dt><dd>{{ (selectedRoomConnected || selectedRoomTransportOnly) && network?.relay_available ? '服务器已确认' : '未确认可达' }}</dd></div><div v-if="selectedRoomTransportOnly && networkErrorHint" class="network-error-detail"><dt>网卡错误</dt><dd>{{ networkErrorHint }}</dd></div></dl></section>
-                <section class="room-shortcuts"><button @click="choosePage('chat')"><AppIcon name="chat" :size="20" /><span><strong>房间聊天</strong><small>端到端加密消息</small></span>→</button><button @click="choosePage('files')"><AppIcon name="folder" :size="20" /><span><strong>文件传输</strong><small>需双方明确确认</small></span>→</button></section>
+                <section class="room-shortcuts"><button @click="openChatSection('messages')"><AppIcon name="chat" :size="20" /><span><strong>房间聊天</strong><small>端到端加密消息</small></span>→</button><button @click="openChatSection('files')"><AppIcon name="folder" :size="20" /><span><strong>文件传输</strong><small>需双方明确确认</small></span>→</button></section>
               </aside>
             </div>
           </template>
@@ -728,19 +751,30 @@ onBeforeUnmount(() => {
           </template>
         </section>
 
-        <section v-else-if="activePage === 'chat'" class="page chat-page">
+        <section v-else-if="activePage === 'chat' && chatSection === 'messages'" class="page chat-page">
+          <div class="chat-hub-nav"><strong>{{ selectedRoom?.name || '聊天' }}</strong><div><button class="active" @click="openChatSection('messages')">消息</button><button @click="openChatSection('files')">文件 <em v-if="pendingFiles">{{ pendingFiles }}</em></button><button @click="openChatSection('room')">房间信息</button></div></div>
           <div v-if="!selectedRoom" class="full-empty"><span><AppIcon name="chat" :size="38" /></span><h1>选择房间后开始聊天</h1><p>房间消息会在发送前完成端到端加密。</p></div>
           <div v-else class="chat-shell">
-            <aside class="chat-rooms"><header>房间会话</header><button v-for="room in rooms" :key="room.id" :class="{ active: room.id === selectedRoom.id }" @click="chooseRoom(room.id)"><b><AppIcon name="activity" :size="18" /></b><span><strong>{{ room.name }}</strong><small>{{ room.unread_count ? `${room.unread_count} 条未读` : `${memberCount(room)} 位成员` }}</small></span></button></aside>
-            <section class="conversation"><header><div><h2>{{ selectedRoom.name }}</h2><p><AppIcon name="lock" :size="13" /> 消息端到端加密 · 断线后自动同步</p></div><button v-if="isOwner" class="button secondary" @click="showInvite = true"><AppIcon name="users" :size="16" /> 邀请</button></header><div class="messages" aria-live="polite"><div v-if="!messages.length" class="small-empty">还没有消息，打个招呼吧。</div><article v-for="message in messages" :key="message.id" :class="{ mine: message.sender.id === snapshot?.me.id, pending: message.pending, failed: message.failed }"><b>{{ initials(message.sender.display_name) }}</b><div><span><strong>{{ message.sender.display_name }}</strong><small>{{ message.pending ? '发送中…' : message.failed ? '发送失败' : formatTime(message.created_at) }}</small><button v-if="message.failed" class="retry-message" @click="retryMessage(message)">重试</button></span><p>{{ message.decryption_failed ? '此消息无法在本机解密' : message.text }}</p></div></article></div><form class="message-composer" @submit.prevent="sendChat"><textarea v-model="chatText" maxlength="2000" placeholder="输入消息…（Shift+Enter 换行）" aria-label="聊天消息" @keydown.enter.exact.prevent="sendChat"></textarea><button class="send-button" aria-label="发送消息" :disabled="!chatText.trim()"><AppIcon name="send" :size="20" /></button></form></section>
-            <aside class="chat-members"><header>房间成员 — {{ selectedMembers.length }}</header><div><article v-for="member in selectedMembers" :key="member.user.id"><b>{{ initials(member.user.display_name) }}</b><span><strong>{{ member.user.display_name }}</strong><small>{{ memberPath(member).ip }}</small></span><i :class="{ online: member.user.online }"></i></article></div><section><strong>连接质量</strong><span>{{ selectedRoomConnected ? (network?.direct_peers ? 'P2P 路径已建立' : '加密网络已连接') : selectedRoomTransportOnly ? '打洞成功，虚拟网卡异常' : '等待连接' }}</span></section></aside>
+            <aside class="chat-rooms"><header>群聊</header><button v-for="room in rooms" :key="room.id" :class="{ active: room.id === selectedRoom.id }" @click="chooseRoom(room.id)"><b><AppIcon name="activity" :size="18" /></b><span><strong>{{ room.name }}</strong><small>{{ memberCount(room) }} 位成员</small></span><em v-if="room.unread_count">{{ room.unread_count }}</em></button></aside>
+            <section class="conversation"><header><div class="conversation-title"><b><AppIcon name="activity" :size="18" /></b><span><h2>{{ selectedRoom.name }}</h2><p>{{ selectedMembers.length }} 位群成员 · <AppIcon name="lock" :size="12" /> 消息端到端加密</p></span></div><button v-if="isOwner" class="button secondary" @click="showInvite = true"><AppIcon name="users" :size="16" /> 邀请群成员</button></header><div class="messages" aria-live="polite"><div v-if="!messages.length" class="small-empty">还没有群消息，和大家打个招呼吧。</div><article v-for="message in messages" :key="message.id" :class="{ mine: message.sender.id === snapshot?.me.id, pending: message.pending, failed: message.failed }"><b>{{ initials(message.sender.display_name) }}</b><div><span><strong>{{ message.sender.display_name }}</strong><small>{{ message.pending ? '发送中…' : message.failed ? '发送失败' : formatTime(message.created_at) }}</small><button v-if="message.failed" class="retry-message" @click="retryMessage(message)">重试</button></span><p>{{ message.decryption_failed ? '此消息无法在本机解密' : message.text }}</p></div></article></div><form class="message-composer" @submit.prevent="sendChat"><div class="composer-tools"><button type="button" title="发送文件" @click="openChatSection('files')"><AppIcon name="folder" :size="18" /></button><button type="button" title="房间信息" @click="openChatSection('room')"><AppIcon name="more" :size="18" /></button><span>Enter 发送，Shift+Enter 换行</span></div><div class="composer-input"><textarea v-model="chatText" maxlength="2000" placeholder="输入消息…" aria-label="聊天消息" @keydown.enter.exact.prevent="sendChat"></textarea><button class="send-button" aria-label="发送消息" :disabled="!chatText.trim()">发送</button></div></form></section>
+            <aside class="chat-members"><header>群成员 · {{ selectedMembers.length }}</header><div><article v-for="member in selectedMembers" :key="member.user.id"><b>{{ initials(member.user.display_name) }}</b><span><strong>{{ member.user.display_name }}</strong><small>{{ memberPath(member).label }} · {{ memberPath(member).ip }}</small></span><i :class="{ online: member.user.online }"></i></article></div><section class="group-info"><small>群邀请码</small><button @click="copyInvite"><strong>{{ selectedRoom.invite_code }}</strong><AppIcon name="copy" :size="14" /></button><span>{{ selectedRoomConnected ? (network?.direct_peers ? 'P2P 路径已建立' : '加密网络已连接') : selectedRoomTransportOnly ? '打洞成功，虚拟网卡异常' : '等待建立虚拟网络' }}</span></section></aside>
           </div>
         </section>
 
-        <section v-else-if="activePage === 'files'" class="page files-page">
+        <section v-else-if="activePage === 'chat' && chatSection === 'files'" class="page files-page">
+          <div class="chat-hub-nav"><strong>{{ selectedRoom?.name || '聊天' }}</strong><div><button @click="openChatSection('messages')">消息</button><button class="active" @click="openChatSection('files')">文件 <em v-if="pendingFiles">{{ pendingFiles }}</em></button><button @click="openChatSection('room')">房间信息</button></div></div>
           <header class="page-header"><div><span class="page-icon"><AppIcon name="folder" :size="24" /></span><div><h1>文件传输</h1><p>通过虚拟局域网点对点分享，收发双方都必须明确确认。</p></div></div><button class="button primary" :disabled="!selectedRoomConnected || !fileRecipient" @click="sendFile"><AppIcon name="upload" :size="18" /> 选择文件并发送</button></header>
           <div class="file-controls panel"><label>当前房间<select :value="selectedRoom?.id" @change="chooseRoom(($event.target as HTMLSelectElement).value)"><option v-for="room in rooms" :key="room.id" :value="room.id">{{ room.name }}</option></select></label><label>发送给<select v-model="fileRecipient"><option value="">选择在线成员</option><option v-for="member in fileRecipients" :key="member.user.id" :value="member.user.id">{{ member.user.display_name }}</option></select></label><div><AppIcon name="lock" :size="17" /><span><strong>隐私保护</strong><small>界面不会读取路径或文件内容</small></span></div></div>
           <div class="files-layout"><section><header class="section-title"><h2><AppIcon name="activity" :size="20" /> 正在传输 <em>{{ activeTransfers.length }}</em></h2></header><div v-if="activeTransfers.length" class="transfer-list"><article v-for="item in activeTransfers" :key="item.id" :class="{ incoming: item.recipient_id === snapshot?.me.id && item.status === 'proposed' }"><span class="file-type"><AppIcon :name="item.recipient_id === snapshot?.me.id ? 'download' : 'upload'" :size="22" /></span><div class="transfer-main"><header><span><strong>{{ item.file_name }}</strong><small>{{ formatBytes(item.size) }} · {{ item.sender_id === snapshot?.me.id ? '发送给' : '来自' }} {{ transferPerson(item) }}</small></span><em>{{ item.local?.speed_bytes_per_second ? `${formatBytes(item.local.speed_bytes_per_second)}/s` : formatPath(item.transport_path) }}</em></header><div class="progress"><i :style="{ width: `${fileProgress(item)}%` }"></i></div><footer><span>{{ transferStatus(item) }} · {{ fileProgress(item) }}%</span><span v-if="item.local?.eta_seconds">预计剩余 {{ Math.ceil(item.local.eta_seconds / 60) }} 分钟</span></footer></div><div class="transfer-actions"><button v-if="item.recipient_id === snapshot?.me.id && item.status === 'proposed'" class="accept" @click="fileAction('accept', item.id)">接受</button><button v-if="item.recipient_id === snapshot?.me.id && item.status === 'proposed'" @click="fileAction('reject', item.id)">拒绝</button><button v-if="item.local?.status === 'transferring'" @click="fileAction('pause', item.id)">暂停</button><button v-if="['paused', 'failed'].includes(item.local?.status || '')" @click="fileAction('resume', item.id)">继续</button><button v-if="!['completed', 'cancelled', 'rejected'].includes(item.local?.status || item.status)" class="remove" @click="fileAction('cancel', item.id)">取消</button></div></article></div><div v-else class="full-empty compact"><span><AppIcon name="folder" :size="34" /></span><h1>没有进行中的传输</h1><p>连接房间并选择接收者后即可发送文件。</p></div></section><aside><header class="section-title"><h2>传输历史</h2></header><div class="history-list"><article v-for="item in transferHistory" :key="item.id"><span :class="item.local?.status || item.status"><AppIcon :name="(item.local?.status || item.status) === 'completed' ? 'check' : 'alert'" :size="18" /></span><div><strong>{{ item.file_name }}</strong><small>{{ formatBytes(item.size) }} · {{ transferStatus(item) }}</small></div></article><div v-if="!transferHistory.length" class="small-empty">还没有历史记录</div></div></aside></div>
+        </section>
+
+        <section v-else-if="activePage === 'links'" class="page links-page">
+          <header class="page-header"><div><span class="page-icon"><AppIcon name="link" :size="24" /></span><div><h1>链接状态</h1><p>查看当前虚拟局域网内每位成员的路径、虚拟 IP 与连接端点。</p></div></div><span class="connection-chip" :class="selectedNetworkStatus"><i></i>{{ networkLabel }}</span></header>
+          <div v-if="!selectedRoom" class="full-empty compact"><span><AppIcon name="link" :size="36" /></span><h1>还没有可查看的链接</h1><p>创建或加入房间后，成员连接信息会显示在这里。</p></div>
+          <template v-else>
+            <div class="link-toolbar panel"><label>当前房间<select :value="selectedRoom.id" @change="chooseRoom(($event.target as HTMLSelectElement).value)"><option v-for="room in rooms" :key="room.id" :value="room.id">{{ room.name }}</option></select></label><div><span><small>本机虚拟 IP</small><strong>{{ selectedRoomConnected ? network?.virtual_ip || '正在分配' : '未连接' }}</strong></span><span><small>P2P 直连</small><strong>{{ network?.direct_peers || 0 }} 条</strong></span><span><small>中继状态</small><strong>{{ network?.relay_available ? '可用' : '未确认' }}</strong></span></div><button class="button primary" :class="{ danger: selectedRoomConnected || selectedRoomTransportOnly }" :disabled="busy" @click="toggleTunnel">{{ selectedRoomConnected || selectedRoomTransportOnly ? '断开链接' : '建立链接' }}</button></div>
+            <section class="link-members panel"><header><div><h2>{{ selectedRoom.name }} 的成员链接</h2><p>{{ selectedMembers.filter(member => member.user.online).length }}/{{ selectedMembers.length }} 人在线</p></div><button v-if="isOwner" class="button secondary" @click="showInvite = true"><AppIcon name="users" :size="16" /> 邀请好友</button></header><div class="link-member-grid"><article v-for="member in selectedMembers" :key="member.user.id"><div class="link-person"><b>{{ initials(member.user.display_name) }}</b><span><strong>{{ member.user.display_name }} <em v-if="member.user.id === snapshot?.me.id">本机</em></strong><small>@{{ member.user.username }} · {{ memberDeviceCount(member) }} 台设备</small></span></div><dl><div><dt>连接方式</dt><dd><i :class="memberPath(member).tone"></i>{{ memberPath(member).label }}</dd></div><div><dt>虚拟 IP</dt><dd>{{ memberPath(member).ip }}</dd></div><div><dt>连接端点</dt><dd>{{ memberEndpoint(member) }}</dd></div></dl></article></div></section>
+          </template>
         </section>
 
         <section v-else class="page settings-page">

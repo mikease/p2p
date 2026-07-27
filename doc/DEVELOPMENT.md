@@ -506,3 +506,12 @@ Wails 窗口通过强类型 Go Binding 调用 loopback-only 本地服务，并�
 - 完整发布目录为 `bin/release-1.0.3/virtual-lan-wails-windows-amd64`。安装包为 `bin/installer-1.0.3/Virtual-LAN-1.0.3-windows-amd64-setup.exe`，大小 `15,687,949` 字节，SHA-256 为 `8D9D9C01B8CAB73956DFBF94E7CE6D3E11C4EC88DA2B1B83AC4AF5B36556D031`；免安装包为 `bin/installer-1.0.3/Virtual-LAN-1.0.3-windows-amd64-portable.zip`，SHA-256 为 `E284F89E4D6BBE2FA6BA88AE2154F807A4F9CF33A534AEBA01532DBEAB408058`。
 - 验证：根模块与 Wails 模块 `go test ./...`、`go vet ./...` 全部通过；PowerShell 构建/安装/卸载脚本语法检查通过；Vue 类型检查、Vite 生产构建、Windows/amd64 完整载荷和 NSIS 一体化安装包构建成功；随包 `client.exe`、`desktop-service.exe`、`virtual-lan-network-service.exe` 启动冒烟退出码均为 0；随包 Wintun 架构和官方签名校验通过。
 - 剩余风险：没有自动执行需要 UAC 的真实安装、升级和卸载，以免覆盖当前用户环境；安装器自身尚未代码签名，Windows SmartScreen 可能显示未知发布者。下一步由用户在第一台电脑安装 1.0.3 并检查服务，再在第二台不同网络电脑安装，执行虚拟 IP Ping、直连/中继切换和长时间在线测试；出现问题时保留双方“设置与诊断”日志。
+
+### 2026-07-27：1.0.4 通信中心与链接状态页面
+
+- 首页删除“现在能不能和朋友一起玩？”问句，将“下午好，用户名”提升为唯一主标题；最近房间继续保持整行可点击，但移除冗余的“进入 →”。放大服务状态摘要，修复 8 位邀请码输入框的占位、字符间距和确认按钮宽度，按钮文字不会再竖排；浅色主题“进入房间”统一使用蓝色主操作色。
+- 主导航移除独立的“房间”和“文件”，将消息、文件传输与房间信息合并到“聊天”通信中心，并自动迁移旧版本保存在本地的 `room`/`files` 页面状态。聊天界面按 QQ 群式结构整理为左侧群聊列表、中间消息与输入区、右侧群成员；增加未读徽标、群头像、群成员状态、群邀请码复制、输入工具栏和文字发送按钮。
+- 新增主导航“链接”页面。用户可切换房间，查看本机虚拟 IP、P2P 直连数量、中继可用状态，以及每位成员的连接方式、虚拟 IP、设备数和直连端点或中继说明；建立/断开网络和邀请好友仍调用原有真实后端能力。
+- 桌面显示版本、Wails 产品版本、预览数据、NSIS 版本与构建脚本默认目录统一升级为 `1.0.4`。完整发布目录为 `bin/release-1.0.4/virtual-lan-wails-windows-amd64`；安装包 `bin/installer-1.0.4/Virtual-LAN-1.0.4-windows-amd64-setup.exe` 大小 `15,690,323` 字节，SHA-256 为 `30F7FB2AD1C68F1CB060B794CEA624261CC6D3A9195E251966E04FEECC17A5EE`；免安装包 `bin/installer-1.0.4/Virtual-LAN-1.0.4-windows-amd64-portable.zip` 大小 `14,227,509` 字节，SHA-256 为 `BD54C5404C7A10CFAB9FD3D311DC27A5B6061613C959F28FBAFEDC8DB735328F`。
+- 验证：Vue 类型检查与 Vite 生产构建通过；根模块和 Wails 模块 `go test ./...`、`go vet ./...` 全部通过；Windows/amd64 完整 Wails 构建和 NSIS 安装器构建成功；随包三个命令行组件帮助启动均正常退出；官方 amd64 Wintun 的 PE 架构和 Authenticode 签名校验通过。
+- 已知边界：当前 Codex 会话没有可用的浏览器实例，未能自动生成本轮页面截图；仍需在真实 Wails/WebView2 窗口检查 100%/125%/150% DPI、超长群名、中文输入法和窄窗口。安装器没有代码签名，真实安装、Wintun、跨网络 Ping、直连转中继、聊天、文件和语音仍需两台 Windows 电脑完成最终验收。
