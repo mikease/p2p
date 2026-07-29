@@ -58,19 +58,20 @@ type HeartbeatResponse struct {
 // ClientStatus is atomically written by the network core for the local desktop
 // process. It contains virtual-LAN routing data but no credentials.
 type ClientStatus struct {
-	RoomID          string            `json:"room_id"`
-	NodeID          string            `json:"node_id"`
-	VirtualIP       string            `json:"virtual_ip"`
-	Network         string            `json:"network"`
-	Peers           []Peer            `json:"peers"`
-	DirectPeers     []string          `json:"direct_peers"`
-	DirectEndpoints map[string]string `json:"direct_endpoints,omitempty"`
-	PeerPaths       map[string]string `json:"peer_paths,omitempty"`
-	RelayAvailable  bool              `json:"relay_available"`
-	UDPRelayReady   bool              `json:"udp_relay_ready"`
-	WSSRelayReady   bool              `json:"wss_relay_ready"`
-	NetworkPolicy   string            `json:"network_policy,omitempty"`
-	TunReady        bool              `json:"tun_ready"`
-	TunError        string            `json:"tun_error,omitempty"`
-	UpdatedAt       time.Time         `json:"updated_at"`
+	RoomID            string            `json:"room_id"`
+	NodeID            string            `json:"node_id"`
+	VirtualIP         string            `json:"virtual_ip"`
+	Network           string            `json:"network"`
+	Peers             []Peer            `json:"peers"`
+	DirectPeers       []string          `json:"direct_peers"`
+	DirectEndpoints   map[string]string `json:"direct_endpoints,omitempty"`
+	PeerPaths         map[string]string `json:"peer_paths,omitempty"`
+	RelayAvailable    bool              `json:"relay_available"`
+	UDPRelayReady     bool              `json:"udp_relay_ready"`
+	WSSRelayReady     bool              `json:"wss_relay_ready"`
+	NetworkPolicy     string            `json:"network_policy,omitempty"`
+	MinecraftLANReady bool              `json:"minecraft_lan_ready"`
+	TunReady          bool              `json:"tun_ready"`
+	TunError          string            `json:"tun_error,omitempty"`
+	UpdatedAt         time.Time         `json:"updated_at"`
 }

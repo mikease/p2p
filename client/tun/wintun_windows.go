@@ -23,6 +23,7 @@ const (
 	errorHandleEOF      = syscall.Errno(38)
 	errorBufferOverflow = syscall.Errno(111)
 	errorNoMoreItems    = syscall.Errno(259)
+	minecraftLANPrefix  = "224.0.2.60/32"
 )
 
 type Wintun struct {
@@ -207,6 +208,47 @@ func ConfigureIPv4(ctx context.Context, adapterName string, address netip.Addr, 
 		return fmt.Errorf("configure Wintun MTU: %w: %s", err, string(output))
 	}
 	return nil
+}
+
+// ConfigureMinecraftLANRoute directs Java Edition's LAN announcement group
+// into Wintun. The existing encrypted multicast fanout then delivers the
+// original IPv4/UDP packet to authorized peers, preserving the host's virtual
+// source address so Minecraft can connect to the advertised port directly.
+// The route is active-only and is explicitly removed when the app disconnects.
+func ConfigureMinecraftLANRoute(ctx context.Context, adapterName string) error {
+	adapterName = strings.TrimSpace(adapterName)
+	if adapterName == "" {
+		return errors.New("Wintun adapter name is required")
+	}
+	// Remove a stale active route left by an unclean process termination. Ignore
+	// its result because the route normally does not exist on first startup.
+	cleanup := exec.CommandContext(ctx, "netsh", minecraftRouteArgs("delete", adapterName)...)
+	_, _ = cleanup.CombinedOutput()
+	cmd := exec.CommandContext(ctx, "netsh", minecraftRouteArgs("add", adapterName)...)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("configure Minecraft LAN multicast route: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+func RemoveMinecraftLANRoute(ctx context.Context, adapterName string) error {
+	adapterName = strings.TrimSpace(adapterName)
+	if adapterName == "" {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, "netsh", minecraftRouteArgs("delete", adapterName)...)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("remove Minecraft LAN multicast route: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+func minecraftRouteArgs(action, adapterName string) []string {
+	args := []string{"interface", "ipv4", action, "route", "prefix=" + minecraftLANPrefix, "interface=" + adapterName}
+	if action == "add" {
+		args = append(args, "nexthop=0.0.0.0", "metric=1")
+	}
+	return append(args, "store=active")
 }
 
 func adapterHasIPv4(ctx context.Context, adapterName string, address netip.Addr) bool {

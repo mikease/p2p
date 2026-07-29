@@ -1,6 +1,6 @@
 param(
-    [string]$PayloadDirectory = "bin\release-1.1.1\virtual-lan-wails-windows-amd64",
-    [string]$OutputDirectory = "bin\installer-1.1.1"
+    [string]$PayloadDirectory = "bin\release-1.1.2\virtual-lan-wails-windows-amd64",
+    [string]$OutputDirectory = "bin\installer-1.1.2"
 )
 
 $ErrorActionPreference = "Stop"

@@ -79,21 +79,22 @@ type PublicConfig struct {
 }
 
 type NetworkState struct {
-	Status          string             `json:"status"`
-	RoomID          string             `json:"room_id,omitempty"`
-	RoomName        string             `json:"room_name,omitempty"`
-	VirtualIP       string             `json:"virtual_ip,omitempty"`
-	DirectPeers     int                `json:"direct_peers"`
-	DirectEndpoints map[string]string  `json:"direct_endpoints,omitempty"`
-	RelayAvailable  bool               `json:"relay_available"`
-	UDPRelayReady   bool               `json:"udp_relay_ready"`
-	WSSRelayReady   bool               `json:"wss_relay_ready"`
-	NetworkPolicy   string             `json:"network_policy,omitempty"`
-	Peers           []NetworkPeerState `json:"peers"`
-	StartedAt       time.Time          `json:"started_at,omitempty"`
-	LastError       string             `json:"last_error,omitempty"`
-	AccessMode      string             `json:"access_mode,omitempty"`
-	Logs            []string           `json:"logs"`
+	Status            string             `json:"status"`
+	RoomID            string             `json:"room_id,omitempty"`
+	RoomName          string             `json:"room_name,omitempty"`
+	VirtualIP         string             `json:"virtual_ip,omitempty"`
+	DirectPeers       int                `json:"direct_peers"`
+	DirectEndpoints   map[string]string  `json:"direct_endpoints,omitempty"`
+	RelayAvailable    bool               `json:"relay_available"`
+	UDPRelayReady     bool               `json:"udp_relay_ready"`
+	WSSRelayReady     bool               `json:"wss_relay_ready"`
+	NetworkPolicy     string             `json:"network_policy,omitempty"`
+	MinecraftLANReady bool               `json:"minecraft_lan_ready"`
+	Peers             []NetworkPeerState `json:"peers"`
+	StartedAt         time.Time          `json:"started_at,omitempty"`
+	LastError         string             `json:"last_error,omitempty"`
+	AccessMode        string             `json:"access_mode,omitempty"`
+	Logs              []string           `json:"logs"`
 }
 
 type NetworkPeerState struct {
@@ -1694,6 +1695,7 @@ func (d *Desktop) stateSnapshot() (Config, NetworkState) {
 				network.UDPRelayReady = status.UDPRelayReady
 				network.WSSRelayReady = status.WSSRelayReady
 				network.NetworkPolicy = status.NetworkPolicy
+				network.MinecraftLANReady = status.MinecraftLANReady
 				for _, peer := range status.Peers {
 					path := status.PeerPaths[peer.NodeID]
 					if path == "" {

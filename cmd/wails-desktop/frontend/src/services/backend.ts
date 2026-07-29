@@ -96,7 +96,7 @@ const previewState: BootstrapState = {
   },
   network: {
     status: 'connected', room_id: 'mesh-global', room_name: '全局虚拟网络', virtual_ip: '10.231.0.1',
-    direct_peers: 1, direct_endpoints: { 'node-1': '203.0.113.20:4567' }, relay_available: true, udp_relay_ready: true, wss_relay_ready: true, network_policy: 'social',
+    direct_peers: 1, direct_endpoints: { 'node-1': '203.0.113.20:4567' }, relay_available: true, udp_relay_ready: true, wss_relay_ready: true, minecraft_lan_ready: true, network_policy: 'social',
     peers: [
       { node_id: 'node-1', name: 'CloudStriker', virtual_ip: '10.231.0.2', path: 'p2p', online: true },
       { node_id: 'node-2', name: 'NeonShadow', virtual_ip: '10.231.0.3', path: 'udp_relay', online: true },
@@ -139,7 +139,7 @@ const previewBackend = {
       ready: previewStartupMode !== 'slow' || previewStatusChecks >= 30,
       error: previewStartupMode === 'error' ? '测试：本地联机核心启动失败' : undefined,
       close_behavior: 'background',
-      version: '1.1.1',
+      version: '1.1.2',
     }
   },
   bootstrap: async () => createPreviewState(),

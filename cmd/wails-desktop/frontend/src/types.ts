@@ -53,6 +53,7 @@ export interface NetworkState {
   relay_available: boolean
   udp_relay_ready: boolean
   wss_relay_ready: boolean
+  minecraft_lan_ready: boolean
   network_policy?: 'all' | 'social' | 'account'
   peers: NetworkPeer[]
   last_error?: string

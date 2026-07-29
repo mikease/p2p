@@ -1413,7 +1413,7 @@ textarea {
   margin-bottom: 14px;
 }
 .link-toolbar > label { display: grid; gap: 6px; color: var(--muted); font-size: 10px; }
-.link-toolbar > div { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.link-toolbar > div { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 .link-toolbar > div > span { display: flex; flex-direction: column; gap: 3px; padding: 4px 12px; border-left: 1px solid var(--line); }
 .link-toolbar small { color: var(--muted); font-size: 9px; }
 .link-toolbar strong { font-size: 12px; }
@@ -1445,7 +1445,7 @@ textarea {
 }
 @media (max-width: 860px) {
   .link-toolbar { grid-template-columns: minmax(0, 1fr); }
-  .link-toolbar > div { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .link-toolbar > div { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .link-toolbar > button { grid-column: auto; }
   .link-member-grid { grid-template-columns: minmax(0, 1fr); }
 }

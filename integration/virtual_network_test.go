@@ -22,6 +22,15 @@ type encryptedFrame struct {
 }
 
 func TestEncryptedBroadcastFanoutPath(t *testing.T) {
+	testEncryptedFanoutPath(t, ipv4Packet([4]byte{10, 231, 0, 1}, [4]byte{10, 231, 0, 255}))
+}
+
+func TestEncryptedMinecraftLANMulticastFanoutPath(t *testing.T) {
+	testEncryptedFanoutPath(t, minecraftLANAnnouncement([4]byte{10, 231, 0, 1}, 25565))
+}
+
+func testEncryptedFanoutPath(t *testing.T, want []byte) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	aliceKey, _ := ecdh.X25519().GenerateKey(rand.Reader)
@@ -59,7 +68,6 @@ func TestEncryptedBroadcastFanoutPath(t *testing.T) {
 		}
 	}()
 
-	want := ipv4Packet([4]byte{10, 231, 0, 1}, [4]byte{10, 231, 0, 255})
 	if err := aliceTUN.InjectOutbound(ctx, want); err != nil {
 		t.Fatal(err)
 	}
@@ -70,6 +78,23 @@ func TestEncryptedBroadcastFanoutPath(t *testing.T) {
 	if string(got) != string(want) {
 		t.Fatalf("virtual packet changed in transit: got=%x want=%x", got, want)
 	}
+}
+
+func minecraftLANAnnouncement(source [4]byte, gamePort uint16) []byte {
+	payload := []byte("[MOTD]VirtualLAN Test[/MOTD][AD]25565[/AD]")
+	packet := make([]byte, 20+8+len(payload))
+	packet[0] = 0x45
+	packet[2], packet[3] = byte(len(packet)>>8), byte(len(packet))
+	packet[8] = 1
+	packet[9] = 17
+	copy(packet[12:16], source[:])
+	copy(packet[16:20], []byte{224, 0, 2, 60})
+	packet[20], packet[21] = byte(gamePort>>8), byte(gamePort)
+	packet[22], packet[23] = 0x11, 0x5d // UDP destination port 4445.
+	udpLength := 8 + len(payload)
+	packet[24], packet[25] = byte(udpLength>>8), byte(udpLength)
+	copy(packet[28:], payload)
+	return packet
 }
 
 func publicKey(key *ecdh.PrivateKey) string {

@@ -67,6 +67,7 @@ type app struct {
 	tunAddress    netip.Addr
 	tunNetwork    netip.Prefix
 	tunError      string
+	minecraftLAN  bool
 	tunUpdates    chan struct{}
 	tunWG         sync.WaitGroup
 	announcedNet  string
@@ -310,12 +311,14 @@ func (a *app) heartbeat(ctx context.Context) error {
 		a.tunMu.RLock()
 		tunReady := a.wgEngine != nil
 		tunError := a.tunError
+		minecraftLANReady := a.minecraftLAN
 		a.tunMu.RUnlock()
 		status := protocol.ClientStatus{
 			RoomID: a.room, NodeID: a.nodeID, VirtualIP: result.VirtualIP, Network: result.Network,
 			Peers: append([]protocol.Peer(nil), validatedPeers...), DirectPeers: directPeers, DirectEndpoints: directEndpoints, PeerPaths: peerPaths,
 			RelayAvailable: udpRelayReady || wssRelayReady, UDPRelayReady: udpRelayReady, WSSRelayReady: wssRelayReady,
-			NetworkPolicy: result.Policy, TunReady: tunReady, TunError: tunError, UpdatedAt: time.Now().UTC(),
+			NetworkPolicy: result.Policy, MinecraftLANReady: minecraftLANReady,
+			TunReady: tunReady, TunError: tunError, UpdatedAt: time.Now().UTC(),
 		}
 		if err := writeClientStatus(a.statusFile, status); err != nil {
 			a.logger.Printf("write client status: %v", err)
@@ -1419,10 +1422,18 @@ func (a *app) startTun(ctx context.Context) error {
 		_ = packetDevice.Close()
 		return failed(fmt.Errorf("initialize WireGuard: %w", err))
 	}
+	minecraftLANReady := false
+	if err := virtualtun.ConfigureMinecraftLANRoute(ctx, adapterName); err != nil {
+		a.logger.Printf("Minecraft LAN discovery unavailable: %v", err)
+	} else {
+		minecraftLANReady = true
+		a.logger.Printf("Minecraft LAN discovery ready: multicast=224.0.2.60:4445 adapter=%s", adapterName)
+	}
 	a.tunMu.Lock()
 	a.wgEngine = engine
 	a.tunAddress = address
 	a.tunNetwork = network
+	a.minecraftLAN = minecraftLANReady
 	a.tunMu.Unlock()
 	a.logger.Printf("WireGuard ready: adapter=%s address=%s network=%s mtu=%d", adapterName, address, network, mtu)
 	return nil
@@ -1556,11 +1567,20 @@ func readRoomTicket(path string) (string, error) {
 func (a *app) closeTun() {
 	a.tunMu.Lock()
 	engine := a.wgEngine
+	minecraftLAN := a.minecraftLAN
 	a.wgEngine = nil
 	a.tunStarted = false
 	a.tunAddress = netip.Addr{}
 	a.tunNetwork = netip.Prefix{}
+	a.minecraftLAN = false
 	a.tunMu.Unlock()
+	if minecraftLAN {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if err := virtualtun.RemoveMinecraftLANRoute(ctx, a.tunName); err != nil && a.logger != nil {
+			a.logger.Printf("remove Minecraft LAN discovery route: %v", err)
+		}
+		cancel()
+	}
 	if engine != nil {
 		_ = engine.Close()
 	}

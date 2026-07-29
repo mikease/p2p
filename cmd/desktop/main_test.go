@@ -659,7 +659,8 @@ func TestNetworkSnapshotIncludesPeerVirtualIPAndPath(t *testing.T) {
 		RoomID: "room-ui", NodeID: "alice-node", VirtualIP: "10.231.0.2", Network: "10.231.0.0/16",
 		Peers:       []protocol.Peer{{NodeID: "bob-node", Name: "Bob", VirtualIP: "10.231.0.3"}, {NodeID: "carol-node", Name: "Carol", VirtualIP: "10.231.0.4"}},
 		DirectPeers: []string{"bob-node"}, PeerPaths: map[string]string{"bob-node": protocol.PeerPathP2P, "carol-node": protocol.PeerPathUDPRelay},
-		RelayAvailable: true, UDPRelayReady: true, NetworkPolicy: protocol.NetworkPolicySocial, UpdatedAt: time.Now(),
+		RelayAvailable: true, UDPRelayReady: true, NetworkPolicy: protocol.NetworkPolicySocial,
+		MinecraftLANReady: true, UpdatedAt: time.Now(),
 	}
 	encoded, _ := json.Marshal(status)
 	if err := os.WriteFile(statusPath, encoded, 0o600); err != nil {
@@ -670,7 +671,7 @@ func TestNetworkSnapshotIncludesPeerVirtualIPAndPath(t *testing.T) {
 	desktop.network = NetworkState{Status: "connected", RoomID: "room-ui", VirtualIP: "10.231.0.2", Logs: []string{}}
 	desktop.mu.Unlock()
 	_, network := desktop.stateSnapshot()
-	if !network.RelayAvailable || !network.UDPRelayReady || network.NetworkPolicy != protocol.NetworkPolicySocial || len(network.Peers) != 2 || network.Peers[0].NodeID != "bob-node" || network.Peers[0].Path != protocol.PeerPathP2P || network.Peers[0].VirtualIP != "10.231.0.3" || network.Peers[1].Path != protocol.PeerPathUDPRelay {
+	if !network.RelayAvailable || !network.UDPRelayReady || !network.MinecraftLANReady || network.NetworkPolicy != protocol.NetworkPolicySocial || len(network.Peers) != 2 || network.Peers[0].NodeID != "bob-node" || network.Peers[0].Path != protocol.PeerPathP2P || network.Peers[0].VirtualIP != "10.231.0.3" || network.Peers[1].Path != protocol.PeerPathUDPRelay {
 		t.Fatalf("unexpected network peer snapshot: %#v", network)
 	}
 }

@@ -234,6 +234,23 @@ func TestClassifyTUNPacketDiscardsNonIPv4WithoutClosingWireGuard(t *testing.T) {
 	}
 }
 
+func TestClassifyTUNPacketFansOutMinecraftLANAnnouncement(t *testing.T) {
+	table := routing.New()
+	if err := table.Update("10.231.0.1", "10.231.0.0/24", []protocol.Peer{{NodeID: "bob", VirtualIP: "10.231.0.2"}}); err != nil {
+		t.Fatal(err)
+	}
+	announcement := make([]byte, 20)
+	announcement[0] = 0x45
+	announcement[2], announcement[3] = 0, 20
+	copy(announcement[12:16], []byte{10, 231, 0, 1})
+	copy(announcement[16:20], []byte{224, 0, 2, 60})
+
+	targets, fanout, discard, err := classifyTUNPacket(table, announcement)
+	if err != nil || discard || !fanout || len(targets) != 1 || targets[0] != "bob" {
+		t.Fatalf("targets=%v fanout=%v discard=%v err=%v", targets, fanout, discard, err)
+	}
+}
+
 func TestDiscoverSTUNServersFallsBackWithoutWaitingForEveryTarget(t *testing.T) {
 	server := listenTestUDP(t)
 	go func() {

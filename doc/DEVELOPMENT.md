@@ -595,3 +595,13 @@ Wails 窗口通过强类型 Go Binding 调用 loopback-only 本地服务，并�
 - 完整发布目录为 `bin/release-1.1.1/virtual-lan-wails-windows-amd64`，只包含 `virtual-lan.exe`、`desktop-service.exe`、`client.exe`、`wintun.dll` 与 `START-HERE.txt`。安装包 `bin/installer-1.1.1/Virtual-LAN-1.1.1-windows-amd64-setup.exe` 大小 `13,002,093` 字节，SHA-256 为 `5FFC1FBA1125590DBC26642072F69555E331112D9F9611AC33EAF8EAA3AA9C05`；免安装包 `bin/installer-1.1.1/Virtual-LAN-1.1.1-windows-amd64-portable.zip` 大小 `11,468,811` 字节，SHA-256 为 `19E7D69DB6468E7B40CB73689F13C77BF5131929BFCE78415C9C63504E5641F1`。ZIP 五文件清单正确，`client.exe -h` 与 `desktop-service.exe -h` 正常退出，随包官方 amd64 Wintun 的 Authenticode 签名有效。
 - `bin` 已清理为 `release-1.1.1`、`installer-1.1.1` 和 `tools`；1.1.0 旧构建已移出项目目录并暂存到系统临时目录，项目发布目录不再混放旧程序和附件。
 - 真实使用边界：本机自动化不能替代两台不同运营商、不同 NAT 的 Windows 主机验证虚拟 IP Ping、游戏广播发现、P2P→UDP→WSS 实际切换和长时间网络漫游。安装器和主程序仍未代码签名；公开运营还需设备审批/管理界面、租约回收策略、监控告警和多中继扩容。服务器必须升级到 1.1.1，并保留数据卷；否则客户端无法获得授权设备目录和准确的离线稳定 IP。
+
+### 2026-07-29：1.1.2 Minecraft Java 局域网自动发现
+
+- Windows 联机核心在 Wintun 启动后增加仅当前系统会话有效的 `224.0.2.60/32` 主机路由，把 Minecraft Java 版 UDP 4445 局域网公告导入虚拟网卡。已有 IPv4 组播扇出会把完整公告端到端加密后发送给所有已授权设备，并保留房主的稳定虚拟 IP，因此好友在“多人游戏”列表选择房间后会连接公告中的游戏端口。
+- Minecraft 路由不修改默认网关，也不持久化到重启后。应用断开全局网络或真正退出时会先删除路由再关闭 Wintun；异常退出遗留的活动路由会在下次启动时先清理。路由配置失败不会中断聊天或普通虚拟 IP 联机，联机日志会记录具体失败原因，链接页会显示房间发现尚未启用。
+- 链接页新增“Minecraft 局域网”状态。1280×720 与 860×720、浅色和深色预览均能完整显示四项网络摘要，无横向溢出；页面控制台没有警告或错误。`START-HERE.txt` 和 Windows 生命周期文档加入 Java 版双机测试、防火墙排查与手工虚拟 IP 直连方法。
+- 自动化新增 Minecraft 组播路由参数、路由表扇出、TUN 分类和完整加密传输回归。根模块 `go test ./...`、`go vet ./...`、`go build ./cmd/...` 全部通过；Wails 模块 `go test ./...`、`go vet ./...` 通过；Vue TypeScript 检查、Vite 生产构建、兼容网页脚本语法检查及 Coordinator/STUN/Relay 的 Linux amd64 无 CGO 交叉编译通过。
+- 完整发布目录为 `bin/release-1.1.2/virtual-lan-wails-windows-amd64`，只包含 `virtual-lan.exe`、`desktop-service.exe`、`client.exe`、`wintun.dll` 与 `START-HERE.txt`。安装包 `bin/installer-1.1.2/Virtual-LAN-1.1.2-windows-amd64-setup.exe` 大小 `13,004,549` 字节，SHA-256 为 `6C0D2DB36C5C6198754E98F738A827F1B99905A9C2EA6946FBF905C49E036614`；免安装包 `bin/installer-1.1.2/Virtual-LAN-1.1.2-windows-amd64-portable.zip` 大小 `11,471,227` 字节，SHA-256 为 `8616F9DB6B84998B173FCA8E5EA46EB00D7ABBA0C23E8B5FF62B0DB8715D5D65`。ZIP 五文件清单正确，两个命令行侧车帮助启动正常，官方 amd64 Wintun 的 Authenticode 签名有效。
+- `bin` 已清理为 `release-1.1.2`、`installer-1.1.2` 和 `tools`；1.1.1 的旧发布目录与安装包已移出项目并暂存到系统临时目录，不再与本次测试版本混放。
+- 本版本针对 Minecraft Java 版；基岩版使用不同的局域网发现协议，尚未接入。自动化可以证明组播包进入加密虚拟网络并完整到达远端 TUN，但不能代替两台真实 Windows 主机上的 Minecraft 房间列表测试。Windows 防火墙仍可能阻止 Java/Minecraft 接收 VirtualLAN 网络的数据，主程序和安装器也尚未代码签名。
