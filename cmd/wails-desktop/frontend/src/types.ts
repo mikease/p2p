@@ -39,7 +39,8 @@ export interface NetworkPeer {
   node_id: string
   name: string
   virtual_ip: string
-  path: 'direct' | 'relay' | 'no_path'
+  path: 'p2p' | 'udp_relay' | 'wss_relay' | 'offline'
+  online: boolean
 }
 
 export interface NetworkState {
@@ -50,6 +51,9 @@ export interface NetworkState {
   direct_peers: number
   direct_endpoints?: Record<string, string>
   relay_available: boolean
+  udp_relay_ready: boolean
+  wss_relay_ready: boolean
+  network_policy?: 'all' | 'social' | 'account'
   peers: NetworkPeer[]
   last_error?: string
   logs: string[]

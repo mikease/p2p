@@ -797,20 +797,26 @@ func (d *Desktop) fileTransportPath(transfer social.FileTransferView, status pro
 	peerOnline := false
 	for _, peer := range status.Peers {
 		if peer.NodeID == peerNodeID {
-			peerOnline = true
+			peerOnline = !peer.UpdatedAt.IsZero() || status.PeerPaths[peerNodeID] != protocol.PeerPathOffline
 			break
 		}
 	}
 	if !peerOnline {
 		return "offline"
 	}
+	if path := status.PeerPaths[peerNodeID]; path != "" {
+		return path
+	}
 	for _, nodeID := range status.DirectPeers {
 		if nodeID == peerNodeID {
-			return "direct"
+			return protocol.PeerPathP2P
 		}
 	}
-	if status.RelayAvailable {
-		return "relay"
+	if status.UDPRelayReady {
+		return protocol.PeerPathUDPRelay
+	}
+	if status.WSSRelayReady || status.RelayAvailable {
+		return protocol.PeerPathWSSRelay
 	}
 	return "unavailable"
 }

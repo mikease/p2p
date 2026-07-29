@@ -84,3 +84,18 @@ func (m *Manager) RemoveExcept(live map[string]bool) []string {
 	sort.Strings(removed)
 	return removed
 }
+
+// Clear forgets every direct path after the local interface or NAT mapping
+// changes. The caller can immediately restart encrypted hole punching using
+// the refreshed candidate set.
+func (m *Manager) Clear() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	removed := make([]string, 0, len(m.paths))
+	for peer := range m.paths {
+		removed = append(removed, peer)
+	}
+	m.paths = make(map[string]Path)
+	sort.Strings(removed)
+	return removed
+}

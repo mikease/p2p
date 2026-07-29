@@ -139,8 +139,8 @@ func TestPublicFileTransferReportsDirectRelayAndETA(t *testing.T) {
 	desktop.mu.Unlock()
 	status := protocol.ClientStatus{
 		RoomID: protocol.GlobalNetworkID, NodeID: "node-alice", VirtualIP: "10.231.0.2", Network: "10.231.0.0/16",
-		Peers: []protocol.Peer{{NodeID: "node-bob", VirtualIP: "10.231.0.3"}}, DirectPeers: []string{"node-bob"},
-		RelayAvailable: true, UpdatedAt: time.Now().UTC(),
+		Peers: []protocol.Peer{{NodeID: "node-bob", VirtualIP: "10.231.0.3", UpdatedAt: time.Now().UTC()}}, DirectPeers: []string{"node-bob"},
+		PeerPaths: map[string]string{"node-bob": protocol.PeerPathP2P}, RelayAvailable: true, UDPRelayReady: true, UpdatedAt: time.Now().UTC(),
 	}
 	writeStatus := func() {
 		encoded, _ := json.Marshal(status)
@@ -157,13 +157,14 @@ func TestPublicFileTransferReportsDirectRelayAndETA(t *testing.T) {
 	desktop.fileJobs[transfer.ID] = &fileJob{Direction: "outgoing", Status: "accepted", CompletedBytes: 400, BytesPerSecond: 100}
 	desktop.fileMu.Unlock()
 	public := desktop.publicFileTransfer(transfer)
-	if public.TransportPath != "direct" || public.Local == nil || public.Local.ETASeconds != 6 {
+	if public.TransportPath != protocol.PeerPathP2P || public.Local == nil || public.Local.ETASeconds != 6 {
 		t.Fatalf("direct public transfer=%#v", public)
 	}
 	status.DirectPeers = nil
+	status.PeerPaths["node-bob"] = protocol.PeerPathUDPRelay
 	status.UpdatedAt = time.Now().UTC()
 	writeStatus()
-	if public = desktop.publicFileTransfer(transfer); public.TransportPath != "relay" {
+	if public = desktop.publicFileTransfer(transfer); public.TransportPath != protocol.PeerPathUDPRelay {
 		t.Fatalf("relay transport path=%q", public.TransportPath)
 	}
 }

@@ -25,6 +25,7 @@ services:
       - -ticket-ttl=${VIRTUAL_LAN_TICKET_TTL:-10m}
       - -social-state=/data/coordinator-social.json
       - -lease-state=/data/coordinator-leases.json
+      - -network-policy=${VIRTUAL_LAN_NETWORK_POLICY:-social}
       - -audit-log=/data/coordinator-audit.jsonl
       - -introspection-rate=${VIRTUAL_LAN_INTROSPECTION_RATE:-200}
       - -introspection-burst=${VIRTUAL_LAN_INTROSPECTION_BURST:-400}

@@ -46,6 +46,10 @@ type app struct {
 	relay         *net.UDPAddr
 	relayWSURL    string
 	candidates    []protocol.Candidate
+	candidatesMu  sync.RWMutex
+	stunServers   string
+	stunMu        sync.Mutex
+	stunWaiters   map[[12]byte]stunWaiter
 	paths         *pathmanager.Manager
 	http          *http.Client
 	logger        *log.Logger
@@ -79,6 +83,12 @@ type app struct {
 	relayWS      *websocket.Conn
 	relayWSAck   time.Time
 	relayWSWrite sync.Mutex
+}
+
+type stunWaiter struct {
+	expected *net.UDPAddr
+	server   string
+	response chan stunDiscovery
 }
 
 func main() {
@@ -155,7 +165,7 @@ func main() {
 	a := &app{
 		room: *room, nodeID: *nodeID, name: *name, token: *token,
 		coordURL: strings.TrimRight(*coordinator, "/"), conn: conn, relay: relayAddr, relayWSURL: relayWSURL,
-		candidates: localCandidates, paths: pathmanager.New(15 * time.Second),
+		candidates: localCandidates, stunServers: *stunServers, stunWaiters: make(map[[12]byte]stunWaiter), paths: pathmanager.New(15 * time.Second),
 		http: &http.Client{Timeout: 5 * time.Second}, logger: logger, disableDirect: *disableDirect,
 		publicKey: identity.PublicKey(), identity: identity, crypto: cryptoManager,
 		routes: routing.New(), tunEnabled: *tunEnabled, tunName: *tunName, tunDLL: *tunDLL,
@@ -182,6 +192,7 @@ func main() {
 		defer timeoutCancel()
 	}
 	go a.readLoop(ctx)
+	go a.candidateRefreshLoop(ctx)
 	go a.controlLoop(ctx)
 	go a.relayRegistrationLoop(ctx)
 	go a.relayWebSocketLoop(ctx)
@@ -229,9 +240,12 @@ func (a *app) controlLoop(ctx context.Context) {
 }
 
 func (a *app) heartbeat(ctx context.Context) error {
+	a.candidatesMu.RLock()
+	currentCandidates := append([]protocol.Candidate(nil), a.candidates...)
+	a.candidatesMu.RUnlock()
 	body, err := json.Marshal(protocol.HeartbeatRequest{
 		Room: a.room, NodeID: a.nodeID, Name: a.name,
-		PublicKey: a.publicKey, Candidates: a.candidates,
+		PublicKey: a.publicKey, Candidates: currentCandidates,
 	})
 	if err != nil {
 		return err
@@ -257,7 +271,8 @@ func (a *app) heartbeat(ctx context.Context) error {
 		return err
 	}
 	next := make(map[string]protocol.Peer, len(result.Peers))
-	live := make(map[string]bool, len(result.Peers))
+	authorized := make(map[string]bool, len(result.Peers))
+	online := make(map[string]bool, len(result.Peers))
 	validatedPeers := make([]protocol.Peer, 0, len(result.Peers))
 	for _, peer := range result.Peers {
 		if err := a.crypto.UpdatePeer(peer.NodeID, peer.PublicKey); err != nil {
@@ -265,7 +280,10 @@ func (a *app) heartbeat(ctx context.Context) error {
 			continue
 		}
 		next[peer.NodeID] = peer
-		live[peer.NodeID] = true
+		authorized[peer.NodeID] = true
+		if !peer.UpdatedAt.IsZero() {
+			online[peer.NodeID] = true
+		}
 		validatedPeers = append(validatedPeers, peer)
 	}
 	if err := a.routes.Update(result.VirtualIP, result.Network, validatedPeers); err != nil {
@@ -277,11 +295,16 @@ func (a *app) heartbeat(ctx context.Context) error {
 	if a.statusFile != "" {
 		directPeers := make([]string, 0, len(validatedPeers))
 		directEndpoints := make(map[string]string)
+		peerPaths := make(map[string]string, len(validatedPeers))
+		udpRelayReady, wssRelayReady := a.relayTransports()
 		for _, peer := range validatedPeers {
-			if endpoint, direct := a.paths.Direct(peer.NodeID); direct {
+			endpoint, direct := a.paths.Direct(peer.NodeID)
+			path := peerTransportPath(peer, direct, udpRelayReady, wssRelayReady)
+			if direct && path == protocol.PeerPathP2P {
 				directPeers = append(directPeers, peer.NodeID)
 				directEndpoints[peer.NodeID] = endpoint.String()
 			}
+			peerPaths[peer.NodeID] = path
 		}
 		sort.Strings(directPeers)
 		a.tunMu.RLock()
@@ -290,15 +313,16 @@ func (a *app) heartbeat(ctx context.Context) error {
 		a.tunMu.RUnlock()
 		status := protocol.ClientStatus{
 			RoomID: a.room, NodeID: a.nodeID, VirtualIP: result.VirtualIP, Network: result.Network,
-			Peers: append([]protocol.Peer(nil), validatedPeers...), DirectPeers: directPeers, DirectEndpoints: directEndpoints,
-			RelayAvailable: a.relayAvailable(), TunReady: tunReady, TunError: tunError, UpdatedAt: time.Now().UTC(),
+			Peers: append([]protocol.Peer(nil), validatedPeers...), DirectPeers: directPeers, DirectEndpoints: directEndpoints, PeerPaths: peerPaths,
+			RelayAvailable: udpRelayReady || wssRelayReady, UDPRelayReady: udpRelayReady, WSSRelayReady: wssRelayReady,
+			NetworkPolicy: result.Policy, TunReady: tunReady, TunError: tunError, UpdatedAt: time.Now().UTC(),
 		}
 		if err := writeClientStatus(a.statusFile, status); err != nil {
 			a.logger.Printf("write client status: %v", err)
 		}
 	}
-	a.crypto.RemoveExcept(live)
-	for _, peerID := range a.paths.RemoveExcept(live) {
+	a.crypto.RemoveExcept(authorized)
+	for _, peerID := range a.paths.RemoveExcept(online) {
 		a.logger.Printf("direct path removed: peer=%s reason=peer_offline", peerID)
 	}
 	if localIP, network, ok := a.routes.Local(); ok {
@@ -312,9 +336,27 @@ func (a *app) heartbeat(ctx context.Context) error {
 		a.requestTunSync()
 	}
 	for _, peer := range next {
-		a.punch(peer)
+		if !peer.UpdatedAt.IsZero() {
+			a.punch(peer)
+		}
 	}
 	return nil
+}
+
+func peerTransportPath(peer protocol.Peer, direct, udpRelayReady, wssRelayReady bool) string {
+	if peer.UpdatedAt.IsZero() {
+		return protocol.PeerPathOffline
+	}
+	if direct {
+		return protocol.PeerPathP2P
+	}
+	if udpRelayReady {
+		return protocol.PeerPathUDPRelay
+	}
+	if wssRelayReady {
+		return protocol.PeerPathWSSRelay
+	}
+	return protocol.PeerPathOffline
 }
 
 // requestTunSync deliberately never waits for Wintun. Windows can take many
@@ -471,6 +513,9 @@ func (a *app) readLoop(ctx context.Context) {
 				continue
 			}
 			a.logger.Printf("UDP read: %v", err)
+			continue
+		}
+		if a.dispatchSTUNResponse(buf[:n], remote) {
 			continue
 		}
 		p, err := packet.Decode(buf[:n])
@@ -715,11 +760,17 @@ func (a *app) observeRelayAck(transport string) {
 }
 
 func (a *app) relayAvailable() bool {
+	udp, wss := a.relayTransports()
+	return udp || wss
+}
+
+func (a *app) relayTransports() (udp, wss bool) {
 	a.relayMu.RLock()
 	udpAck, webSocketAck := a.relayLastAck, a.relayWSAck
 	a.relayMu.RUnlock()
-	return (a.relay != nil && !udpAck.IsZero() && time.Since(udpAck) <= 12*time.Second) ||
-		(a.relayWSURL != "" && !webSocketAck.IsZero() && time.Since(webSocketAck) <= 12*time.Second)
+	now := time.Now()
+	return a.relay != nil && !udpAck.IsZero() && now.Sub(udpAck) <= 12*time.Second,
+		a.relayWSURL != "" && !webSocketAck.IsZero() && now.Sub(webSocketAck) <= 12*time.Second
 }
 
 func (a *app) sendToPeer(peerID string, payload []byte) {
@@ -761,7 +812,7 @@ func (a *app) sendTransportPacket(peerID, packetType string, payload []byte) err
 		_, err = a.conn.WriteToUDP(outer, a.relay)
 		return err
 	}
-	if a.relayWSURL != "" {
+	if a.wssRelayAvailable() {
 		outer, err := packet.Encode(packet.Packet{
 			Type: packet.TypeRelayData, Room: a.room, Source: a.nodeID, Target: peerID, Payload: inner,
 		})
@@ -775,7 +826,7 @@ func (a *app) sendTransportPacket(peerID, packetType string, payload []byte) err
 			return a.writeRelayWebSocket(conn, outer)
 		}
 	}
-	if a.relay != nil || a.relayWSURL != "" {
+	if a.relay != nil {
 		outer, err := packet.Encode(packet.Packet{
 			Type: packet.TypeRelayData, Room: a.room, Source: a.nodeID, Target: peerID, Payload: inner,
 		})
@@ -786,17 +837,17 @@ func (a *app) sendTransportPacket(peerID, packetType string, payload []byte) err
 		return err
 	}
 	a.logger.Printf("no validated path to peer=%s", peerID)
-	return nil
+	return errors.New("no validated transport path")
 }
 
 func (a *app) udpRelayAvailable() bool {
-	if a.relay == nil {
-		return false
-	}
-	a.relayMu.RLock()
-	lastAck := a.relayLastAck
-	a.relayMu.RUnlock()
-	return !lastAck.IsZero() && time.Since(lastAck) <= 12*time.Second
+	udp, _ := a.relayTransports()
+	return udp
+}
+
+func (a *app) wssRelayAvailable() bool {
+	_, wss := a.relayTransports()
+	return wss
 }
 
 func (a *app) broadcast(payload []byte) {
@@ -842,6 +893,214 @@ func (a *app) automaticMessageLoop(ctx context.Context, message string, interval
 type stunDiscovery struct {
 	Server string
 	Addr   *net.UDPAddr
+}
+
+func (a *app) candidateRefreshLoop(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	lastSTUNRefresh := time.Now()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		port := a.conn.LocalAddr().(*net.UDPAddr).Port
+		hostCandidates, err := candidates.Local(port)
+		if err != nil {
+			a.logger.Printf("refresh local candidates: %v", err)
+			continue
+		}
+		current := a.currentCandidates()
+		hostChanged := !sameCandidateSet(hostCandidates, candidatesOfType(current, "host"))
+		if a.stunServers == "" {
+			if hostChanged {
+				a.replaceCandidates(hostCandidates, "local interface changed")
+			}
+			continue
+		}
+		if !hostChanged && time.Since(lastSTUNRefresh) < 45*time.Second {
+			continue
+		}
+		discovered, discoverErr := a.discoverSTUNServersAsync(ctx, a.stunServers, 1500*time.Millisecond)
+		if discoverErr != nil {
+			if hostChanged {
+				// Old server-reflexive addresses belong to the previous interface
+				// and must not remain advertised after a network switch.
+				a.replaceCandidates(hostCandidates, "local interface changed; STUN refresh pending")
+			}
+			a.logger.Printf("refresh STUN candidates: %v", discoverErr)
+			continue
+		}
+		lastSTUNRefresh = time.Now()
+		next := append([]protocol.Candidate(nil), hostCandidates...)
+		for _, result := range discovered {
+			next = appendUniqueCandidate(next, protocol.Candidate{Type: "srflx", Addr: result.Addr.String()})
+		}
+		a.replaceCandidates(next, "interface or NAT mapping changed")
+	}
+}
+
+func (a *app) currentCandidates() []protocol.Candidate {
+	a.candidatesMu.RLock()
+	defer a.candidatesMu.RUnlock()
+	return append([]protocol.Candidate(nil), a.candidates...)
+}
+
+func (a *app) replaceCandidates(next []protocol.Candidate, reason string) {
+	if sameCandidateSet(a.currentCandidates(), next) {
+		return
+	}
+	a.candidatesMu.Lock()
+	a.candidates = append([]protocol.Candidate(nil), next...)
+	a.candidatesMu.Unlock()
+	removed := a.paths.Clear()
+	a.logger.Printf("network candidates changed: reason=%s candidates=%v reset_paths=%d", reason, next, len(removed))
+	a.peersMu.RLock()
+	peers := make([]protocol.Peer, 0, len(a.peers))
+	for _, peer := range a.peers {
+		if !peer.UpdatedAt.IsZero() {
+			peers = append(peers, peer)
+		}
+	}
+	a.peersMu.RUnlock()
+	for _, peer := range peers {
+		a.punch(peer)
+	}
+}
+
+func candidatesOfType(values []protocol.Candidate, candidateType string) []protocol.Candidate {
+	result := make([]protocol.Candidate, 0, len(values))
+	for _, candidate := range values {
+		if candidate.Type == candidateType {
+			result = append(result, candidate)
+		}
+	}
+	return result
+}
+
+func sameCandidateSet(first, second []protocol.Candidate) bool {
+	if len(first) != len(second) {
+		return false
+	}
+	seen := make(map[string]int, len(first))
+	for _, candidate := range first {
+		seen[candidate.Type+"\x00"+candidate.Addr]++
+	}
+	for _, candidate := range second {
+		key := candidate.Type + "\x00" + candidate.Addr
+		if seen[key] == 0 {
+			return false
+		}
+		seen[key]--
+	}
+	return true
+}
+
+func (a *app) discoverSTUNServersAsync(ctx context.Context, value string, timeout time.Duration) ([]stunDiscovery, error) {
+	servers := parseSTUNServers(value)
+	if len(servers) == 0 {
+		return nil, errors.New("no STUN server configured")
+	}
+	var failures []string
+	for _, server := range servers {
+		results, err := a.discoverSTUNServerAsync(ctx, server, timeout)
+		if err == nil && len(results) > 0 {
+			return results, nil
+		}
+		failures = append(failures, fmt.Sprintf("%s: %v", server, err))
+	}
+	return nil, fmt.Errorf("all STUN servers failed (%s)", strings.Join(failures, "; "))
+}
+
+func (a *app) discoverSTUNServerAsync(ctx context.Context, server string, timeout time.Duration) ([]stunDiscovery, error) {
+	if timeout <= 0 {
+		timeout = 1500 * time.Millisecond
+	}
+	resolveContext, cancelResolve := context.WithTimeout(ctx, timeout)
+	targets, err := resolveSTUNTargets(resolveContext, server)
+	cancelResolve()
+	if err != nil {
+		return nil, err
+	}
+	responses := make(chan stunDiscovery, len(targets))
+	transactions := make([][12]byte, 0, len(targets))
+	for _, target := range targets {
+		request, transaction, requestErr := stun.NewBindingRequest()
+		if requestErr != nil {
+			return nil, requestErr
+		}
+		targetCopy := *target
+		a.stunMu.Lock()
+		a.stunWaiters[transaction] = stunWaiter{expected: &targetCopy, server: server, response: responses}
+		a.stunMu.Unlock()
+		transactions = append(transactions, transaction)
+		if _, sendErr := a.conn.WriteToUDP(request, target); sendErr != nil {
+			a.stunMu.Lock()
+			delete(a.stunWaiters, transaction)
+			a.stunMu.Unlock()
+		}
+	}
+	defer func() {
+		a.stunMu.Lock()
+		for _, transaction := range transactions {
+			delete(a.stunWaiters, transaction)
+		}
+		a.stunMu.Unlock()
+	}()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	var grace *time.Timer
+	var graceChannel <-chan time.Time
+	seen := make(map[string]bool)
+	results := make([]stunDiscovery, 0, len(targets))
+	for len(results) < len(targets) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-deadline.C:
+			if len(results) == 0 {
+				return nil, errors.New("STUN refresh timed out")
+			}
+			return results, nil
+		case <-graceChannel:
+			return results, nil
+		case result := <-responses:
+			if !seen[result.Addr.String()] {
+				seen[result.Addr.String()] = true
+				results = append(results, result)
+			}
+			if grace == nil {
+				grace = time.NewTimer(250 * time.Millisecond)
+				defer grace.Stop()
+				graceChannel = grace.C
+			}
+		}
+	}
+	return results, nil
+}
+
+func (a *app) dispatchSTUNResponse(datagram []byte, remote *net.UDPAddr) bool {
+	transaction, recognizable := stun.BindingResponseTransaction(datagram)
+	if !recognizable {
+		return false
+	}
+	a.stunMu.Lock()
+	waiter, waiting := a.stunWaiters[transaction]
+	if waiting && sameUDPAddr(remote, waiter.expected) {
+		mapped, err := stun.ParseBindingResponse(datagram, transaction)
+		if err == nil {
+			delete(a.stunWaiters, transaction)
+			a.stunMu.Unlock()
+			select {
+			case waiter.response <- stunDiscovery{Server: waiter.server, Addr: net.UDPAddrFromAddrPort(mapped)}:
+			default:
+			}
+			return true
+		}
+	}
+	a.stunMu.Unlock()
+	return true
 }
 
 func discoverSTUNServers(conn *net.UDPConn, value string, timeout time.Duration) ([]stunDiscovery, error) {

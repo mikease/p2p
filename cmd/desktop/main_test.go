@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -302,6 +303,58 @@ func TestDesktopSetupCreateRoomAndBootstrap(t *testing.T) {
 	}
 	if !bootstrap.SetupRequired {
 		t.Fatalf("revoked desktop session did not return to setup: %#v", bootstrap)
+	}
+}
+
+func TestBootstrapKeepsGlobalNetworkRunningWithoutRooms(t *testing.T) {
+	store, err := social.NewStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := bytes.Repeat([]byte{91}, 32)
+	session, err := store.Register(social.RegisterRequest{
+		Username: "global_only", DisplayName: "Global Only",
+		DeviceID: "device-global-only", DevicePublicKey: base64.RawStdEncoding.EncodeToString(key),
+		Credential: base64.RawURLEncoding.EncodeToString(key), Password: "global-network-password",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteMux := http.NewServeMux()
+	(&social.API{Store: store, Events: social.NewEventHub()}).Register(remoteMux)
+	remote := httptest.NewServer(remoteMux)
+	defer remote.Close()
+
+	desktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	desktop.config.CoordinatorURL = remote.URL
+	desktop.config.SessionToken = session.Token
+	desktop.config.UserID = session.User.ID
+	desktop.network = NetworkState{
+		Status: "connected", RoomID: protocol.GlobalNetworkID, RoomName: "全局虚拟网络",
+		VirtualIP: "10.231.0.24",
+	}
+
+	response := httptest.NewRecorder()
+	desktop.bootstrap(response, httptest.NewRequest(http.MethodGet, "/api/bootstrap", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("bootstrap status=%d body=%s", response.Code, response.Body.String())
+	}
+	var bootstrap bootstrapResponse
+	if err := json.NewDecoder(response.Body).Decode(&bootstrap); err != nil {
+		t.Fatal(err)
+	}
+	if bootstrap.SetupRequired || bootstrap.Snapshot == nil || len(bootstrap.Snapshot.Rooms) != 0 {
+		t.Fatalf("unexpected zero-room bootstrap: %#v", bootstrap)
+	}
+	if bootstrap.Network.Status != "connected" || bootstrap.Network.RoomID != protocol.GlobalNetworkID || bootstrap.Network.VirtualIP != "10.231.0.24" {
+		t.Fatalf("global network was stopped by zero-room bootstrap: %#v", bootstrap.Network)
+	}
+	_, network := desktop.stateSnapshot()
+	if network.Status != "connected" || network.RoomID != protocol.GlobalNetworkID {
+		t.Fatalf("desktop global network state changed: %#v", network)
 	}
 }
 
@@ -605,7 +658,8 @@ func TestNetworkSnapshotIncludesPeerVirtualIPAndPath(t *testing.T) {
 	status := protocol.ClientStatus{
 		RoomID: "room-ui", NodeID: "alice-node", VirtualIP: "10.231.0.2", Network: "10.231.0.0/16",
 		Peers:       []protocol.Peer{{NodeID: "bob-node", Name: "Bob", VirtualIP: "10.231.0.3"}, {NodeID: "carol-node", Name: "Carol", VirtualIP: "10.231.0.4"}},
-		DirectPeers: []string{"bob-node"}, RelayAvailable: true, UpdatedAt: time.Now(),
+		DirectPeers: []string{"bob-node"}, PeerPaths: map[string]string{"bob-node": protocol.PeerPathP2P, "carol-node": protocol.PeerPathUDPRelay},
+		RelayAvailable: true, UDPRelayReady: true, NetworkPolicy: protocol.NetworkPolicySocial, UpdatedAt: time.Now(),
 	}
 	encoded, _ := json.Marshal(status)
 	if err := os.WriteFile(statusPath, encoded, 0o600); err != nil {
@@ -616,7 +670,7 @@ func TestNetworkSnapshotIncludesPeerVirtualIPAndPath(t *testing.T) {
 	desktop.network = NetworkState{Status: "connected", RoomID: "room-ui", VirtualIP: "10.231.0.2", Logs: []string{}}
 	desktop.mu.Unlock()
 	_, network := desktop.stateSnapshot()
-	if !network.RelayAvailable || len(network.Peers) != 2 || network.Peers[0].NodeID != "bob-node" || network.Peers[0].Path != "direct" || network.Peers[0].VirtualIP != "10.231.0.3" || network.Peers[1].Path != "relay" {
+	if !network.RelayAvailable || !network.UDPRelayReady || network.NetworkPolicy != protocol.NetworkPolicySocial || len(network.Peers) != 2 || network.Peers[0].NodeID != "bob-node" || network.Peers[0].Path != protocol.PeerPathP2P || network.Peers[0].VirtualIP != "10.231.0.3" || network.Peers[1].Path != protocol.PeerPathUDPRelay {
 		t.Fatalf("unexpected network peer snapshot: %#v", network)
 	}
 }

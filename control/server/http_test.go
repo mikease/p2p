@@ -158,6 +158,69 @@ func TestGlobalNetworkHeartbeatsConnectAccountsWithoutSharedRoom(t *testing.T) {
 	}
 }
 
+func TestGlobalNetworkSocialPolicyFiltersAndKeepsAuthorizedOfflineDevices(t *testing.T) {
+	socialStore, _ := social.NewStore("")
+	alice := registerServerTestUser(t, socialStore, "policy_alice", "device-policy-alice", 31)
+	bob := registerServerTestUser(t, socialStore, "policy_bob", "device-policy-bob", 32)
+	charlie := registerServerTestUser(t, socialStore, "policy_charlie", "device-policy-charlie", 33)
+	aliceID, _ := socialStore.Authenticate(alice.Token)
+	bobID, _ := socialStore.Authenticate(bob.Token)
+	charlieID, _ := socialStore.Authenticate(charlie.Token)
+	friendRequest, _ := socialStore.RequestFriend(aliceID, "policy_bob")
+	if err := socialStore.AcceptFriend(bobID, friendRequest.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	type identity struct {
+		nodeID, key, credential string
+		userID                  string
+	}
+	identities := []identity{
+		{nodeID: "device-policy-alice", key: base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{31}, 32)), credential: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{31}, 32)), userID: aliceID},
+		{nodeID: "device-policy-bob", key: base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{32}, 32)), credential: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{32}, 32)), userID: bobID},
+		{nodeID: "device-policy-charlie", key: base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{33}, 32)), credential: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{33}, 32)), userID: charlieID},
+	}
+	manager, _ := ticket.New(strings.Repeat("p", 32), 10*time.Minute)
+	tickets := make(map[string]string)
+	for _, item := range identities {
+		grant, err := socialStore.GlobalNetworkDeviceAccessWithIdentity(item.userID, item.nodeID, item.key, item.credential)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signed, _ := manager.IssueAuthorized(protocol.GlobalNetworkID, item.nodeID, item.userID, grant.AccessVersion, grant.AccountVersion)
+		tickets[item.nodeID] = signed.Token
+	}
+	now := time.Now().UTC()
+	networkStore := NewStore(time.Minute)
+	networkStore.now = func() time.Time { return now }
+	handler := (&HTTP{Store: networkStore, Social: &social.API{Store: socialStore}, Tickets: manager, NetworkPolicy: protocol.NetworkPolicySocial}).Handler()
+	heartbeat := func(item identity) protocol.HeartbeatResponse {
+		body, _ := json.Marshal(protocol.HeartbeatRequest{Room: protocol.GlobalNetworkID, NodeID: item.nodeID, Name: item.nodeID, PublicKey: item.key})
+		request := httptest.NewRequest(http.MethodPost, "/v1/heartbeat", bytes.NewReader(body))
+		request.Header.Set("Authorization", "Bearer "+tickets[item.nodeID])
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("heartbeat %s status=%d body=%s", item.nodeID, recorder.Code, recorder.Body.String())
+		}
+		var result protocol.HeartbeatResponse
+		_ = json.NewDecoder(recorder.Body).Decode(&result)
+		return result
+	}
+	heartbeat(identities[1])
+	heartbeat(identities[2])
+	result := heartbeat(identities[0])
+	if result.Policy != protocol.NetworkPolicySocial || len(result.Peers) != 1 || result.Peers[0].NodeID != identities[1].nodeID || result.Peers[0].UpdatedAt.IsZero() {
+		t.Fatalf("online social policy snapshot=%#v", result)
+	}
+	bobVirtualIP := result.Peers[0].VirtualIP
+	now = now.Add(2 * time.Minute)
+	result = heartbeat(identities[0])
+	if len(result.Peers) != 1 || result.Peers[0].NodeID != identities[1].nodeID || !result.Peers[0].UpdatedAt.IsZero() || result.Peers[0].VirtualIP != bobVirtualIP {
+		t.Fatalf("offline authorized snapshot=%#v", result)
+	}
+}
+
 func TestAdminRevocationInvalidatesSessionsAndRoomTickets(t *testing.T) {
 	socialStore, _ := social.NewStore("")
 	session := registerServerTestUser(t, socialStore, "bob_admin", "device-bob-admin", 4)

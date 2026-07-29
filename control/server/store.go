@@ -155,6 +155,19 @@ func (s *Store) virtualIP(room, nodeID string, now time.Time) (netip.Addr, error
 	return ip, nil
 }
 
+// LeaseAddress returns an already allocated virtual address without creating a
+// new lease. It is used to include authorized but currently offline devices in
+// a global-mesh status snapshot.
+func (s *Store) LeaseAddress(scope, nodeID string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ip, ok := s.leases[scope+"\x00"+nodeID]
+	if !ok {
+		return "", false
+	}
+	return ip.String(), true
+}
+
 func (s *Store) reclaimLeases(now time.Time) error {
 	changed := false
 	for key, seen := range s.leaseSeen {

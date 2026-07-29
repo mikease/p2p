@@ -92,6 +92,16 @@ type DeviceView struct {
 	Current   bool      `json:"current"`
 }
 
+// NetworkDevice is the minimum device directory information needed by the
+// coordinator to build an authorized global-mesh peer snapshot. Credentials
+// and account secrets are deliberately never exposed.
+type NetworkDevice struct {
+	UserID    string
+	NodeID    string
+	Name      string
+	PublicKey string
+}
+
 type UserView struct {
 	ID          string    `json:"id"`
 	Username    string    `json:"username"`
@@ -1195,6 +1205,74 @@ func (s *Store) GlobalNetworkDeviceAccessWithIdentity(actorID, nodeID, publicKey
 		return DataPlaneGrant{}, ErrRoomAccessDenied
 	}
 	return DataPlaneGrant{AccessVersion: protocol.GlobalNetworkAccessVersion, AccountVersion: user.SecurityVersion}, nil
+}
+
+// AuthorizedNetworkDevices returns every device the actor may reach under the
+// deployment policy. The relation is symmetric: accepted friends and members
+// of a shared room can see each other, while all devices owned by the same
+// account always remain reachable.
+func (s *Store) AuthorizedNetworkDevices(actorID, policy string) ([]NetworkDevice, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	actor := s.state.Users[actorID]
+	if actor == nil || actor.Disabled {
+		return nil, ErrUnauthorized
+	}
+	if policy == "" {
+		policy = protocol.NetworkPolicyAll
+	}
+	if policy != protocol.NetworkPolicyAll && policy != protocol.NetworkPolicySocial && policy != protocol.NetworkPolicyAccount {
+		return nil, ErrInvalidInput
+	}
+	allowedUser := func(targetID string) bool {
+		if targetID == actorID {
+			return true
+		}
+		switch policy {
+		case protocol.NetworkPolicyAll:
+			return true
+		case protocol.NetworkPolicyAccount:
+			return false
+		default:
+			if s.areFriendsLocked(actorID, targetID) {
+				return true
+			}
+			for _, room := range s.state.Rooms {
+				if _, actorMember := room.Members[actorID]; actorMember {
+					if _, targetMember := room.Members[targetID]; targetMember {
+						return true
+					}
+				}
+			}
+			return false
+		}
+	}
+	devices := make([]NetworkDevice, 0)
+	for userID, user := range s.state.Users {
+		if user == nil || user.Disabled || !allowedUser(userID) {
+			continue
+		}
+		name := strings.TrimSpace(user.DisplayName)
+		if name == "" {
+			name = user.Username
+		}
+		for nodeID, device := range user.Devices {
+			if device.ID == "" {
+				device.ID = nodeID
+			}
+			if device.ID == "" {
+				continue
+			}
+			devices = append(devices, NetworkDevice{UserID: userID, NodeID: device.ID, Name: name, PublicKey: device.PublicKey})
+		}
+	}
+	sort.Slice(devices, func(i, j int) bool {
+		if devices[i].Name == devices[j].Name {
+			return devices[i].NodeID < devices[j].NodeID
+		}
+		return devices[i].Name < devices[j].Name
+	})
+	return devices, nil
 }
 
 func (s *Store) roomDeviceAccessLocked(actorID, roomID, nodeID string) (uint64, error) {

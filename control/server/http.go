@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"sort"
 	"strings"
 
 	"virtual-lan/control/audit"
@@ -27,6 +28,7 @@ type HTTP struct {
 	Audit                *audit.Logger
 	Social               *social.API
 	Tickets              *ticket.Manager
+	NetworkPolicy        string
 	IntrospectionLimiter *RateLimiter
 }
 
@@ -74,6 +76,7 @@ func (h *HTTP) heartbeat(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid heartbeat", http.StatusBadRequest)
 		return
 	}
+	authorizedUserID := ""
 	if h.Tickets != nil {
 		credential, err := ticket.Bearer(r.Header.Get("Authorization"))
 		if err != nil {
@@ -94,6 +97,7 @@ func (h *HTTP) heartbeat(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		authorizedUserID = claims.UserID
 	} else if h.Token != "" {
 		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if subtle.ConstantTimeCompare([]byte(got), []byte(h.Token)) != 1 {
@@ -114,10 +118,59 @@ func (h *HTTP) heartbeat(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "coordinator error", http.StatusInternalServerError)
 		return
 	}
+	if req.Room == protocol.GlobalNetworkID && h.Social != nil && authorizedUserID != "" {
+		policy := h.NetworkPolicy
+		if policy == "" {
+			policy = protocol.NetworkPolicyAll
+		}
+		devices, directoryErr := h.Social.Store.AuthorizedNetworkDevices(authorizedUserID, policy)
+		if directoryErr != nil {
+			http.Error(w, "coordinator policy error", http.StatusInternalServerError)
+			return
+		}
+		result.Peers = h.authorizedGlobalPeers(req.NodeID, result.Peers, devices)
+		result.Policy = policy
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(result); err != nil && h.Logger != nil {
 		h.Logger.Printf("encode response: %v", err)
 	}
+}
+
+func (h *HTTP) authorizedGlobalPeers(localNodeID string, live []protocol.Peer, devices []social.NetworkDevice) []protocol.Peer {
+	liveByNode := make(map[string]protocol.Peer, len(live))
+	for _, peer := range live {
+		liveByNode[peer.NodeID] = peer
+	}
+	peers := make([]protocol.Peer, 0, len(devices))
+	for _, device := range devices {
+		if device.NodeID == "" || device.NodeID == localNodeID {
+			continue
+		}
+		if peer, online := liveByNode[device.NodeID]; online {
+			if device.PublicKey != "" && peer.PublicKey != device.PublicKey {
+				continue
+			}
+			peer.Name = device.Name
+			peers = append(peers, peer)
+			continue
+		}
+		if device.PublicKey == "" {
+			continue
+		}
+		virtualIP, allocated := h.Store.LeaseAddress(protocol.GlobalNetworkID, device.NodeID)
+		if !allocated {
+			continue
+		}
+		peers = append(peers, protocol.Peer{NodeID: device.NodeID, Name: device.Name, PublicKey: device.PublicKey, VirtualIP: virtualIP})
+	}
+	sort.Slice(peers, func(i, j int) bool {
+		if peers[i].Name == peers[j].Name {
+			return peers[i].NodeID < peers[j].NodeID
+		}
+		return peers[i].Name < peers[j].Name
+	})
+	return peers
 }
 
 func (h *HTTP) introspectTicket(w http.ResponseWriter, r *http.Request) {

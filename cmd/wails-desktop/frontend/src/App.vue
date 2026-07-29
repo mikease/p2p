@@ -87,6 +87,9 @@ const fileRecipients = computed(() => selectedMembers.value.filter(member => mem
 const selectedVoiceUsers = computed(() => fileRecipients.value.filter(member => voiceRecipients.value.includes(member.user.id)).map(member => member.user))
 const pageTransitionKey = computed(() => `${activePage.value}:${activePage.value === 'chat' ? chatView.value : 'page'}`)
 const onlineFriends = computed(() => (snapshot.value?.friends || []).filter(friend => friend.online))
+const onlineNetworkPeers = computed(() => (network.value?.peers || []).filter(peer => peer.online && peer.path !== 'offline'))
+const networkPolicyLabel = computed(() => network.value?.network_policy === 'account' ? '仅本账号设备' : network.value?.network_policy === 'all' ? '服务器全部设备' : '好友与共同房间')
+const relaySummary = computed(() => network.value?.udp_relay_ready && network.value?.wss_relay_ready ? 'UDP / WSS 可用' : network.value?.udp_relay_ready ? 'UDP 可用' : network.value?.wss_relay_ready ? 'WSS 可用' : '未确认')
 const networkConnected = computed(() => network.value?.status === 'connected')
 // The adapter belongs to one account-level mesh. Rooms only decide who may
 // chat, call, and exchange files; selecting a room never restarts Wintun.
@@ -659,9 +662,9 @@ function memberPath(member: RoomMemberView) {
   if (!selectedRoomConnected.value) return { label: '等待连接', tone: 'idle', ip: '连接后显示' }
   const deviceIDs = new Set((selectedRoom.value?.members || []).filter(item => item.user.id === member.user.id).map(item => item.device_id))
   const candidates = (network.value?.peers || []).filter(item => deviceIDs.has(item.node_id))
-  const peer = candidates.find(item => item.path === 'direct') || candidates.find(item => item.path === 'relay') || candidates[0]
+  const peer = candidates.find(item => item.path === 'p2p') || candidates.find(item => item.path === 'udp_relay') || candidates.find(item => item.path === 'wss_relay') || candidates[0]
   if (!peer) return { label: '正在建立路径', tone: 'idle', ip: '分配中' }
-  return { label: peer.path === 'direct' ? 'P2P 直连' : peer.path === 'relay' ? '加密中继' : '无可用路径', tone: peer.path, ip: peer.virtual_ip || '—' }
+  return { label: peerPathLabel(peer.path), tone: peer.path, ip: peer.virtual_ip || '—' }
 }
 
 function startPasswordRecovery() {
@@ -681,8 +684,9 @@ function memberEndpoint(member: RoomMemberView) {
     if (endpoint) return endpoint
   }
   const peer = (network.value?.peers || []).find(item => deviceIDs.has(item.node_id))
-  if (peer?.path === 'relay') return '经服务器加密中继转发'
-  if (peer?.path === 'no_path') return '尚未找到可用传输路径'
+  if (peer?.path === 'udp_relay') return '经 UDP 加密中继转发'
+  if (peer?.path === 'wss_relay') return '经 WSS 443 加密中继转发'
+  if (peer?.path === 'offline') return '设备离线'
   return member.user.online ? '正在协商连接端点' : '设备离线'
 }
 
@@ -691,12 +695,12 @@ function memberDeviceCount(member: RoomMemberView) {
 }
 
 function peerPathLabel(path: string) {
-  return path === 'direct' ? 'P2P 直连' : path === 'relay' ? '加密中继' : '正在建立路径'
+  return path === 'p2p' ? 'P2P 直连' : path === 'udp_relay' ? 'UDP 中继' : path === 'wss_relay' ? 'WSS 中继' : '离线'
 }
 
 function peerEndpoint(nodeID: string, path: string) {
   if (network.value?.direct_endpoints?.[nodeID]) return network.value.direct_endpoints[nodeID]
-  return path === 'relay' ? '经服务器加密中继转发' : path === 'no_path' ? '尚未找到可用传输路径' : '正在协商连接端点'
+  return path === 'udp_relay' ? '经 UDP 中继服务器转发' : path === 'wss_relay' ? '经 WSS 443 中继服务器转发' : path === 'offline' ? '设备当前离线' : '正在协商连接端点'
 }
 
 function transferPerson(item: FileTransfer) {
@@ -710,7 +714,7 @@ function transferStatus(item: FileTransfer) {
 }
 
 function formatPath(path?: string) {
-  return path === 'direct' ? 'P2P 直连' : path === 'relay' ? '加密中继' : '等待路径'
+  return path === 'p2p' || path === 'direct' ? 'P2P 直连' : path === 'udp_relay' ? 'UDP 中继' : path === 'wss_relay' || path === 'relay' ? 'WSS 中继' : path === 'offline' ? '对方离线' : '等待路径'
 }
 
 function initials(name = '') { return [...name.trim()].slice(0, 1).join('').toUpperCase() || 'V' }
@@ -890,8 +894,8 @@ onBeforeUnmount(() => {
 
         <section v-else-if="activePage === 'links'" class="page links-page">
           <header class="page-header"><div><span class="page-icon"><AppIcon name="link" :size="24" /></span><div><h1>全局设备链接</h1><p>登录后自动加入同一个虚拟局域网；聊天房间不会改变或重启这些链接。</p></div></div><span class="connection-chip" :class="selectedNetworkStatus"><i></i>{{ currentNetworkLabel }}</span></header>
-          <div class="link-toolbar panel"><label>网络范围<strong>所有已登录设备</strong></label><div><span><small>本机虚拟 IP</small><strong>{{ networkConnected ? network?.virtual_ip || '正在分配' : '未连接' }}</strong></span><span><small>P2P 直连</small><strong>{{ network?.direct_peers || 0 }} 条</strong></span><span><small>中继状态</small><strong>{{ network?.relay_available ? '可用' : '未确认' }}</strong></span></div><button class="button primary" :class="{ danger: network?.status !== 'stopped' }" :disabled="busy" @click="toggleTunnel">{{ network?.status !== 'stopped' ? '断开网络' : '重新连接' }}</button></div>
-          <section class="link-members panel"><header><div><h2>在线设备</h2><p>本机与 {{ network?.peers?.length || 0 }} 台远程设备</p></div></header><div class="link-member-grid"><article><div class="link-person"><b>{{ initials(snapshot?.me.display_name) }}</b><span><strong>{{ snapshot?.me.display_name }} <em>本机</em></strong><small>@{{ snapshot?.me.username }}</small></span></div><dl><div><dt>连接方式</dt><dd><i class="direct"></i>{{ networkConnected ? '本机虚拟网卡' : '尚未连接' }}</dd></div><div><dt>虚拟 IP</dt><dd>{{ networkConnected ? network?.virtual_ip || '正在分配' : '—' }}</dd></div><div><dt>网络范围</dt><dd>全局虚拟局域网</dd></div></dl></article><article v-for="peer in network?.peers || []" :key="peer.node_id"><div class="link-person"><b>{{ initials(peer.name) }}</b><span><strong>{{ peer.name }}</strong><small>设备 {{ peer.node_id.slice(0, 12) }}</small></span></div><dl><div><dt>连接方式</dt><dd><i :class="peer.path"></i>{{ peerPathLabel(peer.path) }}</dd></div><div><dt>虚拟 IP</dt><dd>{{ peer.virtual_ip || '正在分配' }}</dd></div><div><dt>连接端点</dt><dd>{{ peerEndpoint(peer.node_id, peer.path) }}</dd></div></dl></article></div><div v-if="networkConnected && !network?.peers?.length" class="small-empty">暂时没有其他在线设备；好友登录后会自动出现在这里。</div></section>
+          <div class="link-toolbar panel"><label>网络范围<strong>{{ networkPolicyLabel }}</strong></label><div><span><small>本机虚拟 IP</small><strong>{{ networkConnected ? network?.virtual_ip || '正在分配' : '未连接' }}</strong></span><span><small>P2P 直连</small><strong>{{ network?.direct_peers || 0 }} 条</strong></span><span><small>中继状态</small><strong>{{ relaySummary }}</strong></span></div><button class="button primary" :class="{ danger: network?.status !== 'stopped' }" :disabled="busy" @click="toggleTunnel">{{ network?.status !== 'stopped' ? '断开网络' : '重新连接' }}</button></div>
+          <section class="link-members panel"><header><div><h2>授权设备</h2><p>{{ onlineNetworkPeers.length }} 台在线 · {{ network?.peers?.length || 0 }} 台远程设备</p></div></header><div class="link-member-grid"><article><div class="link-person"><b>{{ initials(snapshot?.me.display_name) }}</b><span><strong>{{ snapshot?.me.display_name }} <em>本机</em></strong><small>@{{ snapshot?.me.username }}</small></span></div><dl><div><dt>连接方式</dt><dd><i class="p2p"></i>{{ networkConnected ? '本机虚拟网卡' : '尚未连接' }}</dd></div><div><dt>虚拟 IP</dt><dd>{{ networkConnected ? network?.virtual_ip || '正在分配' : '—' }}</dd></div><div><dt>访问策略</dt><dd>{{ networkPolicyLabel }}</dd></div></dl></article><article v-for="peer in network?.peers || []" :key="peer.node_id" :class="{ offline: !peer.online }"><div class="link-person"><b>{{ initials(peer.name) }}</b><span><strong>{{ peer.name }}</strong><small>设备 {{ peer.node_id.slice(0, 12) }}</small></span></div><dl><div><dt>连接方式</dt><dd><i :class="peer.path"></i>{{ peerPathLabel(peer.path) }}</dd></div><div><dt>虚拟 IP</dt><dd>{{ peer.virtual_ip || '尚未分配' }}</dd></div><div><dt>连接端点</dt><dd>{{ peerEndpoint(peer.node_id, peer.path) }}</dd></div></dl></article></div><div v-if="networkConnected && !network?.peers?.length" class="small-empty">暂时没有其他授权设备；添加好友或加入共同房间后会自动获得访问权限。</div></section>
         </section>
 
         <section v-else class="page settings-page">

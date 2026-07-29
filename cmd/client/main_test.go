@@ -268,6 +268,37 @@ func TestDiscoverSTUNServersFallsBackWithoutWaitingForEveryTarget(t *testing.T) 
 	}
 }
 
+func TestAsynchronousSTUNRefreshSharesTransportSocket(t *testing.T) {
+	server := listenTestUDP(t)
+	go func() {
+		buffer := make([]byte, 1500)
+		n, remote, err := server.ReadFromUDP(buffer)
+		if err != nil {
+			return
+		}
+		observed, ok := stun.AddrPortFromUDP(remote)
+		if !ok {
+			return
+		}
+		response, err := stun.BindingResponse(buffer[:n], observed)
+		if err == nil {
+			_, _ = server.WriteToUDP(response, remote)
+		}
+	}()
+	client := listenTestUDP(t)
+	a := &app{conn: client, stunWaiters: make(map[[12]byte]stunWaiter), logger: log.New(io.Discard, "", 0)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go a.readLoop(ctx)
+	results, err := a.discoverSTUNServersAsync(ctx, server.LocalAddr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 1 || results[0].Server != server.LocalAddr().String() || results[0].Addr.Port != client.LocalAddr().(*net.UDPAddr).Port {
+		t.Fatalf("asynchronous discoveries=%#v", results)
+	}
+}
+
 func TestParseSTUNServersDeduplicatesCommaSemicolonAndWhitespace(t *testing.T) {
 	got := parseSTUNServers("one.example:3478, two.example:19302;one.example:3478\n[2001:db8::1]:3478")
 	want := []string{"one.example:3478", "two.example:19302", "[2001:db8::1]:3478"}
@@ -316,6 +347,29 @@ func TestRelayAvailabilityAcceptsRecentWebSocketAcknowledgement(t *testing.T) {
 	a.observeRelayAck("wss")
 	if !a.relayAvailable() {
 		t.Fatal("recent WebSocket relay acknowledgement was not reported available")
+	}
+}
+
+func TestPeerTransportPathReportsExactTransport(t *testing.T) {
+	online := protocol.Peer{NodeID: "peer", UpdatedAt: time.Now()}
+	offline := protocol.Peer{NodeID: "peer"}
+	for _, test := range []struct {
+		name             string
+		peer             protocol.Peer
+		direct, udp, wss bool
+		want             string
+	}{
+		{name: "p2p", peer: online, direct: true, udp: true, wss: true, want: protocol.PeerPathP2P},
+		{name: "udp relay", peer: online, udp: true, wss: true, want: protocol.PeerPathUDPRelay},
+		{name: "wss relay", peer: online, wss: true, want: protocol.PeerPathWSSRelay},
+		{name: "no path", peer: online, want: protocol.PeerPathOffline},
+		{name: "offline beats relay", peer: offline, udp: true, wss: true, want: protocol.PeerPathOffline},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := peerTransportPath(test.peer, test.direct, test.udp, test.wss); got != test.want {
+				t.Fatalf("path=%q; want %q", got, test.want)
+			}
+		})
 	}
 }
 

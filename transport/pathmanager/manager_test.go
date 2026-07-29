@@ -39,3 +39,13 @@ func TestRemoveExcept(t *testing.T) {
 		t.Fatal("live peer path was removed")
 	}
 }
+
+func TestClearForcesPathRediscovery(t *testing.T) {
+	m := New(time.Minute)
+	m.Observe("bob", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1002}, 0)
+	m.Observe("alice", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1001}, 0)
+	removed := m.Clear()
+	if len(removed) != 2 || removed[0] != "alice" || removed[1] != "bob" || len(m.Snapshot()) != 0 {
+		t.Fatalf("clear removed=%v snapshot=%v", removed, m.Snapshot())
+	}
+}

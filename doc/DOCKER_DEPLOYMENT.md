@@ -35,7 +35,16 @@ cp .env.example .env
 
 ```dotenv
 VIRTUAL_LAN_DOMAIN=lan.example.com
+VIRTUAL_LAN_NETWORK_POLICY=social
 ```
+
+`VIRTUAL_LAN_NETWORK_POLICY` 决定全局虚拟网络中哪些设备可以互相发现并安装路由：
+
+- `social`（默认且推荐）：同一账号的设备、已成为好友的账号设备、或至少共享一个聊天房间的成员设备可以互访。
+- `account`：只允许同一账号下的多台设备互访，适合个人私有部署。
+- `all`：所有启用账号的设备都在同一网络，适合完全可信的小团队；不建议用于开放注册服务器。
+
+修改策略后重建 Coordinator。客户端在下一次心跳刷新授权目录，不需要重新创建聊天房间或重启 Wintun。
 
 生成四个互相独立的 256 位随机密钥：
 
@@ -141,7 +150,7 @@ docker compose up -d
 docker image prune
 ```
 
-Compose 使用固定名称的持久卷，重新创建容器不会删除账号、好友、房间、审计数据和 `coordinator-leases.json` 稳定虚拟 IP 租约。不要执行 `docker compose down -v`，除非明确要永久删除服务器数据、设备虚拟 IP 和证书。
+Compose 使用固定名称的持久卷，重新创建容器不会删除账号、好友、房间、审计数据和 `coordinator-leases.json` 稳定虚拟 IP 租约。升级到 1.1.1 后请保持 `VIRTUAL_LAN_NETWORK_POLICY=social` 或明确选择其他策略。不要执行 `docker compose down -v`，除非明确要永久删除服务器数据、设备虚拟 IP 和证书。
 
 回滚时切换到已知可用的 Git 提交，再重新构建：
 

@@ -86,6 +86,9 @@ type NetworkState struct {
 	DirectPeers     int                `json:"direct_peers"`
 	DirectEndpoints map[string]string  `json:"direct_endpoints,omitempty"`
 	RelayAvailable  bool               `json:"relay_available"`
+	UDPRelayReady   bool               `json:"udp_relay_ready"`
+	WSSRelayReady   bool               `json:"wss_relay_ready"`
+	NetworkPolicy   string             `json:"network_policy,omitempty"`
 	Peers           []NetworkPeerState `json:"peers"`
 	StartedAt       time.Time          `json:"started_at,omitempty"`
 	LastError       string             `json:"last_error,omitempty"`
@@ -98,6 +101,7 @@ type NetworkPeerState struct {
 	Name      string `json:"name"`
 	VirtualIP string `json:"virtual_ip"`
 	Path      string `json:"path"`
+	Online    bool   `json:"online"`
 }
 
 type Desktop struct {
@@ -343,7 +347,7 @@ func (d *Desktop) bootstrap(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			if network.RoomID != "" && network.Status != "stopped" && !snapshotHasRoom(snapshot, network.RoomID) {
+			if network.RoomID != "" && network.RoomID != protocol.GlobalNetworkID && network.Status != "stopped" && !snapshotHasRoom(snapshot, network.RoomID) {
 				d.appendRevocationLog(network.RoomID)
 				d.stopNetwork()
 				_, response.Network = d.stateSnapshot()
@@ -1687,14 +1691,24 @@ func (d *Desktop) stateSnapshot() (Config, NetworkState) {
 					direct[nodeID] = struct{}{}
 				}
 				network.RelayAvailable = status.RelayAvailable
+				network.UDPRelayReady = status.UDPRelayReady
+				network.WSSRelayReady = status.WSSRelayReady
+				network.NetworkPolicy = status.NetworkPolicy
 				for _, peer := range status.Peers {
-					path := "no_path"
-					if _, ok := direct[peer.NodeID]; ok {
-						path = "direct"
-					} else if status.RelayAvailable {
-						path = "relay"
+					path := status.PeerPaths[peer.NodeID]
+					if path == "" {
+						path = protocol.PeerPathOffline
+						if _, ok := direct[peer.NodeID]; ok {
+							path = protocol.PeerPathP2P
+						} else if status.UDPRelayReady {
+							path = protocol.PeerPathUDPRelay
+						} else if status.WSSRelayReady {
+							path = protocol.PeerPathWSSRelay
+						} else if status.RelayAvailable {
+							path = protocol.PeerPathWSSRelay
+						}
 					}
-					network.Peers = append(network.Peers, NetworkPeerState{NodeID: peer.NodeID, Name: peer.Name, VirtualIP: peer.VirtualIP, Path: path})
+					network.Peers = append(network.Peers, NetworkPeerState{NodeID: peer.NodeID, Name: peer.Name, VirtualIP: peer.VirtualIP, Path: path, Online: path != protocol.PeerPathOffline})
 				}
 			}
 		}

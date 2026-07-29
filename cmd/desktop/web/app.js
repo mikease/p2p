@@ -162,8 +162,9 @@ function memberConnection(member, me, network, roomID) {
   if (network.status !== 'connected') return {label:'等待连接',className:'offline',ip:'连接后显示'};
   const peer = (network.peers || []).find(item => item.node_id === member.device_id);
   if (!peer) return {label:'正在建立路径',className:'offline',ip:'分配中'};
-  if (peer.path === 'direct') return {label:'P2P 直连',className:'direct',ip:peer.virtual_ip || '—'};
-  if (peer.path === 'relay') return {label:'加密中继',className:'relay',ip:peer.virtual_ip || '—'};
+  if (peer.path === 'p2p') return {label:'P2P 直连',className:'direct',ip:peer.virtual_ip || '—'};
+  if (peer.path === 'udp_relay') return {label:'UDP 中继',className:'relay',ip:peer.virtual_ip || '—'};
+  if (peer.path === 'wss_relay') return {label:'WSS 中继',className:'relay',ip:peer.virtual_ip || '—'};
   return {label:'暂无可用路径',className:'offline',ip:peer.virtual_ip || '—'};
 }
 
@@ -742,7 +743,7 @@ function fileStatusLabel(status, progress) {
 }
 
 function filePathLabel(path) {
-  return ({direct:{text:'P2P 直连',className:'direct'},relay:{text:'加密中继',className:'relay'},unavailable:{text:'无可用路径',className:'offline'},offline:{text:'对方离线',className:'offline'}})[path] || {text:'检测路径中',className:'offline'};
+  return ({p2p:{text:'P2P 直连',className:'direct'},udp_relay:{text:'UDP 中继',className:'relay'},wss_relay:{text:'WSS 中继',className:'relay'},unavailable:{text:'无可用路径',className:'offline'},offline:{text:'对方离线',className:'offline'}})[path] || {text:'检测路径中',className:'offline'};
 }
 
 function formatBytes(bytes) {

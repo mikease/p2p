@@ -19,6 +19,7 @@ func TestComposeKeepsControlPlanePrivate(t *testing.T) {
 		"- server_data:/data",
 		"internal: true",
 		"condition: service_healthy",
+		"-network-policy=${VIRTUAL_LAN_NETWORK_POLICY:-social}",
 		"3478/udp",
 		"3479/udp",
 		"127.0.0.1:${VIRTUAL_LAN_RELAY_HTTP_PORT:-18081}:8081/tcp",

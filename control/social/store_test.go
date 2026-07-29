@@ -598,6 +598,51 @@ func TestGlobalNetworkAccessDoesNotRequireRoomAndIsRevocable(t *testing.T) {
 	}
 }
 
+func TestAuthorizedNetworkDevicesEnforcesSocialPolicy(t *testing.T) {
+	store, _ := NewStore("")
+	alice, _ := store.Register(registerRequest("mesh_alice", "Alice", "mesh-device-alice", 92))
+	bob, _ := store.Register(registerRequest("mesh_bob", "Bob", "mesh-device-bob", 93))
+	charlie, _ := store.Register(registerRequest("mesh_charlie", "Charlie", "mesh-device-charlie", 94))
+	aliceID, _ := store.Authenticate(alice.Token)
+	bobID, _ := store.Authenticate(bob.Token)
+	charlieID, _ := store.Authenticate(charlie.Token)
+
+	devices, err := store.AuthorizedNetworkDevices(aliceID, protocol.NetworkPolicySocial)
+	if err != nil || len(devices) != 1 || devices[0].UserID != aliceID {
+		t.Fatalf("initial social devices=%#v err=%v", devices, err)
+	}
+	request, _ := store.RequestFriend(aliceID, "mesh_bob")
+	if err := store.AcceptFriend(bobID, request.ID); err != nil {
+		t.Fatal(err)
+	}
+	room, _ := store.CreateRoom(aliceID, "Shared Access")
+	if _, err := store.JoinRoom(charlieID, room.InviteCode); err != nil {
+		t.Fatal(err)
+	}
+	devices, err = store.AuthorizedNetworkDevices(aliceID, protocol.NetworkPolicySocial)
+	if err != nil || len(devices) != 3 {
+		t.Fatalf("authorized social devices=%#v err=%v", devices, err)
+	}
+	accountDevices, _ := store.AuthorizedNetworkDevices(aliceID, protocol.NetworkPolicyAccount)
+	if len(accountDevices) != 1 || accountDevices[0].UserID != aliceID {
+		t.Fatalf("account policy devices=%#v", accountDevices)
+	}
+	allDevices, _ := store.AuthorizedNetworkDevices(aliceID, protocol.NetworkPolicyAll)
+	if len(allDevices) != 3 {
+		t.Fatalf("all policy devices=%#v", allDevices)
+	}
+	if err := store.RemoveFriend(aliceID, bobID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RemoveRoomMember(aliceID, room.ID, charlieID); err != nil {
+		t.Fatal(err)
+	}
+	devices, err = store.AuthorizedNetworkDevices(aliceID, protocol.NetworkPolicySocial)
+	if err != nil || len(devices) != 1 || devices[0].UserID != aliceID {
+		t.Fatalf("revoked social devices=%#v err=%v", devices, err)
+	}
+}
+
 func TestAccountSessionRevocationAndDisableInvalidateDataPlane(t *testing.T) {
 	store, _ := NewStore("")
 	registration := registerRequest("alice_sec", "Alice", "device-alice", 10)

@@ -93,6 +93,19 @@ func ParseBindingResponse(b []byte, tx [12]byte) (netip.AddrPort, error) {
 	return netip.AddrPort{}, errors.New("XOR-MAPPED-ADDRESS not found")
 }
 
+// BindingResponseTransaction returns the transaction ID for a syntactically
+// recognizable STUN binding response. A shared UDP socket can use this to
+// dispatch asynchronous refresh replies before attempting to decode Virtual
+// LAN transport packets.
+func BindingResponseTransaction(b []byte) ([12]byte, bool) {
+	var tx [12]byte
+	if len(b) < 20 || binary.BigEndian.Uint16(b[0:2]) != bindingResponse || binary.BigEndian.Uint32(b[4:8]) != magicCookie {
+		return tx, false
+	}
+	copy(tx[:], b[8:20])
+	return tx, true
+}
+
 func parseXORMapped(v []byte, tx [12]byte) (netip.AddrPort, error) {
 	if len(v) < 8 {
 		return netip.AddrPort{}, errors.New("short XOR-MAPPED-ADDRESS")

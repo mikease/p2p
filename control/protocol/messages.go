@@ -8,6 +8,13 @@ const (
 	// virtual adapter or its address space.
 	GlobalNetworkID                   = "mesh-global"
 	GlobalNetworkAccessVersion uint64 = 1
+	NetworkPolicyAll                  = "all"
+	NetworkPolicySocial               = "social"
+	NetworkPolicyAccount              = "account"
+	PeerPathP2P                       = "p2p"
+	PeerPathUDPRelay                  = "udp_relay"
+	PeerPathWSSRelay                  = "wss_relay"
+	PeerPathOffline                   = "offline"
 	MaxRoomLength                     = 128
 	MaxNodeIDLength                   = 128
 	MaxNameLength                     = 64
@@ -44,6 +51,7 @@ type HeartbeatRequest struct {
 type HeartbeatResponse struct {
 	VirtualIP string `json:"virtual_ip"`
 	Network   string `json:"network"`
+	Policy    string `json:"policy,omitempty"`
 	Peers     []Peer `json:"peers"`
 }
 
@@ -57,7 +65,11 @@ type ClientStatus struct {
 	Peers           []Peer            `json:"peers"`
 	DirectPeers     []string          `json:"direct_peers"`
 	DirectEndpoints map[string]string `json:"direct_endpoints,omitempty"`
+	PeerPaths       map[string]string `json:"peer_paths,omitempty"`
 	RelayAvailable  bool              `json:"relay_available"`
+	UDPRelayReady   bool              `json:"udp_relay_ready"`
+	WSSRelayReady   bool              `json:"wss_relay_ready"`
+	NetworkPolicy   string            `json:"network_policy,omitempty"`
 	TunReady        bool              `json:"tun_ready"`
 	TunError        string            `json:"tun_error,omitempty"`
 	UpdatedAt       time.Time         `json:"updated_at"`
