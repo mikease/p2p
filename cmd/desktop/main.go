@@ -515,7 +515,7 @@ func (d *Desktop) resetPassword(w http.ResponseWriter, r *http.Request) {
 		writeLocalError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	d.invalidateSession("账号密码已重置，旧会话和房间票据已失效")
+	d.invalidateSession("账号密码已重置，旧会话和网络票据已失效")
 	d.stopNetworkAndWait(r.Context())
 	writeLocalJSON(w, http.StatusOK, map[string]any{"reset": true, "account": status})
 }
@@ -1093,27 +1093,29 @@ func (d *Desktop) connectNetwork(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		RoomID string `json:"room_id"`
 	}
-	if !decodeLocalJSON(w, r, &request) || request.RoomID == "" {
+	if !decodeLocalJSON(w, r, &request) {
 		return
 	}
-	var snapshot social.Snapshot
-	if err := d.socialJSON(r.Context(), http.MethodGet, "/v1/social/snapshot", nil, &snapshot); err != nil {
-		writeLocalError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	var selected *social.RoomView
-	for index := range snapshot.Rooms {
-		if snapshot.Rooms[index].ID == request.RoomID {
-			selected = &snapshot.Rooms[index]
-			break
+	if request.RoomID != "" {
+		var snapshot social.Snapshot
+		if err := d.socialJSON(r.Context(), http.MethodGet, "/v1/social/snapshot", nil, &snapshot); err != nil {
+			writeLocalError(w, http.StatusBadGateway, err.Error())
+			return
 		}
+		member := false
+		for index := range snapshot.Rooms {
+			if snapshot.Rooms[index].ID == request.RoomID {
+				member = true
+				break
+			}
+		}
+		if !member {
+			writeLocalError(w, http.StatusForbidden, "你不是该房间成员")
+			return
+		}
+		d.rememberLastRoom(request.RoomID)
 	}
-	if selected == nil {
-		writeLocalError(w, http.StatusForbidden, "你不是该房间成员")
-		return
-	}
-	d.rememberLastRoom(selected.ID)
-	if err := d.startNetwork(r.Context(), *selected); err != nil {
+	if err := d.startNetwork(r.Context()); err != nil {
 		writeLocalError(w, http.StatusConflict, err.Error())
 		return
 	}
@@ -1142,25 +1144,15 @@ func (d *Desktop) autoStartNetwork(parent context.Context) {
 		d.mu.Unlock()
 		return
 	}
-	preferredRoomID := d.config.LastRoomID
 	d.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
-	var snapshot social.Snapshot
-	if err := d.socialJSON(ctx, http.MethodGet, "/v1/social/snapshot", nil, &snapshot); err != nil {
-		return
-	}
-	selected, ok := preferredRoom(snapshot.Rooms, preferredRoomID)
-	if !ok {
-		return
-	}
-	d.rememberLastRoom(selected.ID)
-	if err := d.startNetwork(ctx, selected); err != nil {
+	if err := d.startNetwork(ctx); err != nil {
 		d.mu.Lock()
 		if d.command == nil {
 			d.network = NetworkState{
-				Status: "error", RoomID: selected.ID, RoomName: selected.Name,
+				Status: "error", RoomID: protocol.GlobalNetworkID, RoomName: "全局虚拟网络",
 				LastError: err.Error(), Logs: []string{"应用启动网络失败: " + err.Error()},
 			}
 		}
@@ -1193,35 +1185,35 @@ func (d *Desktop) releaseNetworkForUI(w http.ResponseWriter, _ *http.Request) {
 	writeLocalJSON(w, http.StatusOK, map[string]bool{"retained_by_service": false})
 }
 
-func (d *Desktop) startNetwork(ctx context.Context, room social.RoomView) error {
+func (d *Desktop) startNetwork(ctx context.Context) error {
 	d.launchMu.Lock()
 	defer d.launchMu.Unlock()
 	d.mu.Lock()
 	if d.command != nil {
 		d.mu.Unlock()
-		return errors.New("虚拟网络已经在运行")
+		return nil
 	}
 	d.mu.Unlock()
 	identity, err := device.LoadOrCreate(filepath.Join(d.configDir, "identity.json"))
 	if err != nil {
 		return fmt.Errorf("读取设备身份失败: %w", err)
 	}
-	signedTicket, ticketSupported, err := d.issueRoomTicket(ctx, room.ID, identity.NodeID(), identity.PublicKey())
+	signedTicket, ticketSupported, err := d.issueNetworkTicket(ctx, identity.NodeID(), identity.PublicKey())
 	if err != nil {
 		return err
 	}
-	ticketFile := filepath.Join(d.configDir, "room-ticket.txt")
+	ticketFile := filepath.Join(d.configDir, "network-ticket.txt")
 	_ = os.Remove(ticketFile)
 	if ticketSupported {
 		if err := writeRoomTicket(ticketFile, signedTicket.Token); err != nil {
-			return fmt.Errorf("保存房间票据失败: %w", err)
+			return fmt.Errorf("保存全局网络票据失败: %w", err)
 		}
 	}
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.command != nil {
-		return errors.New("已有房间正在连接，请先断开")
+		return nil
 	}
 	clientPath, wintunDLL, err := d.resolveRuntimeLocked()
 	if err != nil {
@@ -1232,7 +1224,7 @@ func (d *Desktop) startNetwork(ctx context.Context, room social.RoomView) error 
 	d.statusFile = filepath.Join(d.configDir, "network-status.json")
 	_ = os.Remove(d.statusFile)
 	args := []string{
-		"-coordinator", d.config.CoordinatorURL, "-room", room.ID,
+		"-coordinator", d.config.CoordinatorURL, "-room", protocol.GlobalNetworkID,
 		"-name", d.config.DisplayName, "-state", filepath.Join(d.configDir, "identity.json"),
 		"-tun", "-tun-name", d.config.TunName,
 		"-wintun-dll", wintunDLL, "-stop-file", d.stopFile,
@@ -1269,16 +1261,16 @@ func (d *Desktop) startNetwork(ctx context.Context, room social.RoomView) error 
 	d.directPeers = make(map[string]struct{})
 	logs := []string{"正在启动加密网络…"}
 	if ticketSupported {
-		logs = append(logs, "已启用短期签名房间票据")
+		logs = append(logs, "已启用短期签名全局网络票据")
 	} else {
-		logs = append(logs, "服务器未启用房间票据，使用兼容口令模式")
+		logs = append(logs, "服务器未启用网络票据，使用兼容口令模式")
 	}
-	d.network = NetworkState{Status: "starting", RoomID: room.ID, RoomName: room.Name, StartedAt: time.Now(), AccessMode: accessMode, Logs: logs}
+	d.network = NetworkState{Status: "starting", RoomID: protocol.GlobalNetworkID, RoomName: "全局虚拟网络", StartedAt: time.Now(), AccessMode: accessMode, Logs: logs}
 	go d.scanClient(stdout)
 	go d.scanClient(stderr)
 	go d.waitClient(command)
 	if ticketSupported {
-		go d.refreshRoomTicket(command, room.ID, identity.NodeID(), identity.PublicKey(), signedTicket.ExpiresAt)
+		go d.refreshNetworkTicket(command, identity.NodeID(), identity.PublicKey(), signedTicket.ExpiresAt)
 	}
 	return nil
 }
@@ -1290,7 +1282,6 @@ func (d *Desktop) scanClient(reader io.Reader) {
 		line := scanner.Text()
 		d.mu.Lock()
 		becameConnected := false
-		roomID := d.network.RoomID
 		d.network.Logs = append(d.network.Logs, line)
 		if len(d.network.Logs) > 120 {
 			d.network.Logs = append([]string(nil), d.network.Logs[len(d.network.Logs)-120:]...)
@@ -1332,7 +1323,7 @@ func (d *Desktop) scanClient(reader io.Reader) {
 		}
 		d.mu.Unlock()
 		if becameConnected {
-			go d.restoreFileOffers(roomID)
+			go d.restoreFileOffers("")
 		}
 	}
 }
@@ -1473,7 +1464,31 @@ func (d *Desktop) issueRoomTicket(ctx context.Context, roomID, nodeID, publicKey
 	return ticket.Signed{}, false, fmt.Errorf("申请房间访问票据失败: %w", err)
 }
 
-func (d *Desktop) refreshRoomTicket(command *exec.Cmd, roomID, nodeID, publicKey string, expiresAt time.Time) {
+func (d *Desktop) issueNetworkTicket(ctx context.Context, nodeID, publicKey string) (ticket.Signed, bool, error) {
+	d.mu.Lock()
+	credential := d.config.Credential
+	d.mu.Unlock()
+	var signed ticket.Signed
+	err := d.socialJSON(ctx, http.MethodPost, "/v1/social/network/ticket", map[string]string{
+		"node_id": nodeID, "public_key": publicKey, "credential": credential,
+	}, &signed)
+	if err == nil {
+		if signed.Token == "" || signed.ExpiresAt.IsZero() {
+			return ticket.Signed{}, false, errors.New("服务器返回了无效的全局网络票据")
+		}
+		return signed, true, nil
+	}
+	var remoteErr *remoteAPIError
+	if errors.As(err, &remoteErr) && remoteErr.StatusCode == http.StatusNotImplemented {
+		return ticket.Signed{}, false, nil
+	}
+	if errors.As(err, &remoteErr) && remoteErr.StatusCode == http.StatusNotFound {
+		return ticket.Signed{}, false, errors.New("协调服务器版本过旧，不支持全局虚拟网络，请先更新服务器")
+	}
+	return ticket.Signed{}, false, fmt.Errorf("申请全局网络票据失败: %w", err)
+}
+
+func (d *Desktop) refreshNetworkTicket(command *exec.Cmd, nodeID, publicKey string, expiresAt time.Time) {
 	renewAt := roomTicketRenewalTime(expiresAt)
 	for {
 		d.mu.Lock()
@@ -1498,10 +1513,10 @@ func (d *Desktop) refreshRoomTicket(command *exec.Cmd, roomID, nodeID, publicKey
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		signed, supported, err := d.issueRoomTicket(ctx, roomID, nodeID, publicKey)
+		signed, supported, err := d.issueNetworkTicket(ctx, nodeID, publicKey)
 		cancel()
 		if err != nil || !supported {
-			message := "房间票据续期失败"
+			message := "全局网络票据续期失败"
 			if err != nil {
 				message += ": " + err.Error()
 			}
@@ -1516,14 +1531,14 @@ func (d *Desktop) refreshRoomTicket(command *exec.Cmd, roomID, nodeID, publicKey
 		}
 		err = writeRoomTicket(d.ticketFile, signed.Token)
 		if err == nil {
-			d.network.Logs = append(d.network.Logs, "房间票据已自动续期")
+			d.network.Logs = append(d.network.Logs, "全局网络票据已自动续期")
 			if len(d.network.Logs) > 120 {
 				d.network.Logs = append([]string(nil), d.network.Logs[len(d.network.Logs)-120:]...)
 			}
 		}
 		d.mu.Unlock()
 		if err != nil {
-			d.appendCommandLog(command, "写入续期房间票据失败: "+err.Error())
+			d.appendCommandLog(command, "写入续期全局网络票据失败: "+err.Error())
 			renewAt = time.Now().Add(15 * time.Second)
 			continue
 		}

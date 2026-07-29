@@ -209,6 +209,13 @@ func TestDesktopSetupCreateRoomAndBootstrap(t *testing.T) {
 	if _, err := tickets.Verify(signed.Token, room.ID, identity.NodeID()); err != nil {
 		t.Fatalf("desktop received invalid room ticket: %v", err)
 	}
+	globalTicket, supported, err := desktop.issueNetworkTicket(context.Background(), identity.NodeID(), identity.PublicKey())
+	if err != nil || !supported {
+		t.Fatalf("issue global network ticket: supported=%v err=%v", supported, err)
+	}
+	if _, err := tickets.Verify(globalTicket.Token, protocol.GlobalNetworkID, identity.NodeID()); err != nil {
+		t.Fatalf("desktop received invalid global network ticket: %v", err)
+	}
 
 	request := httptest.NewRequest(http.MethodGet, "/api/bootstrap", nil)
 	response = httptest.NewRecorder()

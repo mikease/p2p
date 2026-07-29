@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"net/netip"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -94,5 +95,40 @@ func TestHeartbeatRejectsLiveNodeKeyChange(t *testing.T) {
 	_, _ = s.Heartbeat(protocol.HeartbeatRequest{Room: "r", NodeID: "a", PublicKey: "key-a"})
 	if _, err := s.Heartbeat(protocol.HeartbeatRequest{Room: "r", NodeID: "a", PublicKey: "key-b"}); !errors.Is(err, ErrPublicKeyConflict) {
 		t.Fatalf("expected key conflict, got %v", err)
+	}
+}
+
+func TestGlobalNetworkLeaseSurvivesRestartAndOfflineTTL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "leases.json")
+	prefix := netip.MustParsePrefix("10.88.0.0/29")
+	now := time.Date(2026, 7, 29, 0, 0, 0, 0, time.UTC)
+	store, err := NewStoreWithPersistentLeases(time.Second, prefix, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.now = func() time.Time { return now }
+	store.leaseTTL = time.Second
+	first, err := store.Heartbeat(protocol.HeartbeatRequest{Room: protocol.GlobalNetworkID, NodeID: "device-a", PublicKey: "key-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(48 * time.Hour)
+	reloaded, err := NewStoreWithPersistentLeases(time.Second, prefix, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded.now = func() time.Time { return now }
+	reloaded.leaseTTL = time.Second
+	again, err := reloaded.Heartbeat(protocol.HeartbeatRequest{Room: protocol.GlobalNetworkID, NodeID: "device-a", PublicKey: "key-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.VirtualIP != first.VirtualIP {
+		t.Fatalf("global lease changed across restart: first=%s again=%s", first.VirtualIP, again.VirtualIP)
+	}
+	second, err := reloaded.Heartbeat(protocol.HeartbeatRequest{Room: protocol.GlobalNetworkID, NodeID: "device-b", PublicKey: "key-b"})
+	if err != nil || second.VirtualIP == first.VirtualIP {
+		t.Fatalf("second global lease=%#v err=%v", second, err)
 	}
 }

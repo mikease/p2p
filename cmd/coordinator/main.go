@@ -40,12 +40,17 @@ func main() {
 	if defaultAuditLog == "" {
 		defaultAuditLog = "bin/coordinator-audit.jsonl"
 	}
+	defaultLeaseState := os.Getenv("VIRTUAL_LAN_LEASE_STATE")
+	if defaultLeaseState == "" {
+		defaultLeaseState = "bin/coordinator-leases.json"
+	}
 	listen := flag.String("listen", ":8080", "HTTP listen address")
 	token := flag.String("token", deploymentToken, "shared API token")
 	peerTTL := flag.Duration("peer-ttl", 15*time.Second, "time before an offline peer is removed")
 	ipPool := flag.String("ip-pool", "10.231.0.0/16", "virtual IPv4 allocation pool")
 	socialState := flag.String("social-state", defaultSocialState, "persistent user, friend, and room state")
 	auditLog := flag.String("audit-log", defaultAuditLog, "append-only security audit JSONL path")
+	leaseState := flag.String("lease-state", defaultLeaseState, "persistent virtual IP lease state")
 	ticketSecret := flag.String("ticket-secret", ticketSecretValue, "server-only room ticket signing secret (32+ characters)")
 	internalToken := flag.String("internal-token", internalTokenValue, "server-only relay introspection token (defaults to ticket secret)")
 	adminToken := flag.String("admin-token", adminTokenValue, "server-only account administration token (32+ characters enables admin API)")
@@ -63,7 +68,7 @@ func main() {
 	if err != nil {
 		logger.Fatalf("invalid IP pool: %v", err)
 	}
-	store, err := controlserver.NewStoreWithPrefix(*peerTTL, prefix)
+	store, err := controlserver.NewStoreWithPersistentLeases(*peerTTL, prefix, *leaseState)
 	if err != nil {
 		logger.Fatal(err)
 	}

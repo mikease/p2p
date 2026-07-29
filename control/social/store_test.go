@@ -572,6 +572,32 @@ func TestPasswordResetRequiresBoundDeviceAndRevokesSessionsAndTickets(t *testing
 	}
 }
 
+func TestGlobalNetworkAccessDoesNotRequireRoomAndIsRevocable(t *testing.T) {
+	store, _ := NewStore("")
+	registration := registerRequest("global_mesh", "Global Mesh", "device-global", 91)
+	session, err := store.Register(registration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID, _ := store.Authenticate(session.Token)
+	grant, err := store.GlobalNetworkDeviceAccessWithIdentity(userID, registration.DeviceID, registration.DevicePublicKey, registration.Credential)
+	if err != nil {
+		t.Fatalf("global access without room: %v", err)
+	}
+	if grant.AccessVersion != protocol.GlobalNetworkAccessVersion {
+		t.Fatalf("global access version=%d", grant.AccessVersion)
+	}
+	if err := store.AuthorizeNetworkIdentity(userID, protocol.GlobalNetworkID, registration.DeviceID, grant.AccessVersion, grant.AccountVersion, registration.DevicePublicKey); err != nil {
+		t.Fatalf("authorize global identity: %v", err)
+	}
+	if _, err := store.RevokeUserSessions(registration.Username); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AuthorizeTicket(userID, protocol.GlobalNetworkID, registration.DeviceID, grant.AccessVersion, grant.AccountVersion); !errors.Is(err, ErrRoomAccessDenied) {
+		t.Fatalf("revoked global ticket error=%v", err)
+	}
+}
+
 func TestAccountSessionRevocationAndDisableInvalidateDataPlane(t *testing.T) {
 	store, _ := NewStore("")
 	registration := registerRequest("alice_sec", "Alice", "device-alice", 10)

@@ -39,6 +39,7 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/social/friend-requests/{requestID}/accept", a.auth(a.acceptFriend))
 	mux.HandleFunc("DELETE /v1/social/friend-requests/{requestID}", a.auth(a.deleteFriendRequest))
 	mux.HandleFunc("DELETE /v1/social/friends/{userID}", a.auth(a.removeFriend))
+	mux.HandleFunc("POST /v1/social/network/ticket", a.auth(a.issueNetworkTicket))
 	mux.HandleFunc("POST /v1/social/rooms", a.auth(a.createRoom))
 	mux.HandleFunc("POST /v1/social/rooms/join", a.auth(a.joinRoom))
 	mux.HandleFunc("POST /v1/social/rooms/{roomID}/invite", a.auth(a.inviteFriend))
@@ -302,6 +303,34 @@ func (a *API) issueRoomTicket(w http.ResponseWriter, r *http.Request, actorID st
 		return
 	}
 	a.recordAudit(audit.Event{Action: "ticket_issue", Outcome: "success", ActorID: actorID, RoomID: roomID, NodeID: request.NodeID, Remote: r.RemoteAddr})
+	writeJSON(w, http.StatusCreated, signed)
+}
+
+func (a *API) issueNetworkTicket(w http.ResponseWriter, r *http.Request, actorID string) {
+	if a.Tickets == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "network tickets are not configured"})
+		return
+	}
+	var request struct {
+		NodeID     string `json:"node_id"`
+		PublicKey  string `json:"public_key"`
+		Credential string `json:"credential"`
+	}
+	if !decodeJSON(w, r, &request) {
+		return
+	}
+	grant, err := a.Store.GlobalNetworkDeviceAccessWithIdentity(actorID, request.NodeID, request.PublicKey, request.Credential)
+	if err != nil {
+		a.recordAudit(audit.Event{Action: "network_ticket_issue", Outcome: "denied", ActorID: actorID, RoomID: protocol.GlobalNetworkID, NodeID: request.NodeID, Remote: r.RemoteAddr, Detail: err.Error()})
+		writeError(w, err)
+		return
+	}
+	signed, err := a.Tickets.IssueAuthorized(protocol.GlobalNetworkID, request.NodeID, actorID, grant.AccessVersion, grant.AccountVersion)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	a.recordAudit(audit.Event{Action: "network_ticket_issue", Outcome: "success", ActorID: actorID, RoomID: protocol.GlobalNetworkID, NodeID: request.NodeID, Remote: r.RemoteAddr})
 	writeJSON(w, http.StatusCreated, signed)
 }
 

@@ -120,8 +120,8 @@ function renderRoom(room) {
   const me = appState.snapshot.me;
   const network = appState.network;
   const isOwner = room.owner_id === me.id;
-  const networkForRoom = network.room_id === room.id;
-  const connectedHere = networkForRoom && ['starting','connected','stopping','error'].includes(network.status);
+  const networkForRoom = true;
+  const connectedHere = ['starting','connected','transport_only','stopping','error'].includes(network.status);
   $('roomName').textContent = room.name;
   $('chatRoomName').textContent = room.name;
   $('fileRoomName').textContent = room.name;
@@ -134,13 +134,13 @@ function renderRoom(room) {
   $('networkLogs').textContent = networkForRoom && network.logs?.length ? network.logs.join('\n') : '等待连接…';
   const button = $('connectButton');
   button.className = `connect-button ${connectedHere ? (network.status === 'connected' ? 'connected' : network.status === 'error' ? 'error' : 'starting') : ''}`;
-  button.querySelector('span').textContent = connectedHere ? (network.status === 'connected' ? '断开连接' : network.status === 'stopping' ? '正在断开' : network.status === 'error' ? '停止并重试' : '正在连接') : '连接房间';
-  button.disabled = network.status === 'stopping' || (['starting','connected'].includes(network.status) && network.room_id !== room.id);
+  button.querySelector('span').textContent = connectedHere ? (network.status === 'connected' ? '断开网络' : network.status === 'stopping' ? '正在断开' : network.status === 'error' ? '停止并重试' : '正在连接') : '连接全局网络';
+  button.disabled = network.status === 'stopping';
   button.onclick = () => connectedHere ? disconnectNetwork() : connectNetwork(room.id);
   const ready = networkForRoom && network.status === 'connected';
   $('roomReadyChip').textContent = ready ? '可以开始游戏' : networkForRoom && network.status === 'starting' ? '正在建立连接' : network.status === 'error' && networkForRoom ? '连接异常' : '等待连接';
   $('roomReadyChip').classList.toggle('ready', ready);
-  $('roomReadyMessage').textContent = ready ? `虚拟局域网已就绪，${onlineCount} 位成员可以开始联机` : networkForRoom && network.status === 'starting' ? '正在启动虚拟网卡并寻找好友路径…' : '点击连接房间，剩下的交给 Virtual LAN';
+  $('roomReadyMessage').textContent = ready ? `全局虚拟局域网已就绪，${onlineCount} 位成员可以开始联机` : network.status === 'starting' ? '正在启动虚拟网卡并寻找在线设备…' : '登录后会自动连接全局虚拟网络';
   $('memberGrid').innerHTML = room.members.map(member => {
     const connection = memberConnection(member, me, network, room.id);
     const actions = member.user.id === me.id ? '' : `<div class="member-actions">${member.user.online && ready ? `<button data-call-member="${escapeHTML(member.user.id)}">语音</button>` : ''}${isOwner ? `<button class="remove-member" data-remove-member="${escapeHTML(member.user.id)}" title="移出房间">移除</button>` : ''}</div>`;
@@ -157,9 +157,9 @@ function renderRoom(room) {
 }
 
 function memberConnection(member, me, network, roomID) {
-  if (member.user.id === me.id) return {label:network.status === 'connected' && network.room_id === roomID ? '本机已连接' : '本机',className:network.status === 'connected' ? 'direct' : 'offline',ip:network.room_id === roomID && network.virtual_ip ? network.virtual_ip : '等待分配'};
+  if (member.user.id === me.id) return {label:network.status === 'connected' ? '本机已连接' : '本机',className:network.status === 'connected' ? 'direct' : 'offline',ip:network.virtual_ip || '等待分配'};
   if (!member.user.online) return {label:'离线',className:'offline',ip:'—'};
-  if (network.status !== 'connected' || network.room_id !== roomID) return {label:'等待连接',className:'offline',ip:'连接房间后显示'};
+  if (network.status !== 'connected') return {label:'等待连接',className:'offline',ip:'连接后显示'};
   const peer = (network.peers || []).find(item => item.node_id === member.device_id);
   if (!peer) return {label:'正在建立路径',className:'offline',ip:'分配中'};
   if (peer.path === 'direct') return {label:'P2P 直连',className:'direct',ip:peer.virtual_ip || '—'};
@@ -218,8 +218,8 @@ function renderHome(snapshot, network) {
   $('homeNetworkStatus').textContent = connected ? `已连接 · ${network.virtual_ip || '正在分配地址'}` : network.status === 'starting' ? '正在建立连接' : network.status === 'error' ? '连接异常' : '尚未连接';
   $('homeNetworkDot').className = connected ? 'ready' : network.status === 'error' ? 'failed' : '';
   $('homeFriendList').innerHTML = onlineFriends.length ? onlineFriends.slice(0, 4).map(friend => `<div><div class="avatar">${escapeHTML(initials(friend.display_name))}</div><div><strong>${escapeHTML(friend.display_name)}</strong><small>在线 · 可邀请联机</small></div></div>`).join('') : '<div class="home-empty">暂时没有在线好友</div>';
-  const room = snapshot.rooms.find(item => item.id === (network.room_id || selectedRoomID));
-  $('homeCurrentRoom').innerHTML = room ? `<div class="current-room-overview"><i>⌁</i><div><strong>${escapeHTML(room.name)}</strong><small>${room.members.filter(item => item.user.online).length}/${room.members.length} 在线 · ${connected && network.room_id === room.id ? `已连接 ${escapeHTML(network.virtual_ip || '')}` : '等待连接'}</small></div></div>` : '还没有选择房间，创建一个就能开始组队。';
+  const room = snapshot.rooms.find(item => item.id === selectedRoomID) || snapshot.rooms[0];
+  $('homeCurrentRoom').innerHTML = room ? `<div class="current-room-overview"><i>⌁</i><div><strong>${escapeHTML(room.name)}</strong><small>${room.members.filter(item => item.user.online).length}/${room.members.length} 在线 · ${connected ? `全局网络 ${escapeHTML(network.virtual_ip || '')}` : '等待连接'}</small></div></div>` : '还没有聊天房间；全局虚拟网络仍会自动连接。';
   $('homeRoomAction').disabled = !room;
   $('homeRoomAction').textContent = room ? '进入房间' : '暂无房间';
   $('sidebarRoomName').textContent = room?.name || '尚未进入房间';
@@ -232,13 +232,13 @@ function renderSettings(snapshot, network) {
   $('settingsCoordinator').textContent = config.coordinator_url || '—';
   $('settingsSTUN').textContent = config.stun || '未配置'; $('settingsRelay').textContent = config.relay || '未配置'; $('settingsTun').textContent = config.tun_name || 'VirtualLAN';
   $('diagnosticStatus').textContent = network.status || 'stopped'; $('diagnosticIP').textContent = network.virtual_ip || '—'; $('diagnosticDirect').textContent = network.direct_peers || 0; $('diagnosticRelay').textContent = network.relay_available ? '可用' : '未就绪';
-  $('settingsTunnelText').textContent = network.status === 'connected' ? `已连接 ${network.virtual_ip || ''}` : network.status === 'error' ? '连接异常，请查看下方日志' : '尚未连接房间';
+  $('settingsTunnelText').textContent = network.status === 'connected' ? `已连接 ${network.virtual_ip || ''}` : network.status === 'error' ? '连接异常，请查看下方日志' : '全局虚拟网络尚未连接';
   $('settingsTunnelDot').className = network.status === 'connected' ? 'ready' : network.status === 'error' ? 'failed' : '';
 }
 
 function renderVoice(room) {
   const me = appState.snapshot.me;
-  const networkReady = appState.network?.status === 'connected' && appState.network?.room_id === room.id && !!appState.network?.virtual_ip;
+  const networkReady = appState.network?.status === 'connected' && !!appState.network?.virtual_ip;
   const recipients = room.members.filter(member => member.user.id !== me.id && member.user.online);
   const select = $('voiceRecipient');
   const previous = select.value;
@@ -275,7 +275,7 @@ function voiceDuration() {
 function validateVoiceNetwork() {
   if (voice.status === 'idle' || !appState) return;
   const network = appState.network || {};
-  if (network.status !== 'connected' || network.room_id !== voice.roomID || !network.virtual_ip) {
+  if (network.status !== 'connected' || !network.virtual_ip) {
     finishVoiceCall('虚拟局域网已断开，语音通话结束', false);
   }
 }
@@ -443,7 +443,7 @@ async function handleVoiceSignal(signal) {
   if (signal.kind === 'invite') {
     const room = appState?.snapshot?.rooms.find(item => item.id === signal.room_id);
     const member = room?.members.find(item => item.user.id === signal.sender.id);
-    if (!room || !member || appState.network?.status !== 'connected' || appState.network?.room_id !== room.id) return;
+    if (!room || !member || appState.network?.status !== 'connected') return;
     if (voice.status !== 'idle') {
       const old = {...voice};
       Object.assign(voice, {callID:signal.call_id,roomID:signal.room_id,peerID:signal.sender.id});
@@ -692,7 +692,7 @@ async function loadFiles(force = false) {
 function renderFiles(room) {
   const me = appState.snapshot.me;
   $('fileRoomName').textContent = room.name;
-  const networkReady = appState.network?.status === 'connected' && appState.network?.room_id === room.id;
+  const networkReady = appState.network?.status === 'connected';
   const recipient = $('fileRecipient');
   const previousRecipient = recipient.value;
   const candidates = room.members.filter(member => member.user.id !== me.id);
@@ -832,7 +832,7 @@ function renderNetworkBadge(network) {
 }
 
 async function connectNetwork(roomID) {
-  try { await api('/api/network/connect', {method:'POST', body:JSON.stringify({room_id:roomID})}); toast('正在连接房间'); await refresh(); }
+  try { await api('/api/network/connect', {method:'POST', body:JSON.stringify({room_id:roomID})}); toast('正在连接全局虚拟网络'); await refresh(); }
   catch (error) { toast(error.message, true); }
 }
 
@@ -913,7 +913,7 @@ function applyPreflight(prefix, state) {
   runtimeDot.className = state.runtime_ready ? 'ready' : 'failed';
   adminDot.className = state.administrator ? 'ready' : 'failed';
   $(`${prefix}RuntimeText`).textContent = state.runtime_ready ? '组件完整，可以创建虚拟网卡' : (state.message || '缺少运行组件');
-  $(`${prefix}AdminText`).textContent = state.administrator ? '权限已就绪' : '当前未提升权限，连接房间时可能失败';
+  $(`${prefix}AdminText`).textContent = state.administrator ? '权限已就绪' : '当前未提升权限，启动全局虚拟网卡时可能失败';
 }
 
 $('setupForm').addEventListener('submit', async event => {

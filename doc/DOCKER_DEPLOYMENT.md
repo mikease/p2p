@@ -141,7 +141,7 @@ docker compose up -d
 docker image prune
 ```
 
-Compose 使用固定名称的持久卷，重新创建容器不会删除账号、好友、房间和审计数据。不要执行 `docker compose down -v`，除非明确要永久删除服务器数据和证书。
+Compose 使用固定名称的持久卷，重新创建容器不会删除账号、好友、房间、审计数据和 `coordinator-leases.json` 稳定虚拟 IP 租约。不要执行 `docker compose down -v`，除非明确要永久删除服务器数据、设备虚拟 IP 和证书。
 
 回滚时切换到已知可用的 Git 提交，再重新构建：
 
@@ -155,7 +155,7 @@ docker compose up -d --build
 
 ## 6. 备份与恢复
 
-账号、好友、房间、加密聊天信封、文件邀请元数据和安全审计位于 `virtual-lan-server-data` 卷。停止协调器后备份可获得一致快照：
+账号、好友、房间、加密聊天信封、文件邀请元数据、稳定虚拟 IP 租约和安全审计位于 `virtual-lan-server-data` 卷。停止协调器后备份可获得一致快照：
 
 ```bash
 docker compose stop coordinator relay

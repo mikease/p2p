@@ -204,6 +204,36 @@ func TestSocialAPIIssuesTicketOnlyForRegisteredRoomDevice(t *testing.T) {
 	}
 }
 
+func TestSocialAPIIssuesGlobalNetworkTicketWithoutRoom(t *testing.T) {
+	store, _ := NewStore("")
+	registration := registerRequest("global_api", "Global API", "device-global-api", 92)
+	session, err := store.Register(registration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tickets, _ := ticket.New(strings.Repeat("g", 32), 10*time.Minute)
+	mux := http.NewServeMux()
+	(&API{Store: store, Tickets: tickets}).Register(mux)
+	body, _ := json.Marshal(map[string]string{
+		"node_id": registration.DeviceID, "public_key": registration.DevicePublicKey, "credential": registration.Credential,
+	})
+	request := httptest.NewRequest(http.MethodPost, "/v1/social/network/ticket", bytes.NewReader(body))
+	request.Header.Set("Authorization", "Bearer "+session.Token)
+	response := httptest.NewRecorder()
+	mux.ServeHTTP(response, request)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("global ticket status=%d body=%s", response.Code, response.Body.String())
+	}
+	var signed ticket.Signed
+	if err := json.NewDecoder(response.Body).Decode(&signed); err != nil {
+		t.Fatal(err)
+	}
+	claims, err := tickets.Verify(signed.Token, protocol.GlobalNetworkID, registration.DeviceID)
+	if err != nil || claims.AccessVersion != protocol.GlobalNetworkAccessVersion {
+		t.Fatalf("verify global ticket claims=%#v err=%v", claims, err)
+	}
+}
+
 func TestSocialAPIChatConfirmsPublishesAndTracksUnread(t *testing.T) {
 	store, _ := NewStore("")
 	aliceRegistration := registerRequest("alice_api", "Alice", "device-alice-api", 30)

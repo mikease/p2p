@@ -88,10 +88,12 @@ const selectedVoiceUsers = computed(() => fileRecipients.value.filter(member => 
 const pageTransitionKey = computed(() => `${activePage.value}:${activePage.value === 'chat' ? chatView.value : 'page'}`)
 const onlineFriends = computed(() => (snapshot.value?.friends || []).filter(friend => friend.online))
 const networkConnected = computed(() => network.value?.status === 'connected')
-const selectedRoomConnected = computed(() => networkConnected.value && network.value?.room_id === selectedRoom.value?.id)
-const selectedRoomPunchReady = computed(() => network.value?.room_id === selectedRoom.value?.id && (network.value?.direct_peers || 0) > 0)
+// The adapter belongs to one account-level mesh. Rooms only decide who may
+// chat, call, and exchange files; selecting a room never restarts Wintun.
+const selectedRoomConnected = computed(() => networkConnected.value)
+const selectedRoomPunchReady = computed(() => (network.value?.direct_peers || 0) > 0)
 const selectedRoomTransportOnly = computed(() => !selectedRoomConnected.value && selectedRoomPunchReady.value && ['starting', 'error', 'transport_only'].includes(network.value?.status || ''))
-const selectedNetworkStatus = computed(() => selectedRoomTransportOnly.value ? 'transport_only' : network.value?.room_id === selectedRoom.value?.id ? network.value?.status || 'stopped' : 'stopped')
+const selectedNetworkStatus = computed(() => selectedRoomTransportOnly.value ? 'transport_only' : network.value?.status || 'stopped')
 const directEndpointLabel = computed(() => selectedRoomPunchReady.value ? Object.values(network.value?.direct_endpoints || {}).join('、') || '已建立直连' : '—')
 const currentDirectEndpointLabel = computed(() => Object.values(network.value?.direct_endpoints || {}).join('、') || '—')
 const isOwner = computed(() => selectedRoom.value?.owner_id === snapshot.value?.me.id)
@@ -192,7 +194,7 @@ async function refresh(silent = true) {
     }
     serviceError.value = state.value.error || ''
     if (!selectedRoomId.value || !rooms.value.some(room => room.id === selectedRoomId.value)) {
-      selectedRoomId.value = state.value.network.room_id || rooms.value[0]?.id || ''
+      selectedRoomId.value = rooms.value[0]?.id || ''
       if (selectedRoomId.value) localStorage.setItem('selectedRoomId', selectedRoomId.value)
       else localStorage.removeItem('selectedRoomId')
     }
@@ -255,10 +257,7 @@ async function updateCloseBehavior(behavior: 'background' | 'exit') {
 function closeWindow() { Quit() }
 
 async function connectRoomAutomatically(roomID: string) {
-  if (state.value?.network.status && state.value.network.status !== 'stopped') {
-    await backend.disconnect()
-  }
-  await backend.connect(roomID)
+  if (state.value?.network.status === 'stopped' || !state.value?.network.status) await backend.connect(roomID)
 }
 
 function openFileTransfer(userID = '') {
@@ -295,7 +294,7 @@ async function createRoom() {
     await refresh()
     await connectRoomAutomatically(room.id)
     await refresh()
-    notify('房间创建成功，虚拟网络正在启动')
+    notify('房间创建成功，全局虚拟网络保持连接')
   } catch (error) { notify(errorText(error), true) } finally { busy.value = false }
 }
 
@@ -312,7 +311,7 @@ async function joinRoom() {
     await refresh()
     await connectRoomAutomatically(room.id)
     await refresh()
-    notify('已加入房间，虚拟网络正在启动')
+    notify('已加入房间，全局虚拟网络保持连接')
   } catch (error) { notify(errorText(error), true) } finally { busy.value = false }
 }
 
@@ -394,18 +393,13 @@ async function leaveRoom() {
 }
 
 async function toggleTunnel() {
-  if (!selectedRoom.value) return
   busy.value = true
   try {
-    if (selectedRoomConnected.value || selectedRoomTransportOnly.value) {
+    if (network.value?.status && network.value.status !== 'stopped') {
       if (voice.active.value) await voice.hangup()
       await backend.disconnect()
     } else {
-      if (network.value && network.value.status !== 'stopped') {
-        if (voice.active.value) await voice.hangup()
-        await backend.disconnect()
-      }
-      await backend.connect(selectedRoom.value.id)
+      await backend.connect(selectedRoom.value?.id || '')
     }
     await refresh(false)
   } catch (error) { notify(errorText(error), true) } finally { busy.value = false }
@@ -614,7 +608,7 @@ async function reconfigure() {
 }
 
 async function removeAccountDevice(deviceID: string) {
-  if (!window.confirm('移除这台设备？该设备的登录会话和房间票据将立即失效。')) return
+  if (!window.confirm('移除这台设备？该设备的登录会话和全局网络票据将立即失效。')) return
   busy.value = true
   try {
     await backend.removeDevice(deviceID)
@@ -694,6 +688,15 @@ function memberEndpoint(member: RoomMemberView) {
 
 function memberDeviceCount(member: RoomMemberView) {
   return new Set((selectedRoom.value?.members || []).filter(item => item.user.id === member.user.id).map(item => item.device_id)).size
+}
+
+function peerPathLabel(path: string) {
+  return path === 'direct' ? 'P2P 直连' : path === 'relay' ? '加密中继' : '正在建立路径'
+}
+
+function peerEndpoint(nodeID: string, path: string) {
+  if (network.value?.direct_endpoints?.[nodeID]) return network.value.direct_endpoints[nodeID]
+  return path === 'relay' ? '经服务器加密中继转发' : path === 'no_path' ? '尚未找到可用传输路径' : '正在协商连接端点'
 }
 
 function transferPerson(item: FileTransfer) {
@@ -803,7 +806,7 @@ onBeforeUnmount(() => {
         <div v-else-if="setupStep === 2" key="account" class="setup-content identity-step">
           <span class="setup-icon"><AppIcon :name="setupRecovery ? 'shield' : 'users'" :size="28" /></span><h1>{{ setupRecovery ? '重置账号密码' : setupMode === 'register' ? '创建玩家账号' : '登录玩家账号' }}</h1><p>{{ setupRecovery ? '使用这台电脑保存的绑定身份验证账号并设置新密码。' : setupMode === 'register' ? '账号名称同时是好友看到的昵称。' : '使用已注册的用户名和密码继续。' }}</p>
           <div v-if="!setupRecovery" class="auth-mode" role="tablist" aria-label="账号操作"><button :class="{ active: setupMode === 'register' }" role="tab" :aria-selected="setupMode === 'register'" @click="setupMode = 'register'">注册账号</button><button :class="{ active: setupMode === 'login' }" role="tab" :aria-selected="setupMode === 'login'" @click="setupMode = 'login'">登录账号</button></div>
-          <div v-else class="recovery-note"><AppIcon name="shield" :size="17" /><span><strong>仅限已绑定电脑</strong><small>重置后会让全部旧登录和房间票据失效。若重装系统或删除了本机身份数据，需要管理员协助恢复。</small></span></div>
+          <div v-else class="recovery-note"><AppIcon name="shield" :size="17" /><span><strong>仅限已绑定电脑</strong><small>重置后会让全部旧登录和全局网络票据失效。若重装系统或删除了本机身份数据，需要管理员协助恢复。</small></span></div>
           <label>用户名<input v-model="setup.username" maxlength="24" pattern="[A-Za-z0-9_]{3,24}" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="输入账号名称"></label><small class="field-help" :class="{ invalid: setup.username.length > 0 && !setupUsernameValid }">3–24 位英文字母、数字或下划线，保存后统一转为小写</small>
           <label>{{ setupRecovery ? '新密码' : '密码' }}<input v-model="setupPassword" type="password" maxlength="64" :autocomplete="setupMode === 'register' || setupRecovery ? 'new-password' : 'current-password'" placeholder="输入 8–64 位密码"></label><small class="field-help" :class="{ invalid: setupPassword.length > 0 && !setupPasswordValid }">密码长度为 8–64 个字符，请妥善保管</small>
           <template v-if="setupMode === 'register' || setupRecovery"><label>确认密码<input v-model="setupPasswordConfirm" type="password" maxlength="64" autocomplete="new-password" placeholder="再次输入密码" @keyup.enter="advanceSetup"></label><small class="field-help" :class="{ invalid: setupPasswordConfirm.length > 0 && setupPasswordConfirm !== setupPassword }">{{ setupPasswordConfirm && setupPasswordConfirm !== setupPassword ? '两次输入的密码不一致' : '再次输入密码以避免输错' }}</small></template>
@@ -846,7 +849,7 @@ onBeforeUnmount(() => {
             <div class="home-main-grid">
               <button class="create-action" @click="showCreate = true"><span class="action-icon"><AppIcon name="plus" :size="26" /></span><div><h2>创建房间</h2><p>建立新的虚拟局域网，邀请好友一起联机。</p></div><b>立即开始 →</b></button>
               <article class="join-action"><span class="action-icon"><AppIcon name="room" :size="25" /></span><h2>加入房间</h2><form @submit.prevent="joinRoom"><input v-model="inviteCode" maxlength="8" autocapitalize="characters" spellcheck="false" placeholder="输入 8 位邀请码"><button class="button outline join-submit" :disabled="inviteCode.trim().length !== 8">确认加入</button></form></article>
-              <article class="current-room-card"><span class="room-visual"><AppIcon name="activity" :size="34" /></span><template v-if="selectedRoom"><div class="room-summary"><span class="card-heading"><small>当前房间</small><h2>{{ selectedRoom.name }}</h2></span><p>{{ selectedMembers.filter(member => member.user.online).length }}/{{ selectedMembers.length }} 人在线 · {{ selectedRoomConnected || selectedRoomTransportOnly ? networkLabel : '尚未连接虚拟网络' }}</p></div><div class="room-actions"><button class="button primary" @click="openChatRoom(selectedRoom.id)">进入房间</button><button class="button secondary" :disabled="busy" @click="toggleTunnel">{{ selectedRoomConnected || selectedRoomTransportOnly ? '断开连接' : '连接房间' }}</button></div></template><div v-else class="room-summary empty"><h2>还没有房间</h2><p>创建或加入房间后，这里会显示联机状态。</p></div></article>
+              <article class="current-room-card"><span class="room-visual"><AppIcon name="activity" :size="34" /></span><template v-if="selectedRoom"><div class="room-summary"><span class="card-heading"><small>当前房间</small><h2>{{ selectedRoom.name }}</h2></span><p>{{ selectedMembers.filter(member => member.user.online).length }}/{{ selectedMembers.length }} 人在线 · {{ networkLabel }}</p></div><div class="room-actions"><button class="button primary" @click="openChatRoom(selectedRoom.id)">进入房间</button><button class="button secondary" :disabled="busy" @click="toggleTunnel">{{ network?.status !== 'stopped' ? '断开全局网络' : '连接全局网络' }}</button></div></template><div v-else class="room-summary empty"><h2>还没有聊天房间</h2><p>{{ networkLabel }}；你仍可在“链接”页查看所有在线设备。</p></div></article>
             </div>
             <aside class="home-side">
               <article class="side-card panel"><header><h3>在线好友</h3><span>{{ onlineFriends.length }} 人在线</span></header><div v-if="onlineFriends.length" class="online-list"><button v-for="friend in onlineFriends.slice(0, 4)" :key="friend.id" @click="choosePage('friends')"><b>{{ initials(friend.display_name) }}</b><span><strong>{{ friend.display_name }}</strong><small>在线 · 可以邀请联机</small></span><i></i></button></div><div v-else class="small-empty">暂时没有在线好友</div><button class="text-link" @click="choosePage('friends')">查看全部好友</button></article>
@@ -886,12 +889,9 @@ onBeforeUnmount(() => {
         </section>
 
         <section v-else-if="activePage === 'links'" class="page links-page">
-          <header class="page-header"><div><span class="page-icon"><AppIcon name="link" :size="24" /></span><div><h1>链接状态</h1><p>查看当前虚拟局域网内每位成员的路径、虚拟 IP 与连接端点。</p></div></div><span class="connection-chip" :class="selectedNetworkStatus"><i></i>{{ networkLabel }}</span></header>
-          <div v-if="!selectedRoom" class="full-empty compact"><span><AppIcon name="link" :size="36" /></span><h1>还没有可查看的链接</h1><p>创建或加入房间后，成员连接信息会显示在这里。</p></div>
-          <template v-else>
-            <div class="link-toolbar panel"><label>当前房间<select :value="selectedRoom.id" @change="chooseRoom(($event.target as HTMLSelectElement).value)"><option v-for="room in rooms" :key="room.id" :value="room.id">{{ room.name }}</option></select></label><div><span><small>本机虚拟 IP</small><strong>{{ selectedRoomConnected ? network?.virtual_ip || '正在分配' : '未连接' }}</strong></span><span><small>P2P 直连</small><strong>{{ network?.direct_peers || 0 }} 条</strong></span><span><small>中继状态</small><strong>{{ network?.relay_available ? '可用' : '未确认' }}</strong></span></div><button class="button primary" :class="{ danger: selectedRoomConnected || selectedRoomTransportOnly }" :disabled="busy" @click="toggleTunnel">{{ selectedRoomConnected || selectedRoomTransportOnly ? '断开链接' : '建立链接' }}</button></div>
-            <section class="link-members panel"><header><div><h2>{{ selectedRoom.name }} 的成员链接</h2><p>{{ selectedMembers.filter(member => member.user.online).length }}/{{ selectedMembers.length }} 人在线</p></div><button v-if="isOwner" class="button secondary" @click="showInvite = true"><AppIcon name="users" :size="16" /> 邀请好友</button></header><div class="link-member-grid"><article v-for="member in selectedMembers" :key="member.user.id"><div class="link-person"><b>{{ initials(member.user.display_name) }}</b><span><strong>{{ member.user.display_name }} <em v-if="member.user.id === snapshot?.me.id">本机</em></strong><small>@{{ member.user.username }} · {{ memberDeviceCount(member) }} 台设备</small></span></div><dl><div><dt>连接方式</dt><dd><i :class="memberPath(member).tone"></i>{{ memberPath(member).label }}</dd></div><div><dt>虚拟 IP</dt><dd>{{ memberPath(member).ip }}</dd></div><div><dt>连接端点</dt><dd>{{ memberEndpoint(member) }}</dd></div></dl></article></div></section>
-          </template>
+          <header class="page-header"><div><span class="page-icon"><AppIcon name="link" :size="24" /></span><div><h1>全局设备链接</h1><p>登录后自动加入同一个虚拟局域网；聊天房间不会改变或重启这些链接。</p></div></div><span class="connection-chip" :class="selectedNetworkStatus"><i></i>{{ currentNetworkLabel }}</span></header>
+          <div class="link-toolbar panel"><label>网络范围<strong>所有已登录设备</strong></label><div><span><small>本机虚拟 IP</small><strong>{{ networkConnected ? network?.virtual_ip || '正在分配' : '未连接' }}</strong></span><span><small>P2P 直连</small><strong>{{ network?.direct_peers || 0 }} 条</strong></span><span><small>中继状态</small><strong>{{ network?.relay_available ? '可用' : '未确认' }}</strong></span></div><button class="button primary" :class="{ danger: network?.status !== 'stopped' }" :disabled="busy" @click="toggleTunnel">{{ network?.status !== 'stopped' ? '断开网络' : '重新连接' }}</button></div>
+          <section class="link-members panel"><header><div><h2>在线设备</h2><p>本机与 {{ network?.peers?.length || 0 }} 台远程设备</p></div></header><div class="link-member-grid"><article><div class="link-person"><b>{{ initials(snapshot?.me.display_name) }}</b><span><strong>{{ snapshot?.me.display_name }} <em>本机</em></strong><small>@{{ snapshot?.me.username }}</small></span></div><dl><div><dt>连接方式</dt><dd><i class="direct"></i>{{ networkConnected ? '本机虚拟网卡' : '尚未连接' }}</dd></div><div><dt>虚拟 IP</dt><dd>{{ networkConnected ? network?.virtual_ip || '正在分配' : '—' }}</dd></div><div><dt>网络范围</dt><dd>全局虚拟局域网</dd></div></dl></article><article v-for="peer in network?.peers || []" :key="peer.node_id"><div class="link-person"><b>{{ initials(peer.name) }}</b><span><strong>{{ peer.name }}</strong><small>设备 {{ peer.node_id.slice(0, 12) }}</small></span></div><dl><div><dt>连接方式</dt><dd><i :class="peer.path"></i>{{ peerPathLabel(peer.path) }}</dd></div><div><dt>虚拟 IP</dt><dd>{{ peer.virtual_ip || '正在分配' }}</dd></div><div><dt>连接端点</dt><dd>{{ peerEndpoint(peer.node_id, peer.path) }}</dd></div></dl></article></div><div v-if="networkConnected && !network?.peers?.length" class="small-empty">暂时没有其他在线设备；好友登录后会自动出现在这里。</div></section>
         </section>
 
         <section v-else class="page settings-page">

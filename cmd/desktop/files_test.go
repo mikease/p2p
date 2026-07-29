@@ -135,10 +135,10 @@ func TestPublicFileTransferReportsDirectRelayAndETA(t *testing.T) {
 	desktop.mu.Lock()
 	desktop.config.UserID = "user-alice"
 	desktop.statusFile = statusPath
-	desktop.network = NetworkState{Status: "connected", RoomID: "room-1"}
+	desktop.network = NetworkState{Status: "connected", RoomID: protocol.GlobalNetworkID}
 	desktop.mu.Unlock()
 	status := protocol.ClientStatus{
-		RoomID: "room-1", NodeID: "node-alice", VirtualIP: "10.231.0.2", Network: "10.231.0.0/16",
+		RoomID: protocol.GlobalNetworkID, NodeID: "node-alice", VirtualIP: "10.231.0.2", Network: "10.231.0.0/16",
 		Peers: []protocol.Peer{{NodeID: "node-bob", VirtualIP: "10.231.0.3"}}, DirectPeers: []string{"node-bob"},
 		RelayAvailable: true, UpdatedAt: time.Now().UTC(),
 	}
@@ -168,7 +168,7 @@ func TestPublicFileTransferReportsDirectRelayAndETA(t *testing.T) {
 	}
 }
 
-func TestReadClientStatusRequiresFreshMatchingRoom(t *testing.T) {
+func TestReadClientStatusRequiresFreshGlobalNetwork(t *testing.T) {
 	desktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatal(err)
@@ -176,7 +176,7 @@ func TestReadClientStatusRequiresFreshMatchingRoom(t *testing.T) {
 	statusPath := filepath.Join(t.TempDir(), "status.json")
 	desktop.mu.Lock()
 	desktop.statusFile = statusPath
-	desktop.network = NetworkState{Status: "connected", RoomID: "room-1"}
+	desktop.network = NetworkState{Status: "connected", RoomID: protocol.GlobalNetworkID}
 	desktop.mu.Unlock()
 	write := func(status protocol.ClientStatus) {
 		encoded, _ := json.Marshal(status)
@@ -184,14 +184,14 @@ func TestReadClientStatusRequiresFreshMatchingRoom(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write(protocol.ClientStatus{RoomID: "room-1", NodeID: "node-a", VirtualIP: "10.231.0.2", UpdatedAt: time.Now().UTC()})
+	write(protocol.ClientStatus{RoomID: protocol.GlobalNetworkID, NodeID: "node-a", VirtualIP: "10.231.0.2", UpdatedAt: time.Now().UTC()})
 	if status, err := desktop.readClientStatus("room-1"); err != nil || status.NodeID != "node-a" {
 		t.Fatalf("fresh status=%#v err=%v", status, err)
 	}
-	if _, err := desktop.readClientStatus("room-2"); err == nil {
-		t.Fatal("mismatching room status was accepted")
+	if status, err := desktop.readClientStatus("room-2"); err != nil || status.NodeID != "node-a" {
+		t.Fatalf("global network was not reusable by another room: status=%#v err=%v", status, err)
 	}
-	write(protocol.ClientStatus{RoomID: "room-1", NodeID: "node-a", VirtualIP: "10.231.0.2", UpdatedAt: time.Now().Add(-time.Minute)})
+	write(protocol.ClientStatus{RoomID: protocol.GlobalNetworkID, NodeID: "node-a", VirtualIP: "10.231.0.2", UpdatedAt: time.Now().Add(-time.Minute)})
 	if _, err := desktop.readClientStatus("room-1"); err == nil {
 		t.Fatal("stale virtual route status was accepted")
 	}

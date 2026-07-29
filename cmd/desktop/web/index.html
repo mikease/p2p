@@ -36,7 +36,7 @@
           <div class="setup-actions"><button class="ghost-button" type="button" data-setup-back>返回</button><button class="primary-button" type="button" data-setup-next>下一步</button></div>
         </div>
         <div class="setup-step hidden" data-setup-step="3">
-          <p class="eyebrow">STEP 03 · READY CHECK</p><h1>检查联机环境</h1><p class="setup-copy">首次连接房间时程序会启动虚拟网卡。这里先确认安装组件和运行权限。</p>
+          <p class="eyebrow">STEP 03 · READY CHECK</p><h1>检查联机环境</h1><p class="setup-copy">登录后程序会自动启动全局虚拟网卡。这里先确认安装组件和运行权限。</p>
           <div class="preflight-list">
             <div><i id="setupRuntimeDot"></i><span><strong>联机核心与 Wintun</strong><small id="setupRuntimeText">正在检测…</small></span></div>
             <div><i id="setupAdminDot"></i><span><strong>管理员权限</strong><small id="setupAdminText">正在检测…</small></span></div>
@@ -99,7 +99,7 @@
         <div class="page-toolbar"><div><label>当前房间<select id="roomSwitcher"></select></label></div><div><button id="roomInviteFriendButton" class="ghost-button" type="button">邀请好友</button><button id="roomCreateButton" class="primary-button compact" type="button">＋ 新建房间</button></div></div>
         <section id="emptyRoom" class="empty-state"><div class="empty-icon">⌁</div><h3>还没有联机房间</h3><p>创建房间或使用邀请码加入朋友，网络连接会自动完成。</p><div><button class="primary-button" data-create-room type="button">创建房间</button><button class="ghost-button" data-join-room type="button">输入邀请码</button></div></section>
         <section id="roomView" class="room-view hidden">
-          <div class="room-hero"><div class="room-symbol">⌁</div><div class="room-hero-copy"><div><span id="roomRole" class="role-chip">房主</span><span id="roomReadyChip" class="ready-chip">等待连接</span></div><h1 id="roomName">房间名称</h1><p id="roomReadyMessage">连接虚拟网络后即可开始游戏</p></div><button id="connectButton" class="connect-button"><i></i><span>连接房间</span></button></div>
+          <div class="room-hero"><div class="room-symbol">⌁</div><div class="room-hero-copy"><div><span id="roomRole" class="role-chip">房主</span><span id="roomReadyChip" class="ready-chip">等待连接</span></div><h1 id="roomName">房间名称</h1><p id="roomReadyMessage">全局虚拟网络连接后即可开始游戏</p></div><button id="connectButton" class="connect-button"><i></i><span>连接全局网络</span></button></div>
           <div class="room-toolbar"><div class="invite-box"><span>房间邀请码</span><strong id="inviteCode">--------</strong><button id="copyInviteButton" title="复制邀请码">复制</button></div><div class="ip-box"><span>我的虚拟 IP</span><strong id="virtualIP">连接后分配</strong></div></div>
           <div class="content-header"><div><h3>房间成员</h3><p id="memberSummary">在线成员会自动建立连接</p></div><span id="directCount">0 条直连路径</span></div>
           <div id="memberGrid" class="member-grid"></div>
@@ -128,7 +128,7 @@
       <section id="page-settings" class="app-page hidden">
         <div class="settings-grid">
           <section class="settings-card"><div class="card-heading"><div><p class="eyebrow">ACCOUNT</p><h3>账号与服务器</h3></div></div><dl><div><dt>当前账号</dt><dd id="settingsAccount">—</dd></div><div><dt>协调服务器</dt><dd id="settingsCoordinator">—</dd></div><div><dt>STUN</dt><dd id="settingsSTUN">—</dd></div><div><dt>中继</dt><dd id="settingsRelay">—</dd></div><div><dt>虚拟网卡</dt><dd id="settingsTun">VirtualLAN</dd></div></dl><button id="reconfigureButton" class="danger-outline" type="button">重新配置或切换账号</button></section>
-          <section class="settings-card"><div class="card-heading"><div><p class="eyebrow">SYSTEM CHECK</p><h3>联机环境</h3></div><button id="settingsRecheckButton" type="button">重新检测</button></div><div class="preflight-list settings-preflight"><div><i id="settingsRuntimeDot"></i><span><strong>联机核心与 Wintun</strong><small id="settingsRuntimeText">正在检测…</small></span></div><div><i id="settingsAdminDot"></i><span><strong>管理员权限</strong><small id="settingsAdminText">正在检测…</small></span></div><div><i id="settingsTunnelDot"></i><span><strong>虚拟网络</strong><small id="settingsTunnelText">尚未连接房间</small></span></div></div></section>
+          <section class="settings-card"><div class="card-heading"><div><p class="eyebrow">SYSTEM CHECK</p><h3>联机环境</h3></div><button id="settingsRecheckButton" type="button">重新检测</button></div><div class="preflight-list settings-preflight"><div><i id="settingsRuntimeDot"></i><span><strong>联机核心与 Wintun</strong><small id="settingsRuntimeText">正在检测…</small></span></div><div><i id="settingsAdminDot"></i><span><strong>管理员权限</strong><small id="settingsAdminText">正在检测…</small></span></div><div><i id="settingsTunnelDot"></i><span><strong>虚拟网络</strong><small id="settingsTunnelText">全局虚拟网络尚未连接</small></span></div></div></section>
         </div>
         <section class="diagnostic-card"><div class="card-heading"><div><p class="eyebrow">DIAGNOSTICS</p><h3>连接诊断</h3></div><span>仅在排查问题时查看</span></div><div class="diagnostic-summary"><span>当前状态<strong id="diagnosticStatus">未连接</strong></span><span>虚拟 IP<strong id="diagnosticIP">—</strong></span><span>直连数量<strong id="diagnosticDirect">0</strong></span><span>中继状态<strong id="diagnosticRelay">未知</strong></span></div><pre id="networkLogs">等待连接…</pre></section>
       </section>

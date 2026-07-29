@@ -116,6 +116,48 @@ func TestLiveMembershipAndPinnedPublicKeyAuthorizeDataPlane(t *testing.T) {
 	}
 }
 
+func TestGlobalNetworkHeartbeatsConnectAccountsWithoutSharedRoom(t *testing.T) {
+	socialStore, _ := social.NewStore("")
+	alice := registerServerTestUser(t, socialStore, "global_alice", "device-global-alice", 21)
+	bob := registerServerTestUser(t, socialStore, "global_bob", "device-global-bob", 22)
+	aliceID, _ := socialStore.Authenticate(alice.Token)
+	bobID, _ := socialStore.Authenticate(bob.Token)
+	aliceKey := base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{21}, 32))
+	bobKey := base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{22}, 32))
+	aliceGrant, err := socialStore.GlobalNetworkDeviceAccessWithIdentity(aliceID, "device-global-alice", aliceKey, base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{21}, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobGrant, err := socialStore.GlobalNetworkDeviceAccessWithIdentity(bobID, "device-global-bob", bobKey, base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{22}, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, _ := ticket.New(strings.Repeat("z", 32), 10*time.Minute)
+	aliceTicket, _ := manager.IssueAuthorized(protocol.GlobalNetworkID, "device-global-alice", aliceID, aliceGrant.AccessVersion, aliceGrant.AccountVersion)
+	bobTicket, _ := manager.IssueAuthorized(protocol.GlobalNetworkID, "device-global-bob", bobID, bobGrant.AccessVersion, bobGrant.AccountVersion)
+	handler := (&HTTP{Store: NewStore(time.Minute), Social: &social.API{Store: socialStore}, Tickets: manager}).Handler()
+	heartbeat := func(nodeID, name, publicKey, signed string) protocol.HeartbeatResponse {
+		body, _ := json.Marshal(protocol.HeartbeatRequest{Room: protocol.GlobalNetworkID, NodeID: nodeID, Name: name, PublicKey: publicKey})
+		request := httptest.NewRequest(http.MethodPost, "/v1/heartbeat", bytes.NewReader(body))
+		request.Header.Set("Authorization", "Bearer "+signed)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusOK {
+			t.Fatalf("heartbeat %s status=%d body=%s", nodeID, response.Code, response.Body.String())
+		}
+		var result protocol.HeartbeatResponse
+		if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	heartbeat("device-global-alice", "Alice", aliceKey, aliceTicket.Token)
+	result := heartbeat("device-global-bob", "Bob", bobKey, bobTicket.Token)
+	if len(result.Peers) != 1 || result.Peers[0].NodeID != "device-global-alice" || result.Peers[0].VirtualIP == result.VirtualIP {
+		t.Fatalf("global peer snapshot=%#v", result)
+	}
+}
+
 func TestAdminRevocationInvalidatesSessionsAndRoomTickets(t *testing.T) {
 	socialStore, _ := social.NewStore("")
 	session := registerServerTestUser(t, socialStore, "bob_admin", "device-bob-admin", 4)

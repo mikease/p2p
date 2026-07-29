@@ -136,7 +136,7 @@ export function useVoice(options: {
     const room = options.getRoom(); const app = options.getState(); const self = me()
     const targets = users.filter((user, index) => user.id !== self?.id && users.findIndex(item => item.id === user.id) === index)
     if (!room || !self || state.status !== 'idle' || !targets.length) return
-    if (app?.network.status !== 'connected' || app.network.room_id !== room.id) { options.notify('请先连接当前房间，再发起语音通话'); return }
+    if (app?.network.status !== 'connected') { options.notify('全局虚拟网络尚未连接，暂时不能发起语音通话'); return }
     Object.assign(state, { status: 'connecting', callID: newID('call'), roomID: room.id, peerName: targets.length > 1 ? `群组语音（${targets.length + 1} 人）` : targets[0].display_name, participants: [self, ...targets.map(participant)], muted: false, speakerMuted: false, startedAt: 0, quality: '正在准备麦克风' })
     const callID = state.callID
     try {
@@ -198,7 +198,7 @@ export function useVoice(options: {
     if (!signal?.call_id || !signal.sender?.id || !signal.payload) return
     if (signal.kind === 'invite') {
       const app = options.getState(); const room = app?.snapshot?.rooms.find(item => item.id === signal.room_id); const member = room?.members.find(item => item.user.id === signal.sender.id)
-      if (!room || !member || app?.network.status !== 'connected' || app.network.room_id !== room.id) return
+      if (!room || !member || app?.network.status !== 'connected') return
       if (state.callID === signal.call_id && signal.payload.mesh) {
         if (!localStream || state.status === 'incoming') pendingMesh.set(signal.sender.id, signal)
         else try { await answerInvite(signal) } catch { /* initiator will time out */ }
@@ -257,7 +257,7 @@ export function useVoice(options: {
     localStorage.setItem('voiceSpeaker', state.speakerID)
     try { await Promise.all([...peers.values()].map(peer => (peer.audio as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }).setSinkId?.(state.speakerID))) } catch (error) { options.notify(`切换扬声器失败：${errorMessage(error)}`) }
   }
-  function validateNetwork() { if (state.status !== 'idle') { const network = options.getState()?.network; if (network?.status !== 'connected' || network.room_id !== state.roomID || !network.virtual_ip) finish('虚拟局域网已断开，语音通话结束', false) } }
+  function validateNetwork() { if (state.status !== 'idle') { const network = options.getState()?.network; if (network?.status !== 'connected' || !network.virtual_ip) finish('虚拟局域网已断开，语音通话结束', false) } }
   function dispose() { finish('', false) }
 
   return { state, active, connected, incoming, statusLabel, microphones, speakers, remoteAudio, refreshDevices, startCall, startGroupCall, acceptCall, rejectCall, hangup, handleSignal, toggleMute, toggleSpeaker, changeMicrophone, applySpeaker, validateNetwork, dispose }

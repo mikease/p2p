@@ -1161,6 +1161,42 @@ func (s *Store) RoomDeviceAccessWithIdentity(actorID, roomID, nodeID, publicKey,
 	return DataPlaneGrant{AccessVersion: version, AccountVersion: user.SecurityVersion}, nil
 }
 
+// GlobalNetworkDeviceAccessWithIdentity authorizes a registered device for the
+// account-level mesh. It intentionally does not require room membership:
+// rooms are chat and sharing permission groups, not separate virtual networks.
+func (s *Store) GlobalNetworkDeviceAccessWithIdentity(actorID, nodeID, publicKey, credential string) (DataPlaneGrant, error) {
+	if !validDevicePublicKey(publicKey) {
+		return DataPlaneGrant{}, ErrRoomAccessDenied
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user := s.state.Users[actorID]
+	if user == nil || user.Disabled {
+		return DataPlaneGrant{}, ErrUnauthorized
+	}
+	device, exists := userDevice(user, nodeID)
+	if !exists {
+		return DataPlaneGrant{}, ErrRoomAccessDenied
+	}
+	if device.PublicKey == "" {
+		credentialHash, hashErr := hashCredential(credential)
+		if hashErr != nil || subtle.ConstantTimeCompare([]byte(device.CredentialHash), []byte(credentialHash)) != 1 {
+			return DataPlaneGrant{}, ErrRoomAccessDenied
+		}
+		device.PublicKey = publicKey
+		if user.Devices == nil {
+			user.Devices = make(map[string]Device)
+		}
+		user.Devices[nodeID] = device
+		if err := s.saveLocked(); err != nil {
+			return DataPlaneGrant{}, err
+		}
+	} else if subtle.ConstantTimeCompare([]byte(device.PublicKey), []byte(publicKey)) != 1 {
+		return DataPlaneGrant{}, ErrRoomAccessDenied
+	}
+	return DataPlaneGrant{AccessVersion: protocol.GlobalNetworkAccessVersion, AccountVersion: user.SecurityVersion}, nil
+}
+
 func (s *Store) roomDeviceAccessLocked(actorID, roomID, nodeID string) (uint64, error) {
 	user := s.state.Users[actorID]
 	if user == nil || user.Disabled {
@@ -1711,6 +1747,19 @@ func SanitizeFileName(name string) string {
 
 func (s *Store) authorizeTicketLocked(userID, roomID, nodeID string, accessVersion, accountVersion uint64, publicKey string) error {
 	user := s.state.Users[userID]
+	if roomID == protocol.GlobalNetworkID {
+		if user == nil || user.Disabled || accessVersion != protocol.GlobalNetworkAccessVersion || user.SecurityVersion != accountVersion {
+			return ErrRoomAccessDenied
+		}
+		device, exists := userDevice(user, nodeID)
+		if !exists {
+			return ErrRoomAccessDenied
+		}
+		if publicKey != "" && (device.PublicKey == "" || subtle.ConstantTimeCompare([]byte(device.PublicKey), []byte(publicKey)) != 1) {
+			return ErrRoomAccessDenied
+		}
+		return nil
+	}
 	room := s.state.Rooms[roomID]
 	if user == nil || user.Disabled || room == nil {
 		return ErrRoomAccessDenied

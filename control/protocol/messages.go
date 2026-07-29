@@ -3,11 +3,16 @@ package protocol
 import "time"
 
 const (
-	MaxRoomLength          = 128
-	MaxNodeIDLength        = 128
-	MaxNameLength          = 64
-	MaxCandidates          = 64
-	MaxCandidateAddrLength = 128
+	// GlobalNetworkID is the single account-level mesh joined by every signed-in
+	// device. Rooms remain social/chat permission groups and never select the
+	// virtual adapter or its address space.
+	GlobalNetworkID                   = "mesh-global"
+	GlobalNetworkAccessVersion uint64 = 1
+	MaxRoomLength                     = 128
+	MaxNodeIDLength                   = 128
+	MaxNameLength                     = 64
+	MaxCandidates                     = 64
+	MaxCandidateAddrLength            = 128
 )
 
 // Candidate is an address at which a node might be reachable directly.

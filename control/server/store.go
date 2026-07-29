@@ -1,10 +1,14 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,6 +31,19 @@ type Store struct {
 	leaseSeen map[string]time.Time
 	leaseTTL  time.Duration
 	free      []netip.Addr
+	leasePath string
+}
+
+type leaseState struct {
+	Prefix string        `json:"prefix"`
+	Leases []leaseRecord `json:"leases"`
+}
+
+type leaseRecord struct {
+	Scope    string    `json:"scope"`
+	NodeID   string    `json:"node_id"`
+	Address  string    `json:"address"`
+	LastSeen time.Time `json:"last_seen"`
 }
 
 func NewStore(ttl time.Duration) *Store {
@@ -38,22 +55,35 @@ func NewStore(ttl time.Duration) *Store {
 }
 
 func NewStoreWithPrefix(ttl time.Duration, prefix netip.Prefix) (*Store, error) {
+	return NewStoreWithPersistentLeases(ttl, prefix, "")
+}
+
+// NewStoreWithPersistentLeases restores virtual IP allocations from disk.
+// Global mesh leases are never reclaimed, so a device keeps its address across
+// coordinator restarts and ordinary periods offline.
+func NewStoreWithPersistentLeases(ttl time.Duration, prefix netip.Prefix, leasePath string) (*Store, error) {
 	prefix = prefix.Masked()
 	if !prefix.Addr().Is4() || prefix.Bits() > 30 {
 		return nil, fmt.Errorf("virtual IP pool must be an IPv4 prefix of /30 or larger")
 	}
-	return &Store{
+	store := &Store{
 		rooms: make(map[string]map[string]protocol.Peer), ttl: ttl, now: time.Now,
 		prefix: prefix, next: prefix.Addr().Next(), leases: make(map[string]netip.Addr),
-		leaseSeen: make(map[string]time.Time), leaseTTL: 24 * time.Hour,
-	}, nil
+		leaseSeen: make(map[string]time.Time), leaseTTL: 24 * time.Hour, leasePath: strings.TrimSpace(leasePath),
+	}
+	if err := store.loadLeases(); err != nil {
+		return nil, err
+	}
+	return store, nil
 }
 
 func (s *Store) Heartbeat(req protocol.HeartbeatRequest) (protocol.HeartbeatResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	s.reclaimLeases(now)
+	if err := s.reclaimLeases(now); err != nil {
+		return protocol.HeartbeatResponse{}, err
+	}
 	room := s.rooms[req.Room]
 	if room == nil {
 		room = make(map[string]protocol.Peer)
@@ -98,6 +128,12 @@ func (s *Store) virtualIP(room, nodeID string, now time.Time) (netip.Addr, error
 		s.free = s.free[:len(s.free)-1]
 		s.leases[key] = ip
 		s.leaseSeen[key] = now
+		if err := s.saveLeasesLocked(); err != nil {
+			delete(s.leases, key)
+			delete(s.leaseSeen, key)
+			s.free = append(s.free, ip)
+			return netip.Addr{}, err
+		}
 		return ip, nil
 	}
 	// The first and last IPv4 addresses in a prefix are not assigned so the
@@ -110,20 +146,133 @@ func (s *Store) virtualIP(room, nodeID string, now time.Time) (netip.Addr, error
 	s.next = s.next.Next()
 	s.leases[key] = ip
 	s.leaseSeen[key] = now
+	if err := s.saveLeasesLocked(); err != nil {
+		delete(s.leases, key)
+		delete(s.leaseSeen, key)
+		s.next = ip
+		return netip.Addr{}, err
+	}
 	return ip, nil
 }
 
-func (s *Store) reclaimLeases(now time.Time) {
+func (s *Store) reclaimLeases(now time.Time) error {
+	changed := false
 	for key, seen := range s.leaseSeen {
+		if strings.HasPrefix(key, protocol.GlobalNetworkID+"\x00") {
+			continue
+		}
 		if now.Sub(seen) <= s.leaseTTL {
 			continue
 		}
 		if ip, exists := s.leases[key]; exists {
 			s.free = append(s.free, ip)
 			delete(s.leases, key)
+			changed = true
 		}
 		delete(s.leaseSeen, key)
 	}
+	if changed {
+		return s.saveLeasesLocked()
+	}
+	return nil
+}
+
+func (s *Store) loadLeases() error {
+	if s.leasePath == "" {
+		return nil
+	}
+	encoded, err := os.ReadFile(s.leasePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read virtual IP leases: %w", err)
+	}
+	var state leaseState
+	if err := json.Unmarshal(encoded, &state); err != nil {
+		return fmt.Errorf("decode virtual IP leases: %w", err)
+	}
+	if state.Prefix != "" && state.Prefix != s.prefix.String() {
+		return fmt.Errorf("virtual IP lease prefix %s does not match configured pool %s", state.Prefix, s.prefix)
+	}
+	used := make(map[netip.Addr]struct{}, len(state.Leases))
+	first, last := s.prefix.Addr(), lastAddress(s.prefix)
+	for _, record := range state.Leases {
+		ip, parseErr := netip.ParseAddr(record.Address)
+		if parseErr != nil || !ip.Is4() || !s.prefix.Contains(ip) || ip == first || ip == last || record.Scope == "" || record.NodeID == "" {
+			return fmt.Errorf("invalid persisted virtual IP lease for %q", record.NodeID)
+		}
+		if _, duplicate := used[ip]; duplicate {
+			return fmt.Errorf("duplicate persisted virtual IP lease %s", ip)
+		}
+		key := record.Scope + "\x00" + record.NodeID
+		if _, duplicate := s.leases[key]; duplicate {
+			return fmt.Errorf("duplicate persisted virtual IP device %q", record.NodeID)
+		}
+		used[ip] = struct{}{}
+		s.leases[key] = ip
+		s.leaseSeen[key] = record.LastSeen
+	}
+	for s.prefix.Contains(s.next) && s.next != last {
+		if _, exists := used[s.next]; !exists {
+			break
+		}
+		s.next = s.next.Next()
+	}
+	return nil
+}
+
+func (s *Store) saveLeasesLocked() error {
+	if s.leasePath == "" {
+		return nil
+	}
+	records := make([]leaseRecord, 0, len(s.leases))
+	for key, ip := range s.leases {
+		scope, nodeID, ok := strings.Cut(key, "\x00")
+		if !ok {
+			continue
+		}
+		records = append(records, leaseRecord{Scope: scope, NodeID: nodeID, Address: ip.String(), LastSeen: s.leaseSeen[key]})
+	}
+	sort.Slice(records, func(i, j int) bool {
+		if records[i].Scope == records[j].Scope {
+			return records[i].NodeID < records[j].NodeID
+		}
+		return records[i].Scope < records[j].Scope
+	})
+	encoded, err := json.MarshalIndent(leaseState{Prefix: s.prefix.String(), Leases: records}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode virtual IP leases: %w", err)
+	}
+	directory := filepath.Dir(s.leasePath)
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return fmt.Errorf("create virtual IP lease directory: %w", err)
+	}
+	temporary, err := os.CreateTemp(directory, ".virtual-ip-leases-*.tmp")
+	if err != nil {
+		return err
+	}
+	temporaryPath := temporary.Name()
+	defer os.Remove(temporaryPath)
+	if err := temporary.Chmod(0o600); err != nil {
+		temporary.Close()
+		return err
+	}
+	if _, err := temporary.Write(encoded); err != nil {
+		temporary.Close()
+		return err
+	}
+	if err := temporary.Sync(); err != nil {
+		temporary.Close()
+		return err
+	}
+	if err := temporary.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(temporaryPath, s.leasePath); err != nil {
+		return fmt.Errorf("replace virtual IP leases: %w", err)
+	}
+	return nil
 }
 
 func lastAddress(prefix netip.Prefix) netip.Addr {

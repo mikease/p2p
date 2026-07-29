@@ -641,7 +641,7 @@ func (d *Desktop) pauseFileTransfersForNetwork() {
 	for _, job := range d.fileJobs {
 		if job.Direction == "incoming" && job.Status == "transferring" {
 			job.Status = "paused"
-			job.Error = "网络已断开，可重新连接房间后继续"
+			job.Error = "全局虚拟网络已断开，重新连接后可继续"
 			job.UpdatedAt = time.Now().UTC()
 			if job.Cancel != nil {
 				cancels = append(cancels, job.Cancel)
@@ -649,7 +649,7 @@ func (d *Desktop) pauseFileTransfersForNetwork() {
 		} else if job.Direction == "outgoing" && (job.Status == "waiting" || job.Status == "accepted") {
 			job.PreviousStatus = job.Status
 			job.Status = "paused"
-			job.Error = "网络已断开，重新连接该房间后会自动恢复"
+			job.Error = "全局虚拟网络已断开，重新连接后会自动恢复"
 			job.UpdatedAt = time.Now().UTC()
 		}
 	}
@@ -678,7 +678,7 @@ func (d *Desktop) restoreFileOffers(roomID string) {
 		return
 	}
 	d.mu.Lock()
-	connected := d.network.Status == "connected" && d.network.RoomID == roomID
+	connected := d.network.Status == "connected" && d.network.RoomID == protocol.GlobalNetworkID
 	d.mu.Unlock()
 	if !connected {
 		_ = d.fileServer.Close()
@@ -691,7 +691,7 @@ func (d *Desktop) restoreFileOffers(roomID string) {
 	}
 	offers := make([]pendingOffer, 0)
 	for id, job := range d.fileJobs {
-		if job.Direction == "outgoing" && job.RoomID == roomID && job.Status == "paused" && job.SourcePath != "" {
+		if job.Direction == "outgoing" && (roomID == "" || job.RoomID == roomID) && job.Status == "paused" && job.SourcePath != "" {
 			offers = append(offers, pendingOffer{id: id, source: filetransfer.Source{Manifest: job.Manifest, Path: job.SourcePath, ModTime: job.SourceModTime}})
 		}
 	}
@@ -784,7 +784,7 @@ func (d *Desktop) publicFileTransferWithStatus(transfer social.FileTransferView,
 }
 
 func (d *Desktop) fileTransportPath(transfer social.FileTransferView, status protocol.ClientStatus) string {
-	if status.RoomID != transfer.RoomID || status.NodeID == "" {
+	if status.RoomID != protocol.GlobalNetworkID || status.NodeID == "" {
 		return "offline"
 	}
 	d.mu.Lock()
@@ -880,7 +880,7 @@ func (d *Desktop) readClientStatus(roomID string) (protocol.ClientStatus, error)
 	network := d.network
 	d.mu.Unlock()
 	if statusPath == "" || network.Status != "connected" {
-		return protocol.ClientStatus{}, errors.New("请先连接当前房间的虚拟网络")
+		return protocol.ClientStatus{}, errors.New("全局虚拟网络尚未连接")
 	}
 	encoded, err := os.ReadFile(statusPath)
 	if err != nil {
@@ -888,10 +888,10 @@ func (d *Desktop) readClientStatus(roomID string) (protocol.ClientStatus, error)
 	}
 	var status protocol.ClientStatus
 	if err := json.Unmarshal(encoded, &status); err != nil || status.NodeID == "" || net.ParseIP(status.VirtualIP) == nil || time.Since(status.UpdatedAt) > 8*time.Second {
-		return protocol.ClientStatus{}, errors.New("虚拟路由状态已失效，请重新连接房间")
+		return protocol.ClientStatus{}, errors.New("虚拟路由状态已失效，请重新连接全局网络")
 	}
-	if roomID != "" && status.RoomID != roomID {
-		return protocol.ClientStatus{}, errors.New("请先连接文件所在的房间")
+	if status.RoomID != protocol.GlobalNetworkID {
+		return protocol.ClientStatus{}, errors.New("当前客户端仍在使用旧版房间网络，请更新并重新连接")
 	}
 	return status, nil
 }
