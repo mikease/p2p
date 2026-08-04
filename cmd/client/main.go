@@ -10,67 +10,77 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	quic "github.com/quic-go/quic-go"
 	"golang.org/x/net/websocket"
 	"virtual-lan/client/device"
+	"virtual-lan/client/gameprofile"
 	"virtual-lan/client/routing"
 	virtualtun "virtual-lan/client/tun"
 	"virtual-lan/control/protocol"
 	"virtual-lan/transport/candidates"
+	"virtual-lan/transport/icetransport"
 	"virtual-lan/transport/packet"
 	"virtual-lan/transport/pathmanager"
+	"virtual-lan/transport/portmapping"
+	relaytransport "virtual-lan/transport/relay"
+	"virtual-lan/transport/relaypath"
 	"virtual-lan/transport/stun"
 	"virtual-lan/tunnel/secure"
 	overlaywg "virtual-lan/tunnel/wireguard"
 )
 
 type app struct {
-	room          string
-	nodeID        string
-	name          string
-	token         string
-	coordURL      string
-	conn          *net.UDPConn
-	relay         *net.UDPAddr
-	relayWSURL    string
-	candidates    []protocol.Candidate
-	candidatesMu  sync.RWMutex
-	stunServers   string
-	stunMu        sync.Mutex
-	stunWaiters   map[[12]byte]stunWaiter
-	paths         *pathmanager.Manager
-	http          *http.Client
-	logger        *log.Logger
-	disableDirect bool
-	publicKey     string
-	identity      *device.Identity
-	crypto        *secure.Manager
-	routes        *routing.Table
-	tunEnabled    bool
-	tunName       string
-	tunDLL        string
-	tunMu         sync.RWMutex
-	wgEngine      *overlaywg.Engine
-	tunStarted    bool
-	tunAddress    netip.Addr
-	tunNetwork    netip.Prefix
-	tunError      string
-	minecraftLAN  bool
-	tunUpdates    chan struct{}
-	tunWG         sync.WaitGroup
-	announcedNet  string
+	room            string
+	nodeID          string
+	name            string
+	token           string
+	coordURL        string
+	conn            *net.UDPConn
+	relays          map[string]*relayRuntime
+	relayPaths      *relaypath.Manager
+	candidates      []protocol.Candidate
+	candidatesMu    sync.RWMutex
+	stunServers     string
+	stunMu          sync.Mutex
+	stunWaiters     map[[12]byte]stunWaiter
+	paths           *pathmanager.Manager
+	http            *http.Client
+	logger          *log.Logger
+	disableDirect   bool
+	publicKey       string
+	identity        *device.Identity
+	crypto          *secure.Manager
+	routes          *routing.Table
+	tunEnabled      bool
+	tunName         string
+	tunDLL          string
+	tunMu           sync.RWMutex
+	wgEngine        *overlaywg.Engine
+	tunStarted      bool
+	tunAddress      netip.Addr
+	tunNetwork      netip.Prefix
+	tunError        string
+	minecraftLAN    bool
+	gameProfiles    []gameprofile.Profile
+	gameRoutes      []string
+	gameRoutesReady bool
+	tunUpdates      chan struct{}
+	tunWG           sync.WaitGroup
+	announcedNet    string
 
 	peersMu sync.RWMutex
 	peers   map[string]protocol.Peer
@@ -80,10 +90,21 @@ type app struct {
 	ticketFile   string
 	statusFile   string
 	relayMu      sync.RWMutex
-	relayLastAck time.Time
-	relayWS      *websocket.Conn
-	relayWSAck   time.Time
-	relayWSWrite sync.Mutex
+	messagesSent atomic.Uint64
+	messagesRecv atomic.Uint64
+	portMapper   *portmapping.Manager
+	portMapOn    bool
+	portMapError string
+	ice          *icetransport.Manager
+}
+
+type relayRuntime struct {
+	endpoint  relaypath.Endpoint
+	udp       *net.UDPAddr
+	ws        *websocket.Conn
+	wsWrite   sync.Mutex
+	quic      *quic.Conn
+	quicWrite sync.Mutex
 }
 
 type stunWaiter struct {
@@ -100,11 +121,12 @@ func main() {
 	statePath := flag.String("state", defaultIdentityPath(), "path to the persistent device identity")
 	listen := flag.String("listen", ":0", "shared UDP listen address")
 	stunServers := flag.String("stun", "", "comma-separated STUN UDP addresses, for example primary:3478,backup:19302")
-	relayServer := flag.String("relay", "", "comma-separated relay addresses; supports host:3479 and wss://host/v1/relay")
+	relayServer := flag.String("relay", "", "comma-separated UDP, QUIC and WSS relay addresses with optional id/region/priority query parameters")
 	disableDirect := flag.Bool("disable-direct", false, "disable direct probing to test relay fallback")
 	tunEnabled := flag.Bool("tun", false, "enable the Windows Wintun virtual adapter")
 	tunName := flag.String("tun-name", "VirtualLAN", "virtual adapter name")
 	tunDLL := flag.String("wintun-dll", `third_party\wintun\bin\amd64\wintun.dll`, "path to the official signed wintun.dll")
+	repairWintun := flag.Bool("repair-wintun", false, "verify and repair the owned Windows Wintun adapter, then exit")
 	token := flag.String("token", os.Getenv("VIRTUAL_LAN_TOKEN"), "shared coordinator and relay token")
 	ticketFile := flag.String("ticket-file", "", "optional file containing a renewable scoped room ticket")
 	message := flag.String("message", "", "optional message sent periodically to every peer")
@@ -112,7 +134,28 @@ func main() {
 	runFor := flag.Duration("run-for", 0, "exit after this duration; zero runs until interrupted")
 	stopFile := flag.String("stop-file", "", "optional file whose creation requests a graceful shutdown")
 	statusFile := flag.String("status-file", "", "optional atomically updated virtual network status file")
+	portMappingEnabled := flag.Bool("port-mapping", true, "automatically request an optional UPnP, NAT-PMP or PCP UDP mapping")
+	iceEnabled := flag.Bool("ice", true, "enable target-scoped RFC ICE with IPv4 and IPv6 candidates")
+	gameProfileIDs := flag.String("game-profiles", "minecraft-java,minecraft-bedrock,factorio,source,terraria", "comma-separated built-in LAN game profiles")
 	flag.Parse()
+	if *repairWintun {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		report, err := virtualtun.RepairWintun(ctx, *tunDLL, *tunName)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "repair Wintun:", err)
+			os.Exit(1)
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(report); err != nil {
+			fmt.Fprintln(os.Stderr, "encode Wintun repair report:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	gameProfiles, err := gameprofile.Parse(*gameProfileIDs)
+	if err != nil {
+		log.Fatalf("game profiles: %v", err)
+	}
 
 	identity, err := device.LoadOrCreate(*statePath)
 	if err != nil {
@@ -143,7 +186,7 @@ func main() {
 	defer conn.Close()
 	logger := log.New(os.Stdout, fmt.Sprintf("client[%s]: ", *name), log.LstdFlags|log.Lmicroseconds)
 
-	relayAddr, relayWSURL, err := parseRelayServers(*relayServer)
+	relayEndpoints, relays, err := parseRelayEndpoints(*relayServer)
 	if err != nil {
 		logger.Fatal(err)
 	}
@@ -165,7 +208,7 @@ func main() {
 
 	a := &app{
 		room: *room, nodeID: *nodeID, name: *name, token: *token,
-		coordURL: strings.TrimRight(*coordinator, "/"), conn: conn, relay: relayAddr, relayWSURL: relayWSURL,
+		coordURL: strings.TrimRight(*coordinator, "/"), conn: conn, relays: relays, relayPaths: relaypath.New(relayEndpoints, 12*time.Second),
 		candidates: localCandidates, stunServers: *stunServers, stunWaiters: make(map[[12]byte]stunWaiter), paths: pathmanager.New(15 * time.Second),
 		http: &http.Client{Timeout: 5 * time.Second}, logger: logger, disableDirect: *disableDirect,
 		publicKey: identity.PublicKey(), identity: identity, crypto: cryptoManager,
@@ -173,11 +216,41 @@ func main() {
 		peers:      make(map[string]protocol.Peer),
 		tunUpdates: make(chan struct{}, 1),
 		roomTicket: roomTicket, ticketFile: *ticketFile, statusFile: *statusFile,
+		portMapOn:    *portMappingEnabled,
+		gameProfiles: gameProfiles, gameRoutes: gameprofile.Routes(gameProfiles),
+	}
+	if *portMappingEnabled {
+		a.portMapper, err = portmapping.New(uint16(localPort), func(format string, args ...any) {
+			logger.Printf("port mapping: "+format, args...)
+		})
+		if err != nil {
+			a.portMapError = err.Error()
+			logger.Printf("port mapping unavailable: %v", err)
+		}
 	}
 	logger.Printf("node=%s UDP=%s room=%s encrypted=true candidates=%v", a.nodeID, conn.LocalAddr(), a.room, a.candidates)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	if *iceEnabled && !*disableDirect {
+		a.ice, err = icetransport.New(ctx, icetransport.Config{
+			NodeID: a.nodeID, STUNServers: parseSTUNServers(*stunServers),
+			OnPacket: func(peerID string, datagram []byte) {
+				value, decodeErr := packet.Decode(datagram)
+				if decodeErr != nil || value.Room != a.room || value.Source != peerID || (value.Target != "" && value.Target != a.nodeID) {
+					return
+				}
+				a.handleInboundPacket(ctx, value, nil, false)
+			},
+			Logf: func(format string, args ...any) { logger.Printf(format, args...) },
+		})
+		if err != nil {
+			logger.Printf("ICE unavailable; legacy encrypted punching remains enabled: %v", err)
+			a.ice = nil
+		} else {
+			defer a.ice.Close()
+		}
+	}
 	if *stopFile != "" {
 		_ = os.Remove(*stopFile)
 		defer os.Remove(*stopFile)
@@ -196,8 +269,16 @@ func main() {
 	go a.candidateRefreshLoop(ctx)
 	go a.controlLoop(ctx)
 	go a.relayRegistrationLoop(ctx)
-	go a.relayWebSocketLoop(ctx)
+	for _, relay := range a.relayRuntimes(relaypath.TransportWSS) {
+		go a.relayWebSocketLoop(ctx, relay)
+	}
+	for _, relay := range a.relayRuntimes(relaypath.TransportQUIC) {
+		go a.relayQUICLoop(ctx, relay)
+	}
 	go a.pathMaintenanceLoop(ctx)
+	if a.portMapper != nil {
+		go a.portMapper.Run(ctx, a.onPortMappingChange)
+	}
 	if a.tunEnabled {
 		a.tunWG.Add(1)
 		go func() {
@@ -244,9 +325,13 @@ func (a *app) heartbeat(ctx context.Context) error {
 	a.candidatesMu.RLock()
 	currentCandidates := append([]protocol.Candidate(nil), a.candidates...)
 	a.candidatesMu.RUnlock()
+	var iceOffers map[string]protocol.ICESession
+	if a.ice != nil {
+		iceOffers = a.ice.Offers()
+	}
 	body, err := json.Marshal(protocol.HeartbeatRequest{
 		Room: a.room, NodeID: a.nodeID, Name: a.name,
-		PublicKey: a.publicKey, Candidates: currentCandidates,
+		PublicKey: a.publicKey, Candidates: currentCandidates, ICEOffers: iceOffers,
 	})
 	if err != nil {
 		return err
@@ -293,17 +378,26 @@ func (a *app) heartbeat(ctx context.Context) error {
 	a.peersMu.Lock()
 	a.peers = next
 	a.peersMu.Unlock()
+	if a.ice != nil {
+		a.ice.UpdatePeers(validatedPeers)
+	}
 	if a.statusFile != "" {
 		directPeers := make([]string, 0, len(validatedPeers))
 		directEndpoints := make(map[string]string)
 		peerPaths := make(map[string]string, len(validatedPeers))
-		udpRelayReady, wssRelayReady := a.relayTransports()
+		udpRelayReady, quicRelayReady, wssRelayReady := a.relayTransports()
+		relayStatuses, selectedRelay, selectedRelayPath := a.relayPathStatus()
 		for _, peer := range validatedPeers {
 			endpoint, direct := a.paths.Direct(peer.NodeID)
-			path := peerTransportPath(peer, direct, udpRelayReady, wssRelayReady)
-			if direct && path == protocol.PeerPathP2P {
+			iceDirect := a.ice != nil && a.ice.Connected(peer.NodeID)
+			path := peerTransportPath(peer, direct || iceDirect, selectedRelayPath)
+			if path == protocol.PeerPathP2P {
 				directPeers = append(directPeers, peer.NodeID)
-				directEndpoints[peer.NodeID] = endpoint.String()
+				if direct {
+					directEndpoints[peer.NodeID] = endpoint.String()
+				} else if iceEndpoint, ok := a.ice.Endpoint(peer.NodeID); ok {
+					directEndpoints[peer.NodeID] = iceEndpoint
+				}
 			}
 			peerPaths[peer.NodeID] = path
 		}
@@ -312,13 +406,19 @@ func (a *app) heartbeat(ctx context.Context) error {
 		tunReady := a.wgEngine != nil
 		tunError := a.tunError
 		minecraftLANReady := a.minecraftLAN
+		gameRoutesReady := a.gameRoutesReady
 		a.tunMu.RUnlock()
 		status := protocol.ClientStatus{
 			RoomID: a.room, NodeID: a.nodeID, VirtualIP: result.VirtualIP, Network: result.Network,
-			Peers: append([]protocol.Peer(nil), validatedPeers...), DirectPeers: directPeers, DirectEndpoints: directEndpoints, PeerPaths: peerPaths,
-			RelayAvailable: udpRelayReady || wssRelayReady, UDPRelayReady: udpRelayReady, WSSRelayReady: wssRelayReady,
-			NetworkPolicy: result.Policy, MinecraftLANReady: minecraftLANReady,
+			Peers: statusPeerSnapshot(validatedPeers), DirectPeers: directPeers, DirectEndpoints: directEndpoints, PeerPaths: peerPaths,
+			DirectPaths:    a.directPathStatus(),
+			RelayAvailable: udpRelayReady || quicRelayReady || wssRelayReady, UDPRelayReady: udpRelayReady, QUICRelayReady: quicRelayReady, WSSRelayReady: wssRelayReady,
+			NetworkPolicy: result.Policy, MinecraftLANReady: minecraftLANReady, GameProfiles: gameProfileStatus(a.gameProfiles, tunReady, gameRoutesReady),
 			TunReady: tunReady, TunError: tunError, UpdatedAt: time.Now().UTC(),
+			SelectedRelay: selectedRelay, RelayPaths: relayStatuses,
+			Candidates: a.currentCandidates(), MessagesSent: a.messagesSent.Load(), MessagesReceived: a.messagesRecv.Load(),
+			PortMapping: a.portMappingStatus(),
+			ICEPaths:    a.icePathStatus(),
 		}
 		if err := writeClientStatus(a.statusFile, status); err != nil {
 			a.logger.Printf("write client status: %v", err)
@@ -346,20 +446,31 @@ func (a *app) heartbeat(ctx context.Context) error {
 	return nil
 }
 
-func peerTransportPath(peer protocol.Peer, direct, udpRelayReady, wssRelayReady bool) string {
+func peerTransportPath(peer protocol.Peer, direct bool, relayPath string) string {
 	if peer.UpdatedAt.IsZero() {
 		return protocol.PeerPathOffline
 	}
 	if direct {
 		return protocol.PeerPathP2P
 	}
-	if udpRelayReady {
-		return protocol.PeerPathUDPRelay
-	}
-	if wssRelayReady {
-		return protocol.PeerPathWSSRelay
+	if relayPath != "" {
+		return relayPath
 	}
 	return protocol.PeerPathOffline
+}
+
+// statusPeerSnapshot strips target-scoped ICE credentials from the desktop
+// status file. Candidate-pair diagnostics are published separately and never
+// require the short-lived password.
+func statusPeerSnapshot(peers []protocol.Peer) []protocol.Peer {
+	result := make([]protocol.Peer, len(peers))
+	for index, peer := range peers {
+		peer.Candidates = append([]protocol.Candidate(nil), peer.Candidates...)
+		peer.ICE = nil
+		peer.ICEOffers = nil
+		result[index] = peer
+	}
+	return result
 }
 
 // requestTunSync deliberately never waits for Wintun. Windows can take many
@@ -470,7 +581,7 @@ func (a *app) pathMaintenanceLoop(ctx context.Context) {
 		case <-ticker.C:
 			for _, peerID := range a.paths.Prune() {
 				fallback := "unavailable"
-				if a.relay != nil || a.relayWSURL != "" {
+				if len(a.relays) > 0 {
 					fallback = "relay"
 				}
 				a.logger.Printf("direct path expired: peer=%s fallback=%s", peerID, fallback)
@@ -483,18 +594,22 @@ func (a *app) punch(peer protocol.Peer) {
 	if a.disableDirect {
 		return
 	}
-	probe, err := a.crypto.Seal(peer.NodeID, []byte("punch"))
-	if err != nil {
-		return
-	}
-	p, err := packet.Encode(packet.Packet{
-		Type: packet.TypePunch, Room: a.room, Source: a.nodeID, Target: peer.NodeID, Payload: probe,
-	})
-	if err != nil {
-		return
-	}
 	for _, candidate := range peer.Candidates {
 		addr, err := net.ResolveUDPAddr("udp", candidate.Addr)
+		if err != nil {
+			continue
+		}
+		token := a.paths.BeginProbe(peer.NodeID, addr, candidate.Type)
+		if token == "" {
+			continue
+		}
+		probe, err := a.crypto.Seal(peer.NodeID, []byte("ice_probe:"+token))
+		if err != nil {
+			continue
+		}
+		p, err := packet.Encode(packet.Packet{
+			Type: packet.TypePunch, Room: a.room, Source: a.nodeID, Target: peer.NodeID, Payload: probe,
+		})
 		if err == nil {
 			_, _ = a.conn.WriteToUDP(p, addr)
 		}
@@ -525,13 +640,14 @@ func (a *app) readLoop(ctx context.Context) {
 		if err != nil || p.Room != a.room || (p.Target != "" && p.Target != a.nodeID) {
 			continue
 		}
+		relayID, viaRelay := a.udpRelayID(remote)
 		if p.Type == packet.TypeRelayReady {
-			if p.Target == a.nodeID && sameUDPAddr(remote, a.relay) {
-				a.observeRelayAck("udp")
+			if p.Target == a.nodeID && viaRelay {
+				a.observeRelayAck(relayID)
 			}
 			continue
 		}
-		a.handleInboundPacket(ctx, p, remote, sameUDPAddr(remote, a.relay))
+		a.handleInboundPacket(ctx, p, remote, viaRelay)
 	}
 }
 
@@ -561,14 +677,28 @@ func (a *app) handleInboundPacket(ctx context.Context, p packet.Packet, remote *
 		return
 	}
 	if !viaRelay && !a.disableDirect && remote != nil {
-		if _, existed := a.paths.Direct(p.Source); !existed {
-			a.logger.Printf("direct path established: peer=%s addr=%s", p.Source, remote)
+		before, existed := a.paths.Direct(p.Source)
+		acknowledged := false
+		if p.Type == packet.TypePunchAck {
+			if token, ok := strings.CutPrefix(string(plaintext), "ice_ack:"); ok {
+				_, acknowledged = a.paths.Acknowledge(p.Source, remote, token)
+			}
 		}
-		a.paths.Observe(p.Source, remote, 0)
+		if !acknowledged {
+			a.paths.ObserveCandidate(p.Source, remote, a.candidateTypeForPeer(p.Source, remote), 0)
+		}
+		after, available := a.paths.Direct(p.Source)
+		if available && (!existed || before.String() != after.String()) {
+			a.logger.Printf("direct path nominated: peer=%s addr=%s ipv6=%t", p.Source, after, after.IP.To4() == nil)
+		}
 	}
 	switch p.Type {
 	case packet.TypePunch:
-		sealedAck, err := a.crypto.Seal(p.Source, []byte("punch_ack"))
+		ackPayload := "punch_ack"
+		if token, ok := strings.CutPrefix(string(plaintext), "ice_probe:"); ok && len(token) == 24 {
+			ackPayload = "ice_ack:" + token
+		}
+		sealedAck, err := a.crypto.Seal(p.Source, []byte(ackPayload))
 		if err != nil {
 			return
 		}
@@ -585,6 +715,7 @@ func (a *app) handleInboundPacket(ctx context.Context, p packet.Packet, remote *
 			}
 		}
 	case packet.TypeData:
+		a.messagesRecv.Add(1)
 		path := "direct"
 		if viaRelay {
 			path = "relay"
@@ -598,6 +729,9 @@ func (a *app) handleInboundPacket(ctx context.Context, p packet.Packet, remote *
 		if err != nil || !fanout {
 			return
 		}
+		if _, allowed := gameprofile.MatchDiscovery(a.gameProfiles, plaintext); !allowed {
+			return
+		}
 		a.tunMu.RLock()
 		engine := a.wgEngine
 		a.tunMu.RUnlock()
@@ -609,8 +743,83 @@ func (a *app) handleInboundPacket(ctx context.Context, p packet.Packet, remote *
 	}
 }
 
+func (a *app) candidateTypeForPeer(peerID string, addr *net.UDPAddr) string {
+	a.peersMu.RLock()
+	peer, ok := a.peers[peerID]
+	a.peersMu.RUnlock()
+	if !ok {
+		return "prflx"
+	}
+	for _, candidate := range peer.Candidates {
+		candidateAddr, err := net.ResolveUDPAddr("udp", candidate.Addr)
+		if err == nil && candidateAddr.String() == addr.String() {
+			return candidate.Type
+		}
+	}
+	return "prflx"
+}
+
+func (a *app) directPathStatus() []protocol.DirectPathStatus {
+	snapshot := a.paths.AllSnapshot()
+	peers := make([]string, 0, len(snapshot))
+	for peerID := range snapshot {
+		peers = append(peers, peerID)
+	}
+	sort.Strings(peers)
+	result := make([]protocol.DirectPathStatus, 0)
+	for _, peerID := range peers {
+		for _, path := range snapshot[peerID] {
+			if path.LastSeen.IsZero() {
+				continue
+			}
+			result = append(result, protocol.DirectPathStatus{
+				PeerID: peerID, Endpoint: path.Addr.String(), CandidateType: path.CandidateType,
+				IPv6: path.IPv6, RTTMillis: path.RTT.Milliseconds(), JitterMillis: path.Jitter.Milliseconds(),
+				Loss: path.Loss, Score: path.Score, Selected: path.Selected, LastSeen: path.LastSeen.UTC(),
+			})
+		}
+	}
+	return result
+}
+
+func (a *app) icePathStatus() []protocol.ICEPathStatus {
+	if a.ice == nil {
+		return nil
+	}
+	values := a.ice.Status()
+	result := make([]protocol.ICEPathStatus, 0, len(values))
+	for _, value := range values {
+		result = append(result, protocol.ICEPathStatus{
+			PeerID: value.PeerID, State: value.State, LocalCandidate: value.LocalCandidate,
+			RemoteCandidate: value.RemoteCandidate, Controlling: value.Controlling, Error: value.Error,
+		})
+	}
+	return result
+}
+
+func (a *app) relayRuntimes(transport relaypath.Transport) []*relayRuntime {
+	result := make([]*relayRuntime, 0, len(a.relays))
+	for _, relay := range a.relays {
+		if relay.endpoint.Transport == transport {
+			result = append(result, relay)
+		}
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].endpoint.ID < result[j].endpoint.ID })
+	return result
+}
+
+func (a *app) udpRelayID(remote *net.UDPAddr) (string, bool) {
+	for _, relay := range a.relayRuntimes(relaypath.TransportUDP) {
+		if sameUDPAddr(remote, relay.udp) {
+			return relay.endpoint.ID, true
+		}
+	}
+	return "", false
+}
+
 func (a *app) relayRegistrationLoop(ctx context.Context) {
-	if a.relay == nil {
+	relays := a.relayRuntimes(relaypath.TransportUDP)
+	if len(relays) == 0 {
 		return
 	}
 	ticker := time.NewTicker(5 * time.Second)
@@ -621,7 +830,10 @@ func (a *app) relayRegistrationLoop(ctx context.Context) {
 			a.logger.Printf("encode relay registration: %v", err)
 			return
 		}
-		_, _ = a.conn.WriteToUDP(p, a.relay)
+		for _, relay := range relays {
+			a.relayPaths.Probe(relay.endpoint.ID, time.Now())
+			_, _ = a.conn.WriteToUDP(p, relay.udp)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -630,13 +842,13 @@ func (a *app) relayRegistrationLoop(ctx context.Context) {
 	}
 }
 
-func (a *app) relayWebSocketLoop(ctx context.Context) {
-	if a.relayWSURL == "" {
+func (a *app) relayWebSocketLoop(ctx context.Context, relay *relayRuntime) {
+	if relay == nil || relay.endpoint.Transport != relaypath.TransportWSS {
 		return
 	}
 	failures := 0
 	for ctx.Err() == nil {
-		config, err := websocket.NewConfig(a.relayWSURL, a.coordURL)
+		config, err := websocket.NewConfig(relay.endpoint.Address, a.coordURL)
 		if err == nil && config.Location.Scheme == "wss" {
 			config.TlsConfig = &tls.Config{MinVersion: tls.VersionTLS12, ServerName: config.Location.Hostname()}
 		}
@@ -663,11 +875,11 @@ func (a *app) relayWebSocketLoop(ctx context.Context) {
 		conn.PayloadType = websocket.BinaryFrame
 		conn.MaxPayloadBytes = 128 << 10
 		a.relayMu.Lock()
-		a.relayWS = conn
+		relay.ws = conn
 		a.relayMu.Unlock()
 
 		sessionContext, cancelSession := context.WithCancel(ctx)
-		go a.relayWebSocketRegistrationLoop(sessionContext, conn)
+		go a.relayWebSocketRegistrationLoop(sessionContext, relay, conn)
 		for ctx.Err() == nil {
 			_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 			var datagram []byte
@@ -680,7 +892,7 @@ func (a *app) relayWebSocketLoop(ctx context.Context) {
 			}
 			if value.Type == packet.TypeRelayReady {
 				if value.Target == a.nodeID {
-					a.observeRelayAck("wss")
+					a.observeRelayAck(relay.endpoint.ID)
 				}
 				continue
 			}
@@ -688,8 +900,8 @@ func (a *app) relayWebSocketLoop(ctx context.Context) {
 		}
 		cancelSession()
 		a.relayMu.Lock()
-		if a.relayWS == conn {
-			a.relayWS = nil
+		if relay.ws == conn {
+			relay.ws = nil
 		}
 		a.relayMu.Unlock()
 		_ = conn.Close()
@@ -699,14 +911,15 @@ func (a *app) relayWebSocketLoop(ctx context.Context) {
 	}
 }
 
-func (a *app) relayWebSocketRegistrationLoop(ctx context.Context, conn *websocket.Conn) {
+func (a *app) relayWebSocketRegistrationLoop(ctx context.Context, relay *relayRuntime, conn *websocket.Conn) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
 		registration, err := packet.Encode(packet.Packet{
 			Type: packet.TypeRelayRegister, Room: a.room, Source: a.nodeID, Token: a.authCredential(),
 		})
-		if err != nil || a.writeRelayWebSocket(conn, registration) != nil {
+		a.relayPaths.Probe(relay.endpoint.ID, time.Now())
+		if err != nil || a.writeRelayWebSocket(relay, conn, registration) != nil {
 			_ = conn.Close()
 			return
 		}
@@ -718,17 +931,125 @@ func (a *app) relayWebSocketRegistrationLoop(ctx context.Context, conn *websocke
 	}
 }
 
-func (a *app) writeRelayWebSocket(conn *websocket.Conn, datagram []byte) error {
-	a.relayWSWrite.Lock()
-	defer a.relayWSWrite.Unlock()
+func (a *app) writeRelayWebSocket(relay *relayRuntime, conn *websocket.Conn, datagram []byte) error {
+	if relay == nil {
+		return errors.New("WebSocket relay is not configured")
+	}
+	relay.wsWrite.Lock()
+	defer relay.wsWrite.Unlock()
 	a.relayMu.RLock()
-	current := a.relayWS
+	current := relay.ws
 	a.relayMu.RUnlock()
 	if conn == nil || current != conn {
 		return errors.New("WebSocket relay is not connected")
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	return websocket.Message.Send(conn, datagram)
+}
+
+func (a *app) relayQUICLoop(ctx context.Context, relay *relayRuntime) {
+	if relay == nil || relay.endpoint.Transport != relaypath.TransportQUIC {
+		return
+	}
+	host, _, err := net.SplitHostPort(relay.endpoint.Address)
+	if err != nil {
+		a.logger.Printf("QUIC relay invalid address: server=%s error=%v", relay.endpoint.Address, err)
+		return
+	}
+	failures := 0
+	for ctx.Err() == nil {
+		dialContext, cancel := context.WithTimeout(ctx, 8*time.Second)
+		conn, err := quic.DialAddr(dialContext, relay.endpoint.Address, &tls.Config{
+			MinVersion: tls.VersionTLS13, ServerName: host, NextProtos: []string{relaytransport.QUICALPN},
+		}, &quic.Config{EnableDatagrams: true, HandshakeIdleTimeout: 8 * time.Second, MaxIdleTimeout: 20 * time.Second, KeepAlivePeriod: 5 * time.Second})
+		cancel()
+		if err != nil {
+			failures++
+			if failures == 1 || failures%5 == 0 {
+				a.logger.Printf("QUIC relay unavailable: server=%s failures=%d error=%v", relay.endpoint.Address, failures, err)
+			}
+			if !waitContext(ctx, 3*time.Second) {
+				return
+			}
+			continue
+		}
+		if !conn.ConnectionState().SupportsDatagrams.Remote {
+			_ = conn.CloseWithError(3, "server does not support QUIC datagrams")
+			if !waitContext(ctx, 3*time.Second) {
+				return
+			}
+			continue
+		}
+		if failures > 0 {
+			a.logger.Printf("QUIC relay connection restored: server=%s failures=%d", relay.endpoint.Address, failures)
+		}
+		failures = 0
+		a.relayMu.Lock()
+		relay.quic = conn
+		a.relayMu.Unlock()
+		sessionContext, cancelSession := context.WithCancel(ctx)
+		go a.relayQUICRegistrationLoop(sessionContext, relay, conn)
+		for ctx.Err() == nil {
+			datagram, err := conn.ReceiveDatagram(ctx)
+			if err != nil {
+				break
+			}
+			value, err := packet.Decode(datagram)
+			if err != nil || value.Room != a.room || (value.Target != "" && value.Target != a.nodeID) {
+				continue
+			}
+			if value.Type == packet.TypeRelayReady {
+				if value.Target == a.nodeID {
+					a.observeRelayAck(relay.endpoint.ID)
+				}
+				continue
+			}
+			a.handleInboundPacket(ctx, value, nil, true)
+		}
+		cancelSession()
+		a.relayMu.Lock()
+		if relay.quic == conn {
+			relay.quic = nil
+		}
+		a.relayMu.Unlock()
+		_ = conn.CloseWithError(0, "reconnecting")
+		if !waitContext(ctx, 2*time.Second) {
+			return
+		}
+	}
+}
+
+func (a *app) relayQUICRegistrationLoop(ctx context.Context, relay *relayRuntime, conn *quic.Conn) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		registration, err := packet.Encode(packet.Packet{Type: packet.TypeRelayRegister, Room: a.room, Source: a.nodeID, Token: a.authCredential()})
+		a.relayPaths.Probe(relay.endpoint.ID, time.Now())
+		if err != nil || a.writeRelayQUIC(relay, conn, registration) != nil {
+			_ = conn.CloseWithError(4, "registration failed")
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (a *app) writeRelayQUIC(relay *relayRuntime, conn *quic.Conn, datagram []byte) error {
+	if relay == nil || conn == nil {
+		return errors.New("QUIC relay is not connected")
+	}
+	relay.quicWrite.Lock()
+	defer relay.quicWrite.Unlock()
+	a.relayMu.RLock()
+	current := relay.quic
+	a.relayMu.RUnlock()
+	if current != conn {
+		return errors.New("QUIC relay is not connected")
+	}
+	return conn.SendDatagram(datagram)
 }
 
 func waitContext(ctx context.Context, delay time.Duration) bool {
@@ -742,44 +1063,93 @@ func waitContext(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
-func (a *app) observeRelayAck(transport string) {
-	now := time.Now()
-	a.relayMu.Lock()
-	var wasAvailable bool
-	var server any
-	if transport == "wss" {
-		wasAvailable = !a.relayWSAck.IsZero() && now.Sub(a.relayWSAck) <= 12*time.Second
-		a.relayWSAck = now
-		server = a.relayWSURL
-	} else {
-		wasAvailable = !a.relayLastAck.IsZero() && now.Sub(a.relayLastAck) <= 12*time.Second
-		a.relayLastAck = now
-		server = a.relay
+func (a *app) observeRelayAck(relayID string) {
+	if a.relayPaths == nil {
+		return
 	}
-	a.relayMu.Unlock()
+	now := time.Now()
+	wasAvailable := false
+	for _, snapshot := range a.relayPaths.Snapshot(now) {
+		if snapshot.ID == relayID {
+			wasAvailable = snapshot.Available
+			break
+		}
+	}
+	rtt, ok := a.relayPaths.Ack(relayID, now)
+	if !ok {
+		return
+	}
 	if !wasAvailable && a.logger != nil {
-		a.logger.Printf("relay path confirmed: transport=%s server=%v", transport, server)
+		relay := a.relays[relayID]
+		a.logger.Printf("relay path confirmed: transport=%s region=%s server=%s rtt=%s", relay.endpoint.Transport, relay.endpoint.Region, relay.endpoint.Address, rtt.Round(time.Millisecond))
 	}
 }
 
 func (a *app) relayAvailable() bool {
-	udp, wss := a.relayTransports()
-	return udp || wss
+	udp, quic, wss := a.relayTransports()
+	return udp || quic || wss
 }
 
-func (a *app) relayTransports() (udp, wss bool) {
-	a.relayMu.RLock()
-	udpAck, webSocketAck := a.relayLastAck, a.relayWSAck
-	a.relayMu.RUnlock()
+func (a *app) relayTransports() (udp, quic, wss bool) {
+	if a.relayPaths == nil {
+		return false, false, false
+	}
+	for _, snapshot := range a.relayPaths.Snapshot(time.Now()) {
+		if !snapshot.Available {
+			continue
+		}
+		switch snapshot.Transport {
+		case relaypath.TransportUDP:
+			udp = true
+		case relaypath.TransportQUIC:
+			quic = true
+		case relaypath.TransportWSS:
+			wss = true
+		}
+	}
+	return udp, quic, wss
+}
+
+func (a *app) relayPathStatus() ([]protocol.RelayPathStatus, string, string) {
+	if a.relayPaths == nil {
+		return nil, "", ""
+	}
 	now := time.Now()
-	return a.relay != nil && !udpAck.IsZero() && now.Sub(udpAck) <= 12*time.Second,
-		a.relayWSURL != "" && !webSocketAck.IsZero() && now.Sub(webSocketAck) <= 12*time.Second
+	selected := ""
+	selectedPath := ""
+	if endpoint, ok := a.relayPaths.Best(now); ok {
+		selected = endpoint.ID
+		switch endpoint.Transport {
+		case relaypath.TransportUDP:
+			selectedPath = protocol.PeerPathUDPRelay
+		case relaypath.TransportQUIC:
+			selectedPath = protocol.PeerPathQUICRelay
+		case relaypath.TransportWSS:
+			selectedPath = protocol.PeerPathWSSRelay
+		}
+	}
+	snapshots := a.relayPaths.Snapshot(now)
+	result := make([]protocol.RelayPathStatus, 0, len(snapshots))
+	for _, snapshot := range snapshots {
+		score := snapshot.Score
+		if math.IsInf(score, 0) || math.IsNaN(score) {
+			score = -1
+		}
+		result = append(result, protocol.RelayPathStatus{
+			ID: snapshot.ID, Region: snapshot.Region, Transport: string(snapshot.Transport), Address: snapshot.Address,
+			Available: snapshot.Available, RTTMillis: snapshot.RTT.Milliseconds(), JitterMS: snapshot.Jitter.Milliseconds(),
+			Loss: snapshot.Loss, Score: score, Selected: snapshot.ID == selected,
+		})
+	}
+	return result, selected, selectedPath
 }
 
 func (a *app) sendToPeer(peerID string, payload []byte) {
 	if err := a.sendPayload(peerID, packet.TypeData, payload); err != nil {
 		a.logger.Printf("send to peer=%s: %v", peerID, err)
+		return
 	}
+	a.messagesSent.Add(1)
 }
 
 func (a *app) sendPayload(peerID, packetType string, payload []byte) error {
@@ -801,42 +1171,32 @@ func (a *app) sendTransportPacket(peerID, packetType string, payload []byte) err
 	if err != nil {
 		return err
 	}
+	if a.ice != nil && a.ice.Connected(peerID) {
+		if err := a.ice.Send(peerID, inner); err == nil {
+			return nil
+		} else {
+			a.logger.Printf("ICE send failed; falling back: peer=%s error=%v", peerID, err)
+		}
+	}
 	if direct, ok := a.paths.Direct(peerID); ok {
 		_, err := a.conn.WriteToUDP(inner, direct)
 		return err
 	}
-	if a.udpRelayAvailable() {
-		outer, err := packet.Encode(packet.Packet{
-			Type: packet.TypeRelayData, Room: a.room, Source: a.nodeID, Target: peerID, Payload: inner,
-		})
-		if err != nil {
-			return err
-		}
-		_, err = a.conn.WriteToUDP(outer, a.relay)
+	outer, err := packet.Encode(packet.Packet{
+		Type: packet.TypeRelayData, Room: a.room, Source: a.nodeID, Target: peerID, Payload: inner,
+	})
+	if err != nil {
 		return err
 	}
-	if a.wssRelayAvailable() {
-		outer, err := packet.Encode(packet.Packet{
-			Type: packet.TypeRelayData, Room: a.room, Source: a.nodeID, Target: peerID, Payload: inner,
-		})
-		if err != nil {
-			return err
-		}
-		a.relayMu.RLock()
-		conn := a.relayWS
-		a.relayMu.RUnlock()
-		if conn != nil {
-			return a.writeRelayWebSocket(conn, outer)
+	if a.relayPaths != nil {
+		if endpoint, ok := a.relayPaths.Best(time.Now()); ok {
+			return a.writeRelay(endpoint.ID, outer)
 		}
 	}
-	if a.relay != nil {
-		outer, err := packet.Encode(packet.Packet{
-			Type: packet.TypeRelayData, Room: a.room, Source: a.nodeID, Target: peerID, Payload: inner,
-		})
-		if err != nil {
-			return err
-		}
-		_, err = a.conn.WriteToUDP(outer, a.relay)
+	// Before the first health acknowledgement, preserve legacy behavior by
+	// probing one UDP relay. Normal traffic switches to scored healthy paths.
+	for _, relay := range a.relayRuntimes(relaypath.TransportUDP) {
+		_, err = a.conn.WriteToUDP(outer, relay.udp)
 		return err
 	}
 	a.logger.Printf("no validated path to peer=%s", peerID)
@@ -844,13 +1204,44 @@ func (a *app) sendTransportPacket(peerID, packetType string, payload []byte) err
 }
 
 func (a *app) udpRelayAvailable() bool {
-	udp, _ := a.relayTransports()
+	udp, _, _ := a.relayTransports()
 	return udp
 }
 
+func (a *app) quicRelayAvailable() bool {
+	_, quic, _ := a.relayTransports()
+	return quic
+}
+
 func (a *app) wssRelayAvailable() bool {
-	_, wss := a.relayTransports()
+	_, _, wss := a.relayTransports()
 	return wss
+}
+
+func (a *app) writeRelay(relayID string, datagram []byte) error {
+	a.relayMu.RLock()
+	relay := a.relays[relayID]
+	var conn *websocket.Conn
+	var quicConn *quic.Conn
+	if relay != nil {
+		conn = relay.ws
+		quicConn = relay.quic
+	}
+	a.relayMu.RUnlock()
+	if relay == nil {
+		return errors.New("selected relay is not configured")
+	}
+	switch relay.endpoint.Transport {
+	case relaypath.TransportUDP:
+		_, err := a.conn.WriteToUDP(datagram, relay.udp)
+		return err
+	case relaypath.TransportQUIC:
+		return a.writeRelayQUIC(relay, quicConn, datagram)
+	case relaypath.TransportWSS:
+		return a.writeRelayWebSocket(relay, conn, datagram)
+	default:
+		return fmt.Errorf("relay transport %s is not connected", relay.endpoint.Transport)
+	}
 }
 
 func (a *app) broadcast(payload []byte) {
@@ -918,7 +1309,7 @@ func (a *app) candidateRefreshLoop(ctx context.Context) {
 		hostChanged := !sameCandidateSet(hostCandidates, candidatesOfType(current, "host"))
 		if a.stunServers == "" {
 			if hostChanged {
-				a.replaceCandidates(hostCandidates, "local interface changed")
+				a.replaceCandidates(a.withPortMappingCandidate(hostCandidates), "local interface changed")
 			}
 			continue
 		}
@@ -930,7 +1321,7 @@ func (a *app) candidateRefreshLoop(ctx context.Context) {
 			if hostChanged {
 				// Old server-reflexive addresses belong to the previous interface
 				// and must not remain advertised after a network switch.
-				a.replaceCandidates(hostCandidates, "local interface changed; STUN refresh pending")
+				a.replaceCandidates(a.withPortMappingCandidate(hostCandidates), "local interface changed; STUN refresh pending")
 			}
 			a.logger.Printf("refresh STUN candidates: %v", discoverErr)
 			continue
@@ -940,8 +1331,58 @@ func (a *app) candidateRefreshLoop(ctx context.Context) {
 		for _, result := range discovered {
 			next = appendUniqueCandidate(next, protocol.Candidate{Type: "srflx", Addr: result.Addr.String()})
 		}
-		a.replaceCandidates(next, "interface or NAT mapping changed")
+		a.replaceCandidates(a.withPortMappingCandidate(next), "interface or NAT mapping changed")
 	}
+}
+
+func (a *app) onPortMappingChange(status portmapping.Status) {
+	next := make([]protocol.Candidate, 0, len(a.currentCandidates())+1)
+	for _, candidate := range a.currentCandidates() {
+		if candidate.Type != "mapped" {
+			next = append(next, candidate)
+		}
+	}
+	if status.Active(time.Now()) {
+		next = appendUniqueCandidate(next, protocol.Candidate{Type: "mapped", Addr: status.External.String()})
+	}
+	a.replaceCandidates(next, "router port mapping changed")
+}
+
+func (a *app) withPortMappingCandidate(values []protocol.Candidate) []protocol.Candidate {
+	if a.portMapper == nil {
+		return values
+	}
+	status := a.portMapper.Snapshot()
+	if status.Active(time.Now()) {
+		return appendUniqueCandidate(values, protocol.Candidate{Type: "mapped", Addr: status.External.String()})
+	}
+	return values
+}
+
+func (a *app) portMappingStatus() protocol.PortMappingStatus {
+	result := protocol.PortMappingStatus{Enabled: a.portMapOn, Error: a.portMapError}
+	if a.portMapper == nil {
+		return result
+	}
+	status := a.portMapper.Snapshot()
+	result.Supported = status.Protocols.Any()
+	result.Method = status.Method
+	result.GoodUntil = status.GoodUntil
+	result.LastProbe = status.LastProbe
+	result.Error = status.LastError
+	if status.External.IsValid() {
+		result.External = status.External.String()
+	}
+	if status.Protocols.UPnP {
+		result.Protocols = append(result.Protocols, "upnp")
+	}
+	if status.Protocols.NATPMP {
+		result.Protocols = append(result.Protocols, "nat-pmp")
+	}
+	if status.Protocols.PCP {
+		result.Protocols = append(result.Protocols, "pcp")
+	}
+	return result
 }
 
 func (a *app) currentCandidates() []protocol.Candidate {
@@ -1219,36 +1660,26 @@ func parseSTUNServers(value string) []string {
 	return servers
 }
 
-func parseRelayServers(value string) (*net.UDPAddr, string, error) {
-	var udpAddress *net.UDPAddr
-	var webSocketURL string
-	for _, entry := range strings.FieldsFunc(value, func(value rune) bool {
-		return value == ',' || value == ';' || value == '\n' || value == '\r' || value == '\t' || value == ' '
-	}) {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
-		}
-		if strings.HasPrefix(strings.ToLower(entry), "ws://") || strings.HasPrefix(strings.ToLower(entry), "wss://") {
-			parsed, err := url.ParseRequestURI(entry)
-			if err != nil || parsed.Host == "" || parsed.Path == "" {
-				return nil, "", fmt.Errorf("invalid WebSocket relay URL %q", entry)
-			}
-			if webSocketURL == "" {
-				webSocketURL = parsed.String()
-			}
-			continue
-		}
-		entry = strings.TrimPrefix(strings.TrimPrefix(entry, "udp://"), "UDP://")
-		if udpAddress == nil {
-			resolved, err := net.ResolveUDPAddr("udp", entry)
-			if err != nil {
-				return nil, "", fmt.Errorf("resolve UDP relay %q: %w", entry, err)
-			}
-			udpAddress = resolved
-		}
+func parseRelayEndpoints(value string) ([]relaypath.Endpoint, map[string]*relayRuntime, error) {
+	endpoints, err := relaypath.Parse(value)
+	if err != nil {
+		return nil, nil, err
 	}
-	return udpAddress, webSocketURL, nil
+	runtimes := make(map[string]*relayRuntime, len(endpoints))
+	for _, endpoint := range endpoints {
+		if _, exists := runtimes[endpoint.ID]; exists {
+			return nil, nil, fmt.Errorf("duplicate relay ID %q", endpoint.ID)
+		}
+		runtime := &relayRuntime{endpoint: endpoint}
+		if endpoint.Transport == relaypath.TransportUDP {
+			runtime.udp, err = net.ResolveUDPAddr("udp", endpoint.Address)
+			if err != nil {
+				return nil, nil, fmt.Errorf("resolve UDP relay %q: %w", endpoint.Address, err)
+			}
+		}
+		runtimes[endpoint.ID] = runtime
+	}
+	return endpoints, runtimes, nil
 }
 
 func resolveSTUNTargets(ctx context.Context, server string) ([]*net.UDPAddr, error) {
@@ -1382,25 +1813,16 @@ func (a *app) startTun(ctx context.Context) error {
 	if err != nil {
 		return failed(fmt.Errorf("open Wintun: %w", err))
 	}
-	// Windows can expose the adapter handle before the IP Helper/netsh layers
-	// have finished registering the interface. Give those layers time to catch
-	// up, while still allowing shutdown to cancel immediately.
-	registrationDelay := time.NewTimer(time.Second)
-	select {
-	case <-ctx.Done():
-		if !registrationDelay.Stop() {
-			<-registrationDelay.C
-		}
-		_ = packetDevice.Close()
-		return failed(ctx.Err())
-	case <-registrationDelay.C:
-	}
-	if err := virtualtun.ConfigureIPv4(ctx, adapterName, address, network, mtu); err != nil {
+	// OpenWintun waits for Windows IP Helper to publish the exact adapter LUID;
+	// configure that adapter directly instead of relying on a fixed sleep or a
+	// potentially ambiguous interface name.
+	if err := packetDevice.ConfigureIPv4(ctx, address, network, mtu); err != nil {
 		_ = packetDevice.Close()
 		return failed(fmt.Errorf("configure Wintun: %w", err))
 	}
+	a.logger.Printf("Wintun ready: adapter=%s interface=%d driver=%s", adapterName, packetDevice.InterfaceIndex(), packetDevice.DriverVersion())
 	intercept := func(ipPacket []byte) (bool, error) {
-		targets, fanout, discard, err := classifyTUNPacket(a.routes, ipPacket)
+		targets, fanout, discard, err := classifyTUNPacket(a.routes, a.gameProfiles, ipPacket)
 		if err != nil || discard || !fanout {
 			return discard, err
 		}
@@ -1422,18 +1844,19 @@ func (a *app) startTun(ctx context.Context) error {
 		_ = packetDevice.Close()
 		return failed(fmt.Errorf("initialize WireGuard: %w", err))
 	}
-	minecraftLANReady := false
-	if err := virtualtun.ConfigureMinecraftLANRoute(ctx, adapterName); err != nil {
-		a.logger.Printf("Minecraft LAN discovery unavailable: %v", err)
+	gameRoutesReady := false
+	if err := virtualtun.ConfigureGameRoutes(ctx, adapterName, a.gameRoutes); err != nil {
+		a.logger.Printf("game LAN discovery unavailable: %v", err)
 	} else {
-		minecraftLANReady = true
-		a.logger.Printf("Minecraft LAN discovery ready: multicast=224.0.2.60:4445 adapter=%s", adapterName)
+		gameRoutesReady = true
+		a.logger.Printf("game LAN discovery ready: profiles=%s routes=%s adapter=%s", gameProfileIDs(a.gameProfiles), strings.Join(a.gameRoutes, ","), adapterName)
 	}
 	a.tunMu.Lock()
 	a.wgEngine = engine
 	a.tunAddress = address
 	a.tunNetwork = network
-	a.minecraftLAN = minecraftLANReady
+	a.gameRoutesReady = gameRoutesReady
+	a.minecraftLAN = gameRoutesReady && hasGameProfile(a.gameProfiles, "minecraft-java")
 	a.tunMu.Unlock()
 	a.logger.Printf("WireGuard ready: adapter=%s address=%s network=%s mtu=%d", adapterName, address, network, mtu)
 	return nil
@@ -1442,7 +1865,7 @@ func (a *app) startTun(ctx context.Context) error {
 // classifyTUNPacket discards non-IPv4 and malformed packets without returning
 // a fatal TUN read error to wireguard-go. Windows may emit IPv6 control traffic
 // on a Wintun adapter even though Virtual LAN configures only IPv4.
-func classifyTUNPacket(routes *routing.Table, ipPacket []byte) (targets []string, fanout, discard bool, err error) {
+func classifyTUNPacket(routes *routing.Table, profiles []gameprofile.Profile, ipPacket []byte) (targets []string, fanout, discard bool, err error) {
 	targets, fanout, err = routes.FanoutTargets(ipPacket)
 	if errors.Is(err, routing.ErrInvalidIPv4Packet) {
 		return nil, false, true, nil
@@ -1450,7 +1873,49 @@ func classifyTUNPacket(routes *routing.Table, ipPacket []byte) (targets []string
 	if err != nil {
 		return nil, false, false, err
 	}
+	if fanout {
+		if _, allowed := gameprofile.MatchDiscovery(profiles, ipPacket); !allowed {
+			return nil, false, true, nil
+		}
+	}
 	return targets, fanout, false, nil
+}
+
+func hasGameProfile(profiles []gameprofile.Profile, id string) bool {
+	for _, profile := range profiles {
+		if profile.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func gameProfileIDs(profiles []gameprofile.Profile) string {
+	ids := make([]string, 0, len(profiles))
+	for _, profile := range profiles {
+		ids = append(ids, profile.ID)
+	}
+	return strings.Join(ids, ",")
+}
+
+func gameProfileStatus(profiles []gameprofile.Profile, tunReady, routesReady bool) []protocol.GameProfileStatus {
+	result := make([]protocol.GameProfileStatus, 0, len(profiles))
+	for _, profile := range profiles {
+		status := protocol.GameProfileStatus{
+			ID: profile.ID, Name: profile.Name, Description: profile.Description,
+			Ready: tunReady && (len(profile.Routes) == 0 || routesReady),
+		}
+		for _, route := range profile.Routes {
+			status.Routes = append(status.Routes, route.String())
+		}
+		for _, port := range profile.Ports {
+			status.Ports = append(status.Ports, protocol.GamePortStatus{
+				Protocol: port.Protocol, From: port.From, To: port.To, Purpose: port.Purpose,
+			})
+		}
+		result = append(result, status)
+	}
+	return result
 }
 
 func (a *app) ensureTun(ctx context.Context) error {
@@ -1493,7 +1958,7 @@ func (a *app) wireGuardMTU() (int, error) {
 		return 0, fmt.Errorf("calculate WireGuard carrier size: %w", err)
 	}
 	carrierOverhead := len(inner)
-	if a.relay != nil {
+	if len(a.relays) > 0 {
 		outer, err := packet.Encode(packet.Packet{
 			Type: packet.TypeRelayData, Room: a.room, Source: a.nodeID,
 			Target: longestPeerID, Payload: inner,
@@ -1573,11 +2038,12 @@ func (a *app) closeTun() {
 	a.tunAddress = netip.Addr{}
 	a.tunNetwork = netip.Prefix{}
 	a.minecraftLAN = false
+	a.gameRoutesReady = false
 	a.tunMu.Unlock()
-	if minecraftLAN {
+	if minecraftLAN || len(a.gameRoutes) > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		if err := virtualtun.RemoveMinecraftLANRoute(ctx, a.tunName); err != nil && a.logger != nil {
-			a.logger.Printf("remove Minecraft LAN discovery route: %v", err)
+		if err := virtualtun.RemoveGameRoutes(ctx, a.tunName, a.gameRoutes); err != nil && a.logger != nil {
+			a.logger.Printf("remove game LAN discovery routes: %v", err)
 		}
 		cancel()
 	}

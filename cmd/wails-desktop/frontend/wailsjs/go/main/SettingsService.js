@@ -10,6 +10,18 @@ export function CheckCoordinator(arg1) {
   return window['go']['main']['SettingsService']['CheckCoordinator'](arg1);
 }
 
+export function CheckUpdate() {
+  return window['go']['main']['SettingsService']['CheckUpdate']();
+}
+
+export function Firewall() {
+  return window['go']['main']['SettingsService']['Firewall']();
+}
+
+export function InstallUpdate() {
+  return window['go']['main']['SettingsService']['InstallUpdate']();
+}
+
 export function Logout() {
   return window['go']['main']['SettingsService']['Logout']();
 }
@@ -22,10 +34,18 @@ export function RemoveDevice(arg1) {
   return window['go']['main']['SettingsService']['RemoveDevice'](arg1);
 }
 
+export function RepairFirewall() {
+  return window['go']['main']['SettingsService']['RepairFirewall']();
+}
+
 export function ResetPassword(arg1) {
   return window['go']['main']['SettingsService']['ResetPassword'](arg1);
 }
 
 export function Setup(arg1) {
   return window['go']['main']['SettingsService']['Setup'](arg1);
+}
+
+export function Update() {
+  return window['go']['main']['SettingsService']['Update']();
 }

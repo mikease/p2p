@@ -356,6 +356,7 @@ func TestHeartbeatAcceptsLiteralIPv4AndIPv6Candidates(t *testing.T) {
 		Candidates: []protocol.Candidate{
 			{Type: "host", Addr: "192.0.2.1:1234"},
 			{Type: "srflx", Addr: "[2001:db8::1]:5678"},
+			{Type: "mapped", Addr: "198.51.100.8:2345"},
 		},
 	})
 	if err != nil {

@@ -28,6 +28,29 @@ func TestHeartbeatReturnsOtherPeers(t *testing.T) {
 	}
 }
 
+func TestHeartbeatReturnsOnlyTargetedICEOffer(t *testing.T) {
+	s := NewStore(time.Minute)
+	offerForB := protocol.ICESession{Generation: "g-b", Ufrag: "u-b", Password: "p-b", Candidates: []string{"candidate-b"}}
+	offerForC := protocol.ICESession{Generation: "g-c", Ufrag: "u-c", Password: "p-c", Candidates: []string{"candidate-c"}}
+	_, err := s.Heartbeat(protocol.HeartbeatRequest{
+		Room: "r", NodeID: "a", PublicKey: "key-a",
+		ICEOffers: map[string]protocol.ICESession{"b": offerForB, "c": offerForC},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Heartbeat(protocol.HeartbeatRequest{Room: "r", NodeID: "b", PublicKey: "key-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Peers) != 1 || got.Peers[0].ICE == nil || got.Peers[0].ICE.Generation != "g-b" {
+		t.Fatalf("targeted ICE offer missing: %#v", got.Peers)
+	}
+	if len(got.Peers[0].ICEOffers) != 0 || got.Peers[0].ICE.Password != "p-b" {
+		t.Fatalf("another target's offer leaked: %#v", got.Peers[0])
+	}
+}
+
 func TestVirtualIPLeaseIsStableAndPoolExhausts(t *testing.T) {
 	s, err := NewStoreWithPrefix(time.Minute, netip.MustParsePrefix("10.99.0.0/30"))
 	if err != nil {

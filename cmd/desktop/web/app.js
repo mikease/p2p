@@ -164,6 +164,7 @@ function memberConnection(member, me, network, roomID) {
   if (!peer) return {label:'正在建立路径',className:'offline',ip:'分配中'};
   if (peer.path === 'p2p') return {label:'P2P 直连',className:'direct',ip:peer.virtual_ip || '—'};
   if (peer.path === 'udp_relay') return {label:'UDP 中继',className:'relay',ip:peer.virtual_ip || '—'};
+  if (peer.path === 'quic_relay') return {label:'QUIC 中继',className:'relay',ip:peer.virtual_ip || '—'};
   if (peer.path === 'wss_relay') return {label:'WSS 中继',className:'relay',ip:peer.virtual_ip || '—'};
   return {label:'暂无可用路径',className:'offline',ip:peer.virtual_ip || '—'};
 }
@@ -743,7 +744,7 @@ function fileStatusLabel(status, progress) {
 }
 
 function filePathLabel(path) {
-  return ({p2p:{text:'P2P 直连',className:'direct'},udp_relay:{text:'UDP 中继',className:'relay'},wss_relay:{text:'WSS 中继',className:'relay'},unavailable:{text:'无可用路径',className:'offline'},offline:{text:'对方离线',className:'offline'}})[path] || {text:'检测路径中',className:'offline'};
+  return ({p2p:{text:'P2P 直连',className:'direct'},udp_relay:{text:'UDP 中继',className:'relay'},quic_relay:{text:'QUIC 中继',className:'relay'},wss_relay:{text:'WSS 中继',className:'relay'},unavailable:{text:'无可用路径',className:'offline'},offline:{text:'对方离线',className:'offline'}})[path] || {text:'检测路径中',className:'offline'};
 }
 
 function formatBytes(bytes) {
@@ -951,6 +952,16 @@ document.querySelectorAll('[data-go-page]').forEach(button => button.onclick = (
 document.querySelectorAll('.nav-item').forEach(button => button.onclick = () => setPage(button.dataset.page));
 for (const id of ['roomSwitcher','chatRoomSelector','fileRoomSelector']) $(id).onchange = event => selectRoom(event.target.value, id === 'roomSwitcher' ? 'room' : id === 'chatRoomSelector' ? 'chat' : 'files');
 $('settingsRecheckButton').onclick = loadPreflight;
+$('settingsRepairButton').onclick = async () => {
+  if (!confirm('修复会暂时断开网络，检查 Wintun 驱动和数据环，清理 VirtualLAN 的旧 IP/路由后自动重新连接。\n\n不会删除其他软件的虚拟网卡，是否继续？')) return;
+  const button = $('settingsRepairButton'); button.disabled = true; button.textContent = '正在修复…';
+  try {
+    const result = await api('/api/network/repair', {method:'POST', body:'{}'});
+    toast(`虚拟网卡修复完成 · Wintun ${result.driver_version}`);
+    await refresh();
+  } catch (error) { toast(error.message, true); }
+  finally { button.disabled = false; button.textContent = '修复 VirtualLAN 虚拟网卡'; }
+};
 $('reconfigureButton').onclick = async () => {
   if (!window.confirm('重新配置会断开当前虚拟网络，并返回首次设置向导。继续吗？')) return;
   try { await api('/api/logout', {method:'POST',body:'{}'}); await refresh(); } catch (error) { toast(error.message, true); }

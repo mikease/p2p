@@ -36,6 +36,7 @@ import (
 	"virtual-lan/control/protocol"
 	"virtual-lan/control/social"
 	"virtual-lan/control/ticket"
+	"virtual-lan/internal/autoupdate"
 )
 
 //go:embed web/*
@@ -49,8 +50,8 @@ var (
 
 const (
 	defaultCoordinatorURL = "https://shuan.space"
-	defaultSTUNServers    = "38.76.183.75:3478,stun.l.google.com:19302,global.stun.twilio.com:3478"
-	defaultRelayAddress   = "38.76.183.75:3479,wss://shuan.space/v1/relay"
+	defaultSTUNServers    = "node.shuan.space:3478,stun.l.google.com:19302,global.stun.twilio.com:3478"
+	defaultRelayAddress   = "udp://node.shuan.space:3479?id=server-103-udp&region=primary,quic://node.shuan.space:3480?id=server-103-quic&region=primary,wss://shuan.space/v1/relay?id=server-103-wss&region=primary"
 )
 
 type Config struct {
@@ -79,22 +80,28 @@ type PublicConfig struct {
 }
 
 type NetworkState struct {
-	Status            string             `json:"status"`
-	RoomID            string             `json:"room_id,omitempty"`
-	RoomName          string             `json:"room_name,omitempty"`
-	VirtualIP         string             `json:"virtual_ip,omitempty"`
-	DirectPeers       int                `json:"direct_peers"`
-	DirectEndpoints   map[string]string  `json:"direct_endpoints,omitempty"`
-	RelayAvailable    bool               `json:"relay_available"`
-	UDPRelayReady     bool               `json:"udp_relay_ready"`
-	WSSRelayReady     bool               `json:"wss_relay_ready"`
-	NetworkPolicy     string             `json:"network_policy,omitempty"`
-	MinecraftLANReady bool               `json:"minecraft_lan_ready"`
-	Peers             []NetworkPeerState `json:"peers"`
-	StartedAt         time.Time          `json:"started_at,omitempty"`
-	LastError         string             `json:"last_error,omitempty"`
-	AccessMode        string             `json:"access_mode,omitempty"`
-	Logs              []string           `json:"logs"`
+	Status            string                       `json:"status"`
+	RoomID            string                       `json:"room_id,omitempty"`
+	RoomName          string                       `json:"room_name,omitempty"`
+	VirtualIP         string                       `json:"virtual_ip,omitempty"`
+	DirectPeers       int                          `json:"direct_peers"`
+	DirectEndpoints   map[string]string            `json:"direct_endpoints,omitempty"`
+	RelayAvailable    bool                         `json:"relay_available"`
+	UDPRelayReady     bool                         `json:"udp_relay_ready"`
+	QUICRelayReady    bool                         `json:"quic_relay_ready"`
+	WSSRelayReady     bool                         `json:"wss_relay_ready"`
+	SelectedRelay     string                       `json:"selected_relay,omitempty"`
+	RelayPaths        []protocol.RelayPathStatus   `json:"relay_paths,omitempty"`
+	ICEPaths          []protocol.ICEPathStatus     `json:"ice_paths,omitempty"`
+	PortMapping       protocol.PortMappingStatus   `json:"port_mapping"`
+	NetworkPolicy     string                       `json:"network_policy,omitempty"`
+	MinecraftLANReady bool                         `json:"minecraft_lan_ready"`
+	GameProfiles      []protocol.GameProfileStatus `json:"game_profiles,omitempty"`
+	Peers             []NetworkPeerState           `json:"peers"`
+	StartedAt         time.Time                    `json:"started_at,omitempty"`
+	LastError         string                       `json:"last_error,omitempty"`
+	AccessMode        string                       `json:"access_mode,omitempty"`
+	Logs              []string                     `json:"logs"`
 }
 
 type NetworkPeerState struct {
@@ -105,27 +112,58 @@ type NetworkPeerState struct {
 	Online    bool   `json:"online"`
 }
 
+type WintunRepairResult struct {
+	AdapterName    string `json:"adapter_name"`
+	AdapterGUID    string `json:"adapter_guid"`
+	InterfaceIndex uint32 `json:"interface_index"`
+	DriverVersion  string `json:"driver_version"`
+	RemovedIPv4    int    `json:"removed_ipv4"`
+	StableIdentity bool   `json:"stable_identity"`
+	Restarted      bool   `json:"restarted"`
+}
+
+type FirewallReport struct {
+	Supported       bool   `json:"supported"`
+	FirewallEnabled bool   `json:"firewall_enabled"`
+	RulePresent     bool   `json:"rule_present"`
+	NeedsRepair     bool   `json:"needs_repair"`
+	Program         string `json:"program,omitempty"`
+	RuleName        string `json:"rule_name,omitempty"`
+	Error           string `json:"error,omitempty"`
+}
+
+type wintunRepairRunner func(context.Context, string, string, string) (WintunRepairResult, error)
+type firewallRunner func(context.Context, string, bool) (FirewallReport, error)
+
 type Desktop struct {
-	mu            sync.Mutex
-	launchMu      sync.Mutex
-	configPath    string
-	configDir     string
-	config        Config
-	network       NetworkState
-	command       *exec.Cmd
-	stopFile      string
-	ticketFile    string
-	statusFile    string
-	directPeers   map[string]struct{}
-	chatHistory   *chatcrypto.HistoryStore
-	fileMu        sync.Mutex
-	fileServer    *filetransfer.Server
-	filePicks     map[string]pickedFile
-	fileJobs      map[string]*fileJob
-	fileAccepting map[string]struct{}
-	fileJobStore  *filetransfer.JobStore
-	logger        *log.Logger
-	http          *http.Client
+	mu                sync.Mutex
+	launchMu          sync.Mutex
+	configPath        string
+	configDir         string
+	config            Config
+	network           NetworkState
+	command           *exec.Cmd
+	stopFile          string
+	ticketFile        string
+	statusFile        string
+	directPeers       map[string]struct{}
+	chatHistory       *chatcrypto.HistoryStore
+	fileMu            sync.Mutex
+	fileServer        *filetransfer.Server
+	filePicks         map[string]pickedFile
+	fileJobs          map[string]*fileJob
+	fileAccepting     map[string]struct{}
+	fileJobStore      *filetransfer.JobStore
+	logger            *log.Logger
+	http              *http.Client
+	repairRunner      wintunRepairRunner
+	firewallRunner    firewallRunner
+	firewall          FirewallReport
+	firewallCheckedAt time.Time
+	updater           *autoupdate.Client
+	updateMu          sync.Mutex
+	updateStatus      autoupdate.Status
+	updateManifest    autoupdate.Manifest
 }
 
 type bootstrapResponse struct {
@@ -134,6 +172,8 @@ type bootstrapResponse struct {
 	Snapshot      *social.Snapshot    `json:"snapshot,omitempty"`
 	Devices       []social.DeviceView `json:"devices,omitempty"`
 	Network       NetworkState        `json:"network"`
+	Firewall      FirewallReport      `json:"firewall"`
+	Update        autoupdate.Status   `json:"update"`
 	Error         string              `json:"error,omitempty"`
 }
 
@@ -203,6 +243,7 @@ func main() {
 		stopWhenParentExits(ctx, *parentPID, cancel)
 	}
 	go desktop.autoStartNetwork(ctx)
+	go desktop.autoUpdateLoop(ctx)
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -221,12 +262,14 @@ func newDesktop(configDir string, logger *log.Logger) (*Desktop, error) {
 	d := &Desktop{
 		configDir: configDir, configPath: filepath.Join(configDir, "desktop.json"),
 		logger: logger, http: &http.Client{Timeout: 8 * time.Second},
-		network:       NetworkState{Status: "stopped", Logs: []string{}},
-		directPeers:   make(map[string]struct{}),
-		fileServer:    filetransfer.NewServer(),
-		filePicks:     make(map[string]pickedFile),
-		fileJobs:      make(map[string]*fileJob),
-		fileAccepting: make(map[string]struct{}),
+		network:        NetworkState{Status: "stopped", Logs: []string{}},
+		directPeers:    make(map[string]struct{}),
+		fileServer:     filetransfer.NewServer(),
+		filePicks:      make(map[string]pickedFile),
+		fileJobs:       make(map[string]*fileJob),
+		fileAccepting:  make(map[string]struct{}),
+		repairRunner:   runWintunRepairCommand,
+		firewallRunner: platformFirewall,
 	}
 	data, err := os.ReadFile(d.configPath)
 	hadConfig := err == nil
@@ -255,6 +298,7 @@ func newDesktop(configDir string, logger *log.Logger) (*Desktop, error) {
 		return nil, fmt.Errorf("open encrypted file jobs: %w", err)
 	}
 	d.restoreFileJobs(d.fileJobStore.Records())
+	d.initializeUpdater()
 	return d, nil
 }
 
@@ -291,6 +335,12 @@ func (d *Desktop) registerAPI(mux *http.ServeMux) {
 	mux.Handle("GET /api/events", websocket.Handler(d.events))
 	mux.HandleFunc("POST /api/network/connect", d.connectNetwork)
 	mux.HandleFunc("POST /api/network/disconnect", d.disconnectNetwork)
+	mux.HandleFunc("POST /api/network/repair", d.repairNetwork)
+	mux.HandleFunc("GET /api/firewall", d.firewallStatusHandler)
+	mux.HandleFunc("POST /api/firewall/repair", d.firewallRepairHandler)
+	mux.HandleFunc("GET /api/update", d.updateStatusHandler)
+	mux.HandleFunc("POST /api/update/check", d.updateCheckHandler)
+	mux.HandleFunc("POST /api/update/install", d.updateInstallHandler)
 	mux.HandleFunc("POST /api/network/release-ui", d.releaseNetworkForUI)
 }
 
@@ -316,7 +366,7 @@ func (d *Desktop) localOnly(next http.Handler) http.Handler {
 
 func (d *Desktop) bootstrap(w http.ResponseWriter, r *http.Request) {
 	config, network := d.stateSnapshot()
-	response := bootstrapResponse{SetupRequired: config.SessionToken == "", Config: publicConfig(config), Network: network}
+	response := bootstrapResponse{SetupRequired: config.SessionToken == "", Config: publicConfig(config), Network: network, Firewall: d.firewallSnapshot(r.Context(), false), Update: d.updateSnapshot()}
 	if !response.SetupRequired {
 		var snapshot social.Snapshot
 		if err := d.socialJSON(r.Context(), http.MethodGet, "/v1/social/snapshot", nil, &snapshot); err != nil {
@@ -338,1483 +388,5 @@ func (d *Desktop) bootstrap(w http.ResponseWriter, r *http.Request) {
 			}
 			d.rememberUserID(snapshot.Me.ID)
 			if response.Network.RoomID != "" && response.Network.RoomName == "" {
-				for _, room := range snapshot.Rooms {
-					if room.ID == response.Network.RoomID {
-						response.Network.RoomName = room.Name
-						d.mu.Lock()
-						d.network.RoomName = room.Name
-						d.mu.Unlock()
-						break
-					}
-				}
-			}
-			if network.RoomID != "" && network.RoomID != protocol.GlobalNetworkID && network.Status != "stopped" && !snapshotHasRoom(snapshot, network.RoomID) {
-				d.appendRevocationLog(network.RoomID)
-				d.stopNetwork()
-				_, response.Network = d.stateSnapshot()
-			}
-		}
-	}
-	writeLocalJSON(w, http.StatusOK, response)
-}
-
-func (d *Desktop) removeDevice(w http.ResponseWriter, r *http.Request) {
-	var request struct {
-		DeviceID string `json:"device_id"`
-	}
-	if !decodeLocalJSON(w, r, &request) || request.DeviceID == "" {
-		return
-	}
-	var response map[string]bool
-	if err := d.socialJSON(r.Context(), http.MethodDelete, "/v1/social/devices/"+url.PathEscape(request.DeviceID), nil, &response); err != nil {
-		writeLocalError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	d.stopNetworkAndWait(r.Context())
-	writeLocalJSON(w, http.StatusOK, response)
-}
-
-func (d *Desktop) preflight(w http.ResponseWriter, _ *http.Request) {
-	d.mu.Lock()
-	clientPath, wintunPath, err := d.resolveRuntimeLocked()
-	d.mu.Unlock()
-	message := "å®¢æˆ·ç«¯ç»„ä»¶å’Œè™šæ‹Ÿç½‘å¡é©±åŠ¨å·²å°±ç»ª"
-	if err != nil {
-		message = err.Error()
-	} else if isAdministrator() {
-		message = "åº”ç”¨è”æœºæ ¸å¿ƒä¸ Wintun å·²å°±ç»ªï¼›é€€å‡ºåº”ç”¨ä¼šåŒæ­¥æ–­å¼€è™šæ‹Ÿç½‘ç»œ"
-	}
-	writeLocalJSON(w, http.StatusOK, map[string]any{
-		"runtime_ready": err == nil, "administrator": isAdministrator(),
-		"client_ready": clientPath != "", "wintun_ready": wintunPath != "", "message": message,
-	})
-}
-
-func (d *Desktop) checkCoordinator(w http.ResponseWriter, r *http.Request) {
-	rawURL := strings.TrimRight(strings.TrimSpace(r.URL.Query().Get("url")), "/")
-	coordinatorURL, err := url.ParseRequestURI(rawURL)
-	if err != nil || coordinatorURL.Host == "" || (coordinatorURL.Scheme != "http" && coordinatorURL.Scheme != "https") {
-		writeLocalJSON(w, http.StatusOK, map[string]any{
-			"reachable": false,
-			"message":   "è¯·å¡«å†™æœ‰æ•ˆçš„ HTTP æˆ– HTTPS åè°ƒæœåŠ¡å™¨åœ°å€",
-		})
-		return
-	}
-	healthRequest, err := http.NewRequestWithContext(r.Context(), http.MethodGet, rawURL+"/healthz", nil)
-	if err != nil {
-		writeLocalJSON(w, http.StatusOK, map[string]any{"reachable": false, "message": "æ— æ³•åˆ›å»ºæœåŠ¡å™¨æ£€æµ‹è¯·æ±‚"})
-		return
-	}
-	response, err := d.http.Do(healthRequest)
-	if err != nil {
-		message := "æ— æ³•è¿æ¥åè°ƒæœåŠ¡å™¨ï¼Œè¯·ç¡®è®¤æœåŠ¡å™¨åœ°å€ã€ç«¯å£ã€é˜²ç«å¢™å’ŒæœåŠ¡è¿›ç¨‹"
-		hostname := strings.ToLower(coordinatorURL.Hostname())
-		if hostname == "localhost" || (net.ParseIP(hostname) != nil && net.ParseIP(hostname).IsLoopback()) {
-			message = "æœ¬æœºåè°ƒæœåŠ¡å™¨æœªå¯åŠ¨ã€‚è¯·å…ˆè¿è¡Œ coordinator.exeï¼Œå†é‡æ–°æ£€æµ‹"
-		}
-		writeLocalJSON(w, http.StatusOK, map[string]any{"reachable": false, "message": message})
-		return
-	}
-	defer response.Body.Close()
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		writeLocalJSON(w, http.StatusOK, map[string]any{
-			"reachable": false,
-			"message":   fmt.Sprintf("åè°ƒæœåŠ¡å™¨å¥åº·æ£€æŸ¥è¿”å› HTTP %d", response.StatusCode),
-		})
-		return
-	}
-	writeLocalJSON(w, http.StatusOK, map[string]any{
-		"reachable": true,
-		"message":   "åè°ƒæœåŠ¡å™¨è¿æ¥æ­£å¸¸",
-	})
-}
-
-func (d *Desktop) logout(w http.ResponseWriter, r *http.Request) {
-	d.invalidateSession("ç”¨æˆ·é€‰æ‹©é‡æ–°é…ç½®è´¦å·ï¼Œæ­£åœ¨æ–­å¼€ç½‘ç»œ")
-	d.stopNetworkAndWait(r.Context())
-	writeLocalJSON(w, http.StatusOK, map[string]bool{"logged_out": true})
-}
-
-func (d *Desktop) invalidateSession(message string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.config.SessionToken == "" {
-		return
-	}
-	d.config.SessionToken = ""
-	d.config.UserID = ""
-	d.network.Logs = append(d.network.Logs, message)
-	if err := d.saveConfigLocked(); err != nil && d.logger != nil {
-		d.logger.Printf("clear revoked session: %v", err)
-	}
-}
-
-func snapshotHasRoom(snapshot social.Snapshot, roomID string) bool {
-	for _, room := range snapshot.Rooms {
-		if room.ID == roomID {
-			return true
-		}
-	}
-	return false
-}
-
-func (d *Desktop) appendRevocationLog(roomID string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.network.RoomID == roomID {
-		d.network.Logs = append(d.network.Logs, "æˆ¿é—´è®¿é—®å·²è¢«æ’¤é”€ï¼Œæ­£åœ¨æ–­å¼€ç½‘ç»œ")
-	}
-}
-
-type setupRequest struct {
-	CoordinatorURL  string `json:"coordinator_url"`
-	STUN            string `json:"stun"`
-	Relay           string `json:"relay"`
-	DeploymentToken string `json:"deployment_token"`
-	Username        string `json:"username"`
-	DisplayName     string `json:"display_name"`
-	Mode            string `json:"mode,omitempty"`
-	Password        string `json:"password,omitempty"`
-	TunName         string `json:"tun_name"`
-}
-
-type passwordResetRequest struct {
-	Username    string `json:"username"`
-	NewPassword string `json:"new_password"`
-}
-
-func (d *Desktop) resetPassword(w http.ResponseWriter, r *http.Request) {
-	var request passwordResetRequest
-	if !decodeLocalJSON(w, r, &request) {
-		return
-	}
-	request.Username = strings.ToLower(strings.TrimSpace(request.Username))
-	passwordLength := len([]byte(request.NewPassword))
-	if request.Username == "" || passwordLength < 8 || passwordLength > 64 || strings.ContainsAny(request.NewPassword, "\x00\r\n") {
-		writeLocalError(w, http.StatusBadRequest, "è¯·å¡«å†™è´¦å·ï¼Œå¹¶è®¾ç½® 8â€“64 ä¸ªå­—ç¬¦çš„æ–°å¯†ç ")
-		return
-	}
-	d.mu.Lock()
-	config := d.config
-	d.mu.Unlock()
-	if strings.ToLower(strings.TrimSpace(config.Username)) != request.Username || config.Credential == "" {
-		writeLocalError(w, http.StatusForbidden, "è¿™å°ç”µè„‘æ²¡æœ‰ä¿å­˜è¯¥è´¦å·çš„ç™»å½•èº«ä»½ï¼Œæ— æ³•åœ¨æœ¬æœºé‡ç½®å¯†ç ")
-		return
-	}
-	identity, err := device.Load(filepath.Join(d.configDir, "identity.json"))
-	if err != nil {
-		writeLocalError(w, http.StatusForbidden, "æœ¬æœºè´¦å·èº«ä»½å·²ä¸¢å¤±ï¼Œæ— æ³•å®‰å…¨é‡ç½®å¯†ç ")
-		return
-	}
-	var status social.AccountStatus
-	err = d.remoteJSONWithConfig(r.Context(), config, http.MethodPost, "/v1/social/password/reset", social.PasswordResetRequest{
-		Username: request.Username, Credential: config.Credential,
-		DeviceID: identity.NodeID(), DevicePublicKey: identity.PublicKey(), NewPassword: request.NewPassword,
-	}, &status, false)
-	if err != nil {
-		var remoteErr *remoteAPIError
-		if errors.As(err, &remoteErr) && (remoteErr.StatusCode == http.StatusUnauthorized || remoteErr.StatusCode == http.StatusForbidden) {
-			writeLocalError(w, http.StatusForbidden, "æ— æ³•éªŒè¯è¿™å°ç”µè„‘çš„è´¦å·èº«ä»½ï¼Œè¯·ç¡®è®¤è¿™æ˜¯ä»¥å‰ç™»å½•è¿‡è¯¥è´¦å·çš„ç”µè„‘")
-			return
-		}
-		writeLocalError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	d.invalidateSession("è´¦å·å¯†ç å·²é‡ç½®ï¼Œæ—§ä¼šè¯å’Œç½‘ç»œç¥¨æ®å·²å¤±æ•ˆ")
-	d.stopNetworkAndWait(r.Context())
-	writeLocalJSON(w, http.StatusOK, map[string]any{"reset": true, "account": status})
-}
-
-func (d *Desktop) setup(w http.ResponseWriter, r *http.Request) {
-	var request setupRequest
-	if !decodeLocalJSON(w, r, &request) {
-		return
-	}
-	request.Username = strings.ToLower(strings.TrimSpace(request.Username))
-	request.DisplayName = request.Username
-	temporary := Config{
-		CoordinatorURL: strings.TrimRight(strings.TrimSpace(request.CoordinatorURL), "/"),
-		STUN:           strings.TrimSpace(request.STUN), Relay: strings.TrimSpace(request.Relay),
-		DeploymentToken: request.DeploymentToken,
-		Username:        request.Username, DisplayName: request.DisplayName,
-		TunName: strings.TrimSpace(request.TunName),
-	}
-	applyPackagedNetworkDefaults(&temporary)
-	coordinatorURL, urlErr := url.ParseRequestURI(temporary.CoordinatorURL)
-	if urlErr != nil || coordinatorURL.Host == "" || (coordinatorURL.Scheme != "http" && coordinatorURL.Scheme != "https") || request.Username == "" {
-		writeLocalError(w, http.StatusBadRequest, "è¯·å¡«å†™æœ‰æ•ˆçš„æœåŠ¡å™¨å’Œç”¨æˆ·å")
-		return
-	}
-	request.Mode = strings.ToLower(strings.TrimSpace(request.Mode))
-	if request.Mode != "" && request.Mode != "register" && request.Mode != "login" {
-		writeLocalError(w, http.StatusBadRequest, "è¯·é€‰æ‹©æ³¨å†Œè´¦å·æˆ–ç™»å½•è´¦å·")
-		return
-	}
-	passwordLength := len([]byte(request.Password))
-	if request.Mode != "" && (passwordLength < 8 || passwordLength > 64 || strings.ContainsAny(request.Password, "\x00\r\n")) {
-		writeLocalError(w, http.StatusBadRequest, "å¯†ç å¿…é¡»ä¸º 8â€“64 ä¸ªå­—ç¬¦ä¸”ä¸èƒ½åŒ…å«æ¢è¡Œ")
-		return
-	}
-	d.mu.Lock()
-	credential := d.config.Credential
-	lastRoomID := d.config.LastRoomID
-	if d.config.Username != strings.ToLower(strings.TrimSpace(request.Username)) {
-		credential = ""
-		lastRoomID = ""
-	}
-	d.mu.Unlock()
-	if credential == "" {
-		var err error
-		credential, err = newCredential()
-		if err != nil {
-			writeLocalError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
-	identity, err := device.LoadOrCreate(filepath.Join(d.configDir, "identity.json"))
-	if err != nil {
-		writeLocalError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	temporary.Credential = credential
-	var session social.Session
-	loginBody := social.LoginRequest{
-		Username: temporary.Username, Credential: credential,
-		DeviceID: identity.NodeID(), DevicePublicKey: identity.PublicKey(),
-		Password: request.Password,
-	}
-	registerBody := social.RegisterRequest{
-		Username: temporary.Username, DisplayName: temporary.DisplayName,
-		DeviceID: identity.NodeID(), DevicePublicKey: identity.PublicKey(), Credential: credential,
-		Password: request.Password,
-	}
-	switch request.Mode {
-	case "register":
-		if err := d.remoteJSONWithConfig(r.Context(), temporary, http.MethodPost, "/v1/social/register", registerBody, &session, false); err != nil {
-			writeLocalError(w, http.StatusBadGateway, err.Error())
-			return
-		}
-	case "login":
-		if err := d.remoteJSONWithConfig(r.Context(), temporary, http.MethodPost, "/v1/social/login", loginBody, &session, false); err != nil {
-			writeLocalError(w, http.StatusBadGateway, err.Error())
-			return
-		}
-	default:
-		// Compatibility path for the previous trusted-client setup flow.
-		if err := d.remoteJSONWithConfig(r.Context(), temporary, http.MethodPost, "/v1/social/login", loginBody, &session, false); err != nil {
-			var remoteErr *remoteAPIError
-			if !errors.As(err, &remoteErr) || remoteErr.StatusCode != http.StatusUnauthorized {
-				writeLocalError(w, http.StatusBadGateway, err.Error())
-				return
-			}
-			if err := d.remoteJSONWithConfig(r.Context(), temporary, http.MethodPost, "/v1/social/register", registerBody, &session, false); err != nil {
-				writeLocalError(w, http.StatusBadGateway, err.Error())
-				return
-			}
-		}
-	}
-	temporary.SessionToken = session.Token
-	temporary.UserID = session.User.ID
-	temporary.LastRoomID = lastRoomID
-	d.mu.Lock()
-	temporary.ClientPath = d.config.ClientPath
-	temporary.WintunDLL = d.config.WintunDLL
-	d.config = temporary
-	err = d.saveConfigLocked()
-	d.mu.Unlock()
-	if err != nil {
-		writeLocalError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeLocalJSON(w, http.StatusOK, map[string]any{"configured": true, "user": session.User})
-	go d.autoStartNetwork(context.Background())
-}
-
-func (d *Desktop) searchUsers(w http.ResponseWriter, r *http.Request) {
-	var result any
-	if err := d.socialJSON(r.Context(), http.MethodGet, "/v1/social/users?q="+url.QueryEscape(r.URL.Query().Get("q")), nil, &result); err != nil {
-		writeLocalError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	writeLocalJSON(w, http.StatusOK, result)
-}
-
-func (d *Desktop) friendRequest(w http.ResponseWriter, r *http.Request) {
-	d.proxyAction(w, r, http.MethodPost, "/v1/social/friend-requests")
-}
-
-func (d *Desktop) friendAccept(w http.ResponseWriter, r *http.Request) {
-	var request struct {
-		RequestID string `json:"request_id"`
-	}
-	if !decodeLocalJSON(w, r, &request) || request.RequestID == "" {
-		return
-	}
-	d.proxyJSON(w, r, http.MethodPost, "/v1/social/friend-requests/"+url.PathEscape(request.RequestID)+"/accept", map[string]any{})
-}
-
-func (d *Desktop) friendRequestRemove(w http.ResponseWriter, r *http.Request) {
-	var request struct {
-		RequestID string `json:"request_id"`
-	}
-	if !decodeLocalJSON(w, r, &request) || request.RequestID == "" {
-		return
-	}
-	d.proxyJSON(w, r, http.MethodDelete, "/v1/social/friend-requests/"+url.PathEscape(request.RequestID), nil)
-}
-
-func (d *Desktop) friendRemove(w http.ResponseWriter, r *http.Request) {
-	var request struct {
-		UserID string `json:"user_id"`
-	}
-	if !decodeLocalJSON(w, r, &request) || request.UserID == "" {
-		return
-	}
-	d.proxyJSON(w, r, http.MethodDelete, "/v1/social/friends/"+url.PathEscape(request.UserID), nil)
-}
-
-func (d *Desktop) createRoom(w http.ResponseWriter, r *http.Request) {
-	d.proxyAction(w, r, http.MethodPost, "/v1/social/rooms")
-}
-
-func (d *Desktop) joinRoom(w http.ResponseWriter, r *http.Request) {
-	d.proxyAction(w, r, http.MethodPost, "/v1/social/rooms/join")
-}
-
-func (d *Desktop) inviteFriend(w http.ResponseWriter, r *http.Request) {
-	var request struct {
-		RoomID string `json:"room_id"`
-		UserID string `json:"user_id"`
-	}
-	if !decodeLocalJSON(w, r, &request) || request.RoomID == "" || request.UserID == "" {
-		return
-	}
-	d.proxyJSON(w, r, http.MethodPost, "/v1/social/rooms/"+url.PathEscape(request.RoomID)+"/invite", map[string]string{"user_id": request.UserID})
-}
-
-func (d *Desktop) removeRoomMember(w http.ResponseWriter, r *http.Request) {
-	var request struct {
-		RoomID string `json:"room_id"`
-		UserID string `json:"user_id"`
-	}
-	if !decodeLocalJSON(w, r, &request) || request.RoomID == "" || request.UserID == "" {
-		return
-	}
-	d.proxyJSON(w, r, http.MethodDelete, "/v1/social/rooms/"+url.PathEscape(request.RoomID)+"/members/"+url.PathEscape(request.UserID), nil)
-}
-
-func (d *Desktop) leaveOrDeleteRoom(w http.ResponseWriter, r *http.Request) {
-	var request struct {
-		RoomID string `json:"room_id"`
-	}
-	if !decodeLocalJSON(w, r, &request) || request.RoomID == "" {
-		return
-	}
-	var result map[string]bool
-	if err := d.socialJSON(r.Context(), http.MethodDelete, "/v1/social/rooms/"+url.PathEscape(request.RoomID), nil, &result); err != nil {
-		writeLocalError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	d.mu.Lock()
-	connected := d.network.RoomID == request.RoomID && d.network.Status != "stopped"
-	d.mu.Unlock()
-	if connected {
-		d.stopNetworkAndWait(r.Context())
-	}
-	writeLocalJSON(w, http.StatusOK, result)
-}
-
-func (d *Desktop) listRoomMessages(w http.ResponseWriter, r *http.Request) {
-	roomID := strings.TrimSpace(r.URL.Query().Get("room_id"))
-	if roomID == "" {
-		writeLocalError(w, http.StatusBadRequest, "ç¼ºå°‘æˆ¿é—´ ID")
-		return
-	}
-	path := "/v1/social/rooms/" + url.PathEscape(roomID) + "/messages"
-	query := url.Values{}
-	if after := r.URL.Query().Get("after"); after != "" {
-		query.Set("after", after)
-	}
-	if limit := r.URL.Query().Get("limit"); limit != "" {
-		query.Set("limit", limit)
-	}
-	if encoded := query.Encode(); encoded != "" {
-		path += "?" + encoded
-	}
-	var history social.ChatHistory
-	if err := d.socialJSON(r.Context(), http.MethodGet, path, nil, &history); err != nil {
-		after, _ := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
-		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		cached := d.chatHistory.List(roomID, after, limit)
-		if len(cached) > 0 {
-			latest := cached[len(cached)-1].Sequence
-			writeLocalJSON(w, http.StatusOK, social.ChatHistory{Messages: cached, LatestSequence: latest, LocalOnly: true})
-			return
-		}
-		writeLocalError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	for index := range history.Messages {
-		history.Messages[index] = d.decryptChatMessage(history.Messages[index])
-	}
-	d.cacheChatMessages(history.Messages)
-	writeLocalJSON(w, http.StatusOK, history)
-}
-
-func (d *Desktop) sendRoomMessage(w http.ResponseWriter, r *http.Request) {
-	var request struct {
-		RoomID   string `json:"room_id"`
-		ClientID string `json:"client_id"`
-		Text     string `json:"text"`
-	}
-	if !decodeLocalJSON(w, r, &request) || request.RoomID == "" || request.ClientID == "" || strings.TrimSpace(request.Text) == "" {
-		return
-	}
-	snapshot, room, err := d.chatRoom(r.Context(), request.RoomID)
-	if err != nil {
-		writeLocalError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	recipients := make(map[string]string, len(room.Members))
-	legacyRecipients := make(map[string]string, len(room.Members))
-	legacyDevices := make(map[string]string, len(room.Members))
-	legacyCompatible := true
-	for _, member := range room.Members {
-		if member.User.ID == "" || member.DevicePublicKey == "" {
-			writeLocalError(w, http.StatusConflict, "æˆ¿é—´æˆå‘˜è®¾å¤‡å¯†é’¥å°šæœªå°±ç»ªï¼Œè¯·è®©æˆå‘˜é‡æ–°ç™»å½•åå†è¯•")
-			return
-		}
-		if member.DeviceID == "" {
-			writeLocalError(w, http.StatusConflict, "room member device id is missing")
-			return
-		}
-		recipients[member.DeviceID] = member.DevicePublicKey
-		if previousDevice, exists := legacyDevices[member.User.ID]; exists && previousDevice != member.DeviceID {
-			legacyCompatible = false
-		} else {
-			legacyDevices[member.User.ID] = member.DeviceID
-			legacyRecipients[member.User.ID] = member.DevicePublicKey
-		}
-	}
-	envelope, err := chatcrypto.Encrypt(room.ID, snapshot.Me.ID, request.ClientID, room.ChatKeyEpoch, request.Text, recipients)
-	if err != nil {
-		writeLocalError(w, http.StatusBadRequest, "æ— æ³•åŠ å¯†æ¶ˆæ¯: "+err.Error())
-		return
-	}
-	var confirmation struct {
-		Message   social.ChatMessageView `json:"message"`
-		Confirmed bool                   `json:"confirmed"`
-		Duplicate bool                   `json:"duplicate"`
-	}
-	messagePath := "/v1/social/rooms/" + url.PathEscape(request.RoomID) + "/messages"
-	err = d.socialJSON(r.Context(), http.MethodPost, messagePath, map[string]any{
-		"client_id": request.ClientID, "envelope": envelope,
-	}, &confirmation)
-	if err != nil && legacyCompatible && isLegacyChatEnvelopeMismatch(err) {
-		legacyEnvelope, legacyErr := chatcrypto.Encrypt(room.ID, snapshot.Me.ID, request.ClientID, room.ChatKeyEpoch, request.Text, legacyRecipients)
-		if legacyErr == nil {
-			err = d.socialJSON(r.Context(), http.MethodPost, messagePath, map[string]any{
-				"client_id": request.ClientID, "envelope": legacyEnvelope,
-			}, &confirmation)
-		}
-	}
-	if err != nil {
-		writeLocalError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	confirmation.Message = d.decryptChatMessageForUser(confirmation.Message, snapshot.Me.ID)
-	d.cacheChatMessages([]social.ChatMessageView{confirmation.Message})
-	writeLocalJSON(w, http.StatusOK, confirmation)
-}
-
-func isLegacyChatEnvelopeMismatch(err error) bool {
-	if err == nil {
-		return false
-	}
-	message := strings.ToLower(err.Error())
-	return strings.Contains(message, "400 bad request") && strings.Contains(message, "invalid input")
-}
-
-func (d *Desktop) markRoomRead(w http.ResponseWriter, r *http.Request) {
-	var request struct {
-		RoomID   string `json:"room_id"`
-		Sequence uint64 `json:"sequence"`
-	}
-	if !decodeLocalJSON(w, r, &request) || request.RoomID == "" {
-		return
-	}
-	d.proxyJSON(w, r, http.MethodPost, "/v1/social/rooms/"+url.PathEscape(request.RoomID)+"/read", map[string]uint64{"sequence": request.Sequence})
-}
-
-func (d *Desktop) relayVoiceSignal(w http.ResponseWriter, r *http.Request) {
-	var request struct {
-		RoomID            string          `json:"room_id"`
-		RecipientID       string          `json:"recipient_id"`
-		RecipientDeviceID string          `json:"recipient_device_id,omitempty"`
-		CallID            string          `json:"call_id"`
-		SignalID          string          `json:"signal_id"`
-		Kind              string          `json:"kind"`
-		Payload           json.RawMessage `json:"payload"`
-	}
-	if !decodeLocalJSON(w, r, &request) {
-		return
-	}
-	if request.RoomID == "" || request.RecipientID == "" || request.CallID == "" || request.SignalID == "" || !json.Valid(request.Payload) || len(request.Payload) == 0 || len(request.Payload) > protocol.MaxVoiceSignalBytes {
-		writeLocalError(w, http.StatusBadRequest, "è¯­éŸ³ä¿¡ä»¤è¯·æ±‚æ— æ•ˆ")
-		return
-	}
-	snapshot, room, err := d.chatRoom(r.Context(), request.RoomID)
-	if err != nil {
-		writeLocalError(w, http.StatusForbidden, err.Error())
-		return
-	}
-	status, statusErr := d.readClientStatus(request.RoomID)
-	online := make(map[string]bool, len(status.Peers))
-	direct := make(map[string]bool, len(status.DirectPeers))
-	for _, peer := range status.Peers {
-		online[peer.NodeID] = true
-	}
-	for _, nodeID := range status.DirectPeers {
-		direct[nodeID] = true
-	}
-	recipientDeviceID, recipientPublicKey := "", ""
-	matchingMembers := make([]social.RoomMemberView, 0)
-	for _, member := range room.Members {
-		if member.User.ID == request.RecipientID && (request.RecipientDeviceID == "" || member.DeviceID == request.RecipientDeviceID) {
-			matchingMembers = append(matchingMembers, member)
-		}
-	}
-	if statusErr != nil && len(matchingMembers) == 1 {
-		recipientDeviceID, recipientPublicKey = matchingMembers[0].DeviceID, matchingMembers[0].DevicePublicKey
-	}
-	for pass := 0; pass < 2 && recipientDeviceID == ""; pass++ {
-		for _, member := range matchingMembers {
-			if !online[member.DeviceID] {
-				continue
-			}
-			if pass == 0 && !direct[member.DeviceID] {
-				continue
-			}
-			recipientDeviceID, recipientPublicKey = member.DeviceID, member.DevicePublicKey
-			break
-		}
-	}
-	if recipientPublicKey == "" || request.RecipientID == snapshot.Me.ID {
-		writeLocalError(w, http.StatusBadRequest, "è¯­éŸ³æ¥æ”¶è€…ä¸æ˜¯å½“å‰æˆ¿é—´æˆå‘˜æˆ–ç¼ºå°‘è®¾å¤‡å¯†é’¥")
-		return
-	}
-	identity, err := device.LoadOrCreate(filepath.Join(d.configDir, "identity.json"))
-	if err != nil {
-		writeLocalError(w, http.StatusInternalServerError, "æ— æ³•è¯»å–æœ¬æœºè¯­éŸ³èº«ä»½")
-		return
-	}
-	envelope, err := voicecrypto.Encrypt(identity.PrivateKey(), recipientPublicKey, request.RoomID, snapshot.Me.ID, request.RecipientID, request.CallID, request.SignalID, request.Kind, request.Payload)
-	if err != nil {
-		writeLocalError(w, http.StatusBadRequest, "è¯­éŸ³ä¿¡ä»¤æ— æ•ˆ")
-		return
-	}
-	var confirmation map[string]any
-	err = d.socialJSON(r.Context(), http.MethodPost, "/v1/social/rooms/"+url.PathEscape(request.RoomID)+"/voice-signals", map[string]any{
-		"recipient_id": request.RecipientID, "recipient_device_id": recipientDeviceID, "call_id": request.CallID, "signal_id": request.SignalID,
-		"kind": request.Kind, "envelope": envelope,
-	}, &confirmation)
-	if err != nil {
-		writeLocalError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	writeLocalJSON(w, http.StatusAccepted, confirmation)
-}
-
-func (d *Desktop) events(local *websocket.Conn) {
-	d.mu.Lock()
-	config := d.config
-	d.mu.Unlock()
-	if config.SessionToken == "" {
-		_ = local.Close()
-		return
-	}
-	coordinator, err := url.Parse(config.CoordinatorURL)
-	if err != nil {
-		_ = local.Close()
-		return
-	}
-	if coordinator.Scheme == "https" {
-		coordinator.Scheme = "wss"
-	} else {
-		coordinator.Scheme = "ws"
-	}
-	coordinator.Path = "/v1/social/events"
-	coordinator.RawQuery = ""
-	upstreamConfig, err := websocket.NewConfig(coordinator.String(), strings.TrimRight(config.CoordinatorURL, "/"))
-	if err != nil {
-		_ = local.Close()
-		return
-	}
-	upstreamConfig.Header.Set("Authorization", "Bearer "+config.SessionToken)
-	upstream, err := websocket.DialConfig(upstreamConfig)
-	if err != nil {
-		_ = local.Close()
-		return
-	}
-	defer upstream.Close()
-	local.PayloadType = websocket.TextFrame
-	for {
-		var event social.Event
-		if err := websocket.JSON.Receive(upstream, &event); err != nil {
-			return
-		}
-		if event.Message != nil {
-			decrypted := d.decryptChatMessage(*event.Message)
-			event.Message = &decrypted
-			d.cacheChatMessages([]social.ChatMessageView{decrypted})
-		}
-		if event.Transfer != nil {
-			d.applyFileEvent(*event.Transfer)
-			d.scheduleAutomaticFileAccept(*event.Transfer)
-			public := event.Transfer
-			public.AccessToken = ""
-			event.Transfer = public
-		}
-		if event.Voice != nil {
-			if err := d.decryptVoiceSignal(event.Voice); err != nil {
-				d.logger.Printf("drop invalid encrypted voice signal %s: %v", event.ID, err)
-				continue
-			}
-		}
-		_ = local.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		if err := websocket.JSON.Send(local, event); err != nil {
-			return
-		}
-	}
-}
-
-func (d *Desktop) decryptVoiceSignal(signal *social.VoiceSignalView) error {
-	if signal == nil || signal.Envelope == nil || signal.SenderDevicePublicKey == "" {
-		return voicecrypto.ErrInvalidEnvelope
-	}
-	d.mu.Lock()
-	recipientID := d.config.UserID
-	d.mu.Unlock()
-	identity, err := device.LoadOrCreate(filepath.Join(d.configDir, "identity.json"))
-	if err != nil {
-		return err
-	}
-	if signal.RecipientDeviceID != "" && signal.RecipientDeviceID != identity.NodeID() {
-		return errors.New("voice signal targets another account device")
-	}
-	payload, err := voicecrypto.Decrypt(identity.PrivateKey(), signal.SenderDevicePublicKey, signal.RoomID, signal.Sender.ID, recipientID, signal.CallID, signal.ID, signal.Kind, *signal.Envelope)
-	if err != nil || !json.Valid(payload) {
-		return voicecrypto.ErrInvalidEnvelope
-	}
-	signal.Payload = append(json.RawMessage(nil), payload...)
-	signal.Envelope = nil
-	signal.SenderDevicePublicKey = ""
-	return nil
-}
-
-func (d *Desktop) chatRoom(ctx context.Context, roomID string) (social.Snapshot, social.RoomView, error) {
-	var snapshot social.Snapshot
-	if err := d.socialJSON(ctx, http.MethodGet, "/v1/social/snapshot", nil, &snapshot); err != nil {
-		return social.Snapshot{}, social.RoomView{}, err
-	}
-	d.rememberUserID(snapshot.Me.ID)
-	for _, room := range snapshot.Rooms {
-		if room.ID == roomID {
-			return snapshot, room, nil
-		}
-	}
-	return social.Snapshot{}, social.RoomView{}, errors.New("ä½ ä¸æ˜¯è¯¥æˆ¿é—´æˆå‘˜")
-}
-
-func (d *Desktop) decryptChatMessage(message social.ChatMessageView) social.ChatMessageView {
-	d.mu.Lock()
-	userID := d.config.UserID
-	d.mu.Unlock()
-	return d.decryptChatMessageForUser(message, userID)
-}
-
-func (d *Desktop) decryptChatMessageForUser(message social.ChatMessageView, userID string) social.ChatMessageView {
-	if message.Envelope == nil {
-		return message
-	}
-	identity, err := device.LoadOrCreate(filepath.Join(d.configDir, "identity.json"))
-	if err == nil {
-		message.Text, err = chatcrypto.Decrypt(identity.PrivateKey(), identity.NodeID(), message.RoomID, message.Sender.ID, message.ClientID, *message.Envelope)
-		if errors.Is(err, chatcrypto.ErrRecipientMissing) {
-			// Messages created before multi-device accounts keyed recipients by user ID.
-			message.Text, err = chatcrypto.Decrypt(identity.PrivateKey(), userID, message.RoomID, message.Sender.ID, message.ClientID, *message.Envelope)
-		}
-	}
-	message.Envelope = nil
-	if err != nil {
-		message.Text = "[æ— æ³•è§£å¯†ï¼šæ¶ˆæ¯å¯†é’¥ä¸å¯ç”¨æˆ–å†…å®¹å·²æŸå]"
-		message.DecryptionFailed = true
-	}
-	return message
-}
-
-func (d *Desktop) cacheChatMessages(messages []social.ChatMessageView) {
-	if d.chatHistory == nil {
-		return
-	}
-	if err := d.chatHistory.Merge(messages); err != nil && d.logger != nil {
-		d.logger.Printf("save encrypted local chat history: %v", err)
-	}
-}
-
-func (d *Desktop) rememberUserID(userID string) {
-	if userID == "" {
-		return
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.config.UserID == userID {
-		return
-	}
-	d.config.UserID = userID
-	if err := d.saveConfigLocked(); err != nil && d.logger != nil {
-		d.logger.Printf("save user identity: %v", err)
-	}
-}
-
-func (d *Desktop) proxyAction(w http.ResponseWriter, r *http.Request, method, path string) {
-	var payload any
-	if !decodeLocalJSON(w, r, &payload) {
-		return
-	}
-	d.proxyJSON(w, r, method, path, payload)
-}
-
-func (d *Desktop) proxyJSON(w http.ResponseWriter, r *http.Request, method, path string, payload any) {
-	var result any
-	if err := d.socialJSON(r.Context(), method, path, payload, &result); err != nil {
-		writeLocalError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	writeLocalJSON(w, http.StatusOK, result)
-}
-
-func (d *Desktop) connectNetwork(w http.ResponseWriter, r *http.Request) {
-	var request struct {
-		RoomID string `json:"room_id"`
-	}
-	if !decodeLocalJSON(w, r, &request) {
-		return
-	}
-	if request.RoomID != "" {
-		var snapshot social.Snapshot
-		if err := d.socialJSON(r.Context(), http.MethodGet, "/v1/social/snapshot", nil, &snapshot); err != nil {
-			writeLocalError(w, http.StatusBadGateway, err.Error())
-			return
-		}
-		member := false
-		for index := range snapshot.Rooms {
-			if snapshot.Rooms[index].ID == request.RoomID {
-				member = true
-				break
-			}
-		}
-		if !member {
-			writeLocalError(w, http.StatusForbidden, "ä½ ä¸æ˜¯è¯¥æˆ¿é—´æˆå‘˜")
-			return
-		}
-		d.rememberLastRoom(request.RoomID)
-	}
-	if err := d.startNetwork(r.Context()); err != nil {
-		writeLocalError(w, http.StatusConflict, err.Error())
-		return
-	}
-	writeLocalJSON(w, http.StatusAccepted, map[string]bool{"started": true})
-}
-
-func (d *Desktop) rememberLastRoom(roomID string) {
-	roomID = strings.TrimSpace(roomID)
-	if roomID == "" {
-		return
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.config.LastRoomID == roomID {
-		return
-	}
-	d.config.LastRoomID = roomID
-	if err := d.saveConfigLocked(); err != nil && d.logger != nil {
-		d.logger.Printf("save last active room: %v", err)
-	}
-}
-
-func (d *Desktop) autoStartNetwork(parent context.Context) {
-	d.mu.Lock()
-	if d.config.SessionToken == "" || d.command != nil {
-		d.mu.Unlock()
-		return
-	}
-	d.mu.Unlock()
-
-	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
-	defer cancel()
-	if err := d.startNetwork(ctx); err != nil {
-		d.mu.Lock()
-		if d.command == nil {
-			d.network = NetworkState{
-				Status: "error", RoomID: protocol.GlobalNetworkID, RoomName: "å…¨å±€è™šæ‹Ÿç½‘ç»œ",
-				LastError: err.Error(), Logs: []string{"åº”ç”¨å¯åŠ¨ç½‘ç»œå¤±è´¥: " + err.Error()},
-			}
-		}
-		d.mu.Unlock()
-	}
-}
-
-func preferredRoom(rooms []social.RoomView, preferredRoomID string) (social.RoomView, bool) {
-	for _, room := range rooms {
-		if room.ID == preferredRoomID {
-			return room, true
-		}
-	}
-	if len(rooms) == 0 {
-		return social.RoomView{}, false
-	}
-	return rooms[0], true
-}
-
-func (d *Desktop) disconnectNetwork(w http.ResponseWriter, r *http.Request) {
-	if err := d.stopNetworkAndWait(r.Context()); err != nil {
-		writeLocalError(w, http.StatusGatewayTimeout, err.Error())
-		return
-	}
-	writeLocalJSON(w, http.StatusOK, map[string]bool{"stopped": true})
-}
-
-func (d *Desktop) releaseNetworkForUI(w http.ResponseWriter, _ *http.Request) {
-	d.stopNetwork()
-	writeLocalJSON(w, http.StatusOK, map[string]bool{"retained_by_service": false})
-}
-
-func (d *Desktop) startNetwork(ctx context.Context) error {
-	d.launchMu.Lock()
-	defer d.launchMu.Unlock()
-	d.mu.Lock()
-	if d.command != nil {
-		d.mu.Unlock()
-		return nil
-	}
-	d.mu.Unlock()
-	identity, err := device.LoadOrCreate(filepath.Join(d.configDir, "identity.json"))
-	if err != nil {
-		return fmt.Errorf("è¯»å–è®¾å¤‡èº«ä»½å¤±è´¥: %w", err)
-	}
-	signedTicket, ticketSupported, err := d.issueNetworkTicket(ctx, identity.NodeID(), identity.PublicKey())
-	if err != nil {
-		return err
-	}
-	ticketFile := filepath.Join(d.configDir, "network-ticket.txt")
-	_ = os.Remove(ticketFile)
-	if ticketSupported {
-		if err := writeRoomTicket(ticketFile, signedTicket.Token); err != nil {
-			return fmt.Errorf("ä¿å­˜å…¨å±€ç½‘ç»œç¥¨æ®å¤±è´¥: %w", err)
-		}
-	}
-
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.command != nil {
-		return nil
-	}
-	clientPath, wintunDLL, err := d.resolveRuntimeLocked()
-	if err != nil {
-		return err
-	}
-	d.stopFile = filepath.Join(d.configDir, "client.stop")
-	_ = os.Remove(d.stopFile)
-	d.statusFile = filepath.Join(d.configDir, "network-status.json")
-	_ = os.Remove(d.statusFile)
-	args := []string{
-		"-coordinator", d.config.CoordinatorURL, "-room", protocol.GlobalNetworkID,
-		"-name", d.config.DisplayName, "-state", filepath.Join(d.configDir, "identity.json"),
-		"-tun", "-tun-name", d.config.TunName,
-		"-wintun-dll", wintunDLL, "-stop-file", d.stopFile,
-		"-status-file", d.statusFile,
-	}
-	accessMode := "legacy-token"
-	if ticketSupported {
-		args = append(args, "-ticket-file", ticketFile)
-		accessMode = "scoped-ticket"
-	} else {
-		args = append(args, "-token", d.config.DeploymentToken)
-	}
-	if d.config.STUN != "" {
-		args = append(args, "-stun", d.config.STUN)
-	}
-	if d.config.Relay != "" {
-		args = append(args, "-relay", d.config.Relay)
-	}
-	command := exec.Command(clientPath, args...)
-	configureChildProcess(command)
-	stdout, err := command.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	stderr, err := command.StderrPipe()
-	if err != nil {
-		return err
-	}
-	if err := command.Start(); err != nil {
-		return fmt.Errorf("å¯åŠ¨ç½‘ç»œæ ¸å¿ƒå¤±è´¥: %w", err)
-	}
-	d.command = command
-	d.ticketFile = ticketFile
-	d.directPeers = make(map[string]struct{})
-	logs := []string{"æ­£åœ¨å¯åŠ¨åŠ å¯†ç½‘ç»œâ€¦"}
-	if ticketSupported {
-		logs = append(logs, "å·²å¯ç”¨çŸ­æœŸç­¾åå…¨å±€ç½‘ç»œç¥¨æ®")
-	} else {
-		logs = append(logs, "æœåŠ¡å™¨æœªå¯ç”¨ç½‘ç»œç¥¨æ®ï¼Œä½¿ç”¨å…¼å®¹å£ä»¤æ¨¡å¼")
-	}
-	d.network = NetworkState{Status: "starting", RoomID: protocol.GlobalNetworkID, RoomName: "å…¨å±€è™šæ‹Ÿç½‘ç»œ", StartedAt: time.Now(), AccessMode: accessMode, Logs: logs}
-	go d.scanClient(stdout)
-	go d.scanClient(stderr)
-	go d.waitClient(command)
-	if ticketSupported {
-		go d.refreshNetworkTicket(command, identity.NodeID(), identity.PublicKey(), signedTicket.ExpiresAt)
-	}
-	return nil
-}
-
-func (d *Desktop) scanClient(reader io.Reader) {
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 4096), 256<<10)
-	for scanner.Scan() {
-		line := scanner.Text()
-		d.mu.Lock()
-		becameConnected := false
-		d.network.Logs = append(d.network.Logs, line)
-		if len(d.network.Logs) > 120 {
-			d.network.Logs = append([]string(nil), d.network.Logs[len(d.network.Logs)-120:]...)
-		}
-		if strings.Contains(line, "WireGuard ready:") {
-			d.network.Status = "connected"
-			d.network.LastError = ""
-			becameConnected = true
-		}
-		if strings.Contains(line, "start virtual adapter:") {
-			if len(d.directPeers) > 0 {
-				d.network.Status = "transport_only"
-			} else {
-				d.network.Status = "error"
-			}
-			d.network.LastError = line
-		}
-		if match := virtualIPPattern.FindStringSubmatch(line); len(match) == 2 {
-			d.network.VirtualIP = match[1]
-		}
-		if match := directPathUpPattern.FindStringSubmatch(line); len(match) == 3 {
-			d.directPeers[match[1]] = struct{}{}
-			if d.network.DirectEndpoints == nil {
-				d.network.DirectEndpoints = make(map[string]string)
-			}
-			d.network.DirectEndpoints[match[1]] = match[2]
-			d.network.DirectPeers = len(d.directPeers)
-			if d.network.Status != "connected" && d.network.Status != "stopping" {
-				d.network.Status = "transport_only"
-			}
-		}
-		if match := directPathDownPattern.FindStringSubmatch(line); len(match) == 2 {
-			delete(d.directPeers, match[1])
-			delete(d.network.DirectEndpoints, match[1])
-			d.network.DirectPeers = len(d.directPeers)
-			if d.network.Status == "transport_only" && len(d.directPeers) == 0 {
-				d.network.Status = "error"
-			}
-		}
-		d.mu.Unlock()
-		if becameConnected {
-			go d.restoreFileOffers("")
-		}
-	}
-}
-
-func (d *Desktop) waitClient(command *exec.Cmd) {
-	err := command.Wait()
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.command != command {
-		return
-	}
-	d.command = nil
-	ticketFile := d.ticketFile
-	d.ticketFile = ""
-	d.directPeers = make(map[string]struct{})
-	d.network.DirectPeers = 0
-	d.network.DirectEndpoints = nil
-	unexpected := err != nil && d.network.Status != "stopping"
-	if unexpected {
-		d.network.LastError = err.Error()
-		d.network.Status = "error"
-		d.network.Logs = append(d.network.Logs, "ç½‘ç»œæ ¸å¿ƒå¼‚å¸¸é€€å‡º: "+err.Error())
-	} else {
-		d.network.Status = "stopped"
-		d.network.Logs = append(d.network.Logs, "ç½‘ç»œè¿æ¥å·²åœæ­¢")
-	}
-	_ = os.Remove(d.stopFile)
-	_ = os.Remove(ticketFile)
-	_ = os.Remove(d.statusFile)
-}
-
-func (d *Desktop) stopNetwork() {
-	d.mu.Lock()
-	command := d.command
-	stopFile := d.stopFile
-	if command == nil {
-		d.mu.Unlock()
-		d.pauseFileTransfersForNetwork()
-		return
-	}
-	d.network.Status = "stopping"
-	d.network.Logs = append(d.network.Logs, "æ­£åœ¨å®‰å…¨æ–­å¼€â€¦")
-	d.mu.Unlock()
-	d.pauseFileTransfersForNetwork()
-	_ = os.WriteFile(stopFile, []byte("stop"), 0o600)
-	go func() {
-		timer := time.NewTimer(4 * time.Second)
-		defer timer.Stop()
-		<-timer.C
-		d.mu.Lock()
-		stillRunning := d.command == command
-		d.mu.Unlock()
-		if stillRunning && command.Process != nil {
-			_ = command.Process.Kill()
-		}
-	}()
-}
-
-func (d *Desktop) stopNetworkAndWait(parent context.Context) error {
-	d.stopNetwork()
-	ctx, cancel := context.WithTimeout(parent, 7*time.Second)
-	defer cancel()
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		d.mu.Lock()
-		stopped := d.command == nil
-		d.mu.Unlock()
-		if stopped {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return errors.New("ç­‰å¾…ç½‘ç»œæ ¸å¿ƒåœæ­¢è¶…æ—¶ï¼›è¯·ä»è®¾ç½®é¡µæŸ¥çœ‹ç½‘ç»œæ—¥å¿—")
-		case <-ticker.C:
-		}
-	}
-}
-
-func (d *Desktop) resolveRuntimeLocked() (string, string, error) {
-	executable, err := os.Executable()
-	if err != nil {
-		return "", "", err
-	}
-	executableDir := filepath.Dir(executable)
-	clientCandidates := []string{d.config.ClientPath, filepath.Join(executableDir, "client.exe"), filepath.Join(executableDir, "client")}
-	dllCandidates := []string{
-		d.config.WintunDLL, filepath.Join(executableDir, "wintun.dll"),
-		filepath.Clean(filepath.Join(executableDir, "..", "third_party", "wintun", "wintun.dll")),
-		filepath.Clean(filepath.Join(executableDir, "..", "third_party", "wintun", "bin", "amd64", "wintun.dll")),
-	}
-	clientPath := firstFile(clientCandidates)
-	wintunDLL := firstFile(dllCandidates)
-	if clientPath == "" {
-		return "", "", errors.New("æ‰¾ä¸åˆ° client.exeï¼Œè¯·é‡æ–°æ„å»ºæˆ–åœ¨è®¾ç½®ä¸­æŒ‡å®š")
-	}
-	if wintunDLL == "" {
-		return "", "", errors.New("æ‰¾ä¸åˆ°æœ‰æ•ˆçš„ wintun.dll")
-	}
-	return clientPath, wintunDLL, nil
-}
-
-func firstFile(candidates []string) string {
-	for _, candidate := range candidates {
-		if candidate == "" {
-			continue
-		}
-		absolute, err := filepath.Abs(candidate)
-		if err != nil {
-			continue
-		}
-		info, err := os.Stat(absolute)
-		if err == nil && !info.IsDir() {
-			return absolute
-		}
-	}
-	return ""
-}
-
-func (d *Desktop) issueRoomTicket(ctx context.Context, roomID, nodeID, publicKey string) (ticket.Signed, bool, error) {
-	d.mu.Lock()
-	credential := d.config.Credential
-	d.mu.Unlock()
-	var signed ticket.Signed
-	err := d.socialJSON(ctx, http.MethodPost, "/v1/social/rooms/"+url.PathEscape(roomID)+"/ticket", map[string]string{
-		"node_id": nodeID, "public_key": publicKey, "credential": credential,
-	}, &signed)
-	if err == nil {
-		if signed.Token == "" || signed.ExpiresAt.IsZero() {
-			return ticket.Signed{}, false, errors.New("æœåŠ¡å™¨è¿”å›äº†æ— æ•ˆçš„æˆ¿é—´ç¥¨æ®")
-		}
-		return signed, true, nil
-	}
-	var remoteErr *remoteAPIError
-	if errors.As(err, &remoteErr) && (remoteErr.StatusCode == http.StatusNotFound || remoteErr.StatusCode == http.StatusNotImplemented) {
-		return ticket.Signed{}, false, nil
-	}
-	return ticket.Signed{}, false, fmt.Errorf("ç”³è¯·æˆ¿é—´è®¿é—®ç¥¨æ®å¤±è´¥: %w", err)
-}
-
-func (d *Desktop) issueNetworkTicket(ctx context.Context, nodeID, publicKey string) (ticket.Signed, bool, error) {
-	d.mu.Lock()
-	credential := d.config.Credential
-	d.mu.Unlock()
-	var signed ticket.Signed
-	err := d.socialJSON(ctx, http.MethodPost, "/v1/social/network/ticket", map[string]string{
-		"node_id": nodeID, "public_key": publicKey, "credential": credential,
-	}, &signed)
-	if err == nil {
-		if signed.Token == "" || signed.ExpiresAt.IsZero() {
-			return ticket.Signed{}, false, errors.New("æœåŠ¡å™¨è¿”å›äº†æ— æ•ˆçš„å…¨å±€ç½‘ç»œç¥¨æ®")
-		}
-		return signed, true, nil
-	}
-	var remoteErr *remoteAPIError
-	if errors.As(err, &remoteErr) && remoteErr.StatusCode == http.StatusNotImplemented {
-		return ticket.Signed{}, false, nil
-	}
-	if errors.As(err, &remoteErr) && remoteErr.StatusCode == http.StatusNotFound {
-		return ticket.Signed{}, false, errors.New("åè°ƒæœåŠ¡å™¨ç‰ˆæœ¬è¿‡æ—§ï¼Œä¸æ”¯æŒå…¨å±€è™šæ‹Ÿç½‘ç»œï¼Œè¯·å…ˆæ›´æ–°æœåŠ¡å™¨")
-	}
-	return ticket.Signed{}, false, fmt.Errorf("ç”³è¯·å…¨å±€ç½‘ç»œç¥¨æ®å¤±è´¥: %w", err)
-}
-
-func (d *Desktop) refreshNetworkTicket(command *exec.Cmd, nodeID, publicKey string, expiresAt time.Time) {
-	renewAt := roomTicketRenewalTime(expiresAt)
-	for {
-		d.mu.Lock()
-		running := d.command == command
-		d.mu.Unlock()
-		if !running {
-			return
-		}
-		delay := 15 * time.Second
-		untilRenewal := time.Until(renewAt)
-		if untilRenewal > 0 && untilRenewal < delay {
-			delay = untilRenewal
-		}
-		if untilRenewal <= 0 {
-			delay = 0
-		}
-		timer := time.NewTimer(delay)
-		<-timer.C
-		timer.Stop()
-
-		if time.Now().Before(renewAt) {
-			continue
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		signed, supported, err := d.issueNetworkTicket(ctx, nodeID, publicKey)
-		cancel()
-		if err != nil || !supported {
-			message := "å…¨å±€ç½‘ç»œç¥¨æ®ç»­æœŸå¤±è´¥"
-			if err != nil {
-				message += ": " + err.Error()
-			}
-			d.appendCommandLog(command, message)
-			renewAt = time.Now().Add(15 * time.Second)
-			continue
-		}
-		d.mu.Lock()
-		if d.command != command {
-			d.mu.Unlock()
-			return
-		}
-		err = writeRoomTicket(d.ticketFile, signed.Token)
-		if err == nil {
-			d.network.Logs = append(d.network.Logs, "å…¨å±€ç½‘ç»œç¥¨æ®å·²è‡ªåŠ¨ç»­æœŸ")
-			if len(d.network.Logs) > 120 {
-				d.network.Logs = append([]string(nil), d.network.Logs[len(d.network.Logs)-120:]...)
-			}
-		}
-		d.mu.Unlock()
-		if err != nil {
-			d.appendCommandLog(command, "å†™å…¥ç»­æœŸå…¨å±€ç½‘ç»œç¥¨æ®å¤±è´¥: "+err.Error())
-			renewAt = time.Now().Add(15 * time.Second)
-			continue
-		}
-		expiresAt = signed.ExpiresAt
-		renewAt = roomTicketRenewalTime(expiresAt)
-	}
-}
-
-func roomTicketRenewalTime(expiresAt time.Time) time.Time {
-	remaining := time.Until(expiresAt)
-	if remaining <= 0 {
-		return time.Now()
-	}
-	margin := 2 * time.Minute
-	if third := remaining / 3; third < margin {
-		margin = third
-	}
-	return expiresAt.Add(-margin)
-}
-
-func (d *Desktop) appendCommandLog(command *exec.Cmd, message string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.command != command {
-		return
-	}
-	d.network.Logs = append(d.network.Logs, message)
-	if len(d.network.Logs) > 120 {
-		d.network.Logs = append([]string(nil), d.network.Logs[len(d.network.Logs)-120:]...)
-	}
-}
-
-func writeRoomTicket(path, value string) error {
-	if path == "" || value == "" {
-		return errors.New("room ticket path and value are required")
-	}
-	directory := filepath.Dir(path)
-	temporary, err := os.CreateTemp(directory, ".room-ticket-*.tmp")
-	if err != nil {
-		return err
-	}
-	temporaryPath := temporary.Name()
-	defer os.Remove(temporaryPath)
-	if err := temporary.Chmod(0o600); err != nil {
-		temporary.Close()
-		return err
-	}
-	if _, err := temporary.WriteString(value); err != nil {
-		temporary.Close()
-		return err
-	}
-	if err := temporary.Sync(); err != nil {
-		temporary.Close()
-		return err
-	}
-	if err := temporary.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(temporaryPath, path); err != nil {
-		return err
-	}
-	return nil
-}
-
-func (d *Desktop) socialJSON(ctx context.Context, method, path string, body, result any) error {
-	d.mu.Lock()
-	config := d.config
-	d.mu.Unlock()
-	return d.remoteJSONWithConfig(ctx, config, method, path, body, result, true)
-}
-
-func (d *Desktop) remoteJSONWithConfig(ctx context.Context, config Config, method, path string, body, result any, authenticated bool) error {
-	var reader io.Reader
-	if body != nil {
-		encoded, err := json.Marshal(body)
-		if err != nil {
-			return err
-		}
-		reader = bytes.NewReader(encoded)
-	}
-	request, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(config.CoordinatorURL, "/")+path, reader)
-	if err != nil {
-		return err
-	}
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("X-Virtual-LAN-Token", config.DeploymentToken)
-	if authenticated {
-		if config.SessionToken == "" {
-			return errors.New("å°šæœªç™»å½•")
-		}
-		request.Header.Set("Authorization", "Bearer "+config.SessionToken)
-	}
-	response, err := d.http.Do(request)
-	if err != nil {
-		return fmt.Errorf("æ— æ³•è¿æ¥åè°ƒæœåŠ¡å™¨: %w", err)
-	}
-	defer response.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
-	if err != nil {
-		return err
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		var apiError struct {
-			Error string `json:"error"`
-		}
-		_ = json.Unmarshal(data, &apiError)
-		if apiError.Error == "" {
-			apiError.Error = strings.TrimSpace(string(data))
-		}
-		return &remoteAPIError{StatusCode: response.StatusCode, Status: response.Status, Message: apiError.Error}
-	}
-	if result != nil && len(data) > 0 {
-		if err := json.Unmarshal(data, result); err != nil {
-			return fmt.Errorf("è§£ææœåŠ¡å™¨å“åº”: %w", err)
-		}
-	}
-	return nil
-}
-
-type remoteAPIError struct {
-	StatusCode int
-	Status     string
-	Message    string
-}
-
-func (e *remoteAPIError) Error() string {
-	return fmt.Sprintf("æœåŠ¡å™¨è¿”å› %s: %s", e.Status, e.Message)
-}
-
-func (d *Desktop) stateSnapshot() (Config, NetworkState) {
-	d.mu.Lock()
-	config := d.config
-	network := d.network
-	network.Logs = append([]string(nil), d.network.Logs...)
-	network.DirectEndpoints = copyStringMap(d.network.DirectEndpoints)
-	statusPath := d.statusFile
-	d.mu.Unlock()
-	network.Peers = []NetworkPeerState{}
-	if (network.Status == "connected" || network.Status == "transport_only") && statusPath != "" {
-		if encoded, err := os.ReadFile(statusPath); err == nil {
-			var status protocol.ClientStatus
-			if json.Unmarshal(encoded, &status) == nil && status.RoomID == network.RoomID && time.Since(status.UpdatedAt) <= 8*time.Second {
-				network.DirectEndpoints = copyStringMap(status.DirectEndpoints)
-				direct := make(map[string]struct{}, len(status.DirectPeers))
-				for _, nodeID := range status.DirectPeers {
-					direct[nodeID] = struct{}{}
-				}
-				network.RelayAvailable = status.RelayAvailable
-				network.UDPRelayReady = status.UDPRelayReady
-				network.WSSRelayReady = status.WSSRelayReady
-				network.NetworkPolicy = status.NetworkPolicy
-				network.MinecraftLANReady = status.MinecraftLANReady
-				for _, peer := range status.Peers {
-					path := status.PeerPaths[peer.NodeID]
-					if path == "" {
-						path = protocol.PeerPathOffline
-						if _, ok := direct[peer.NodeID]; ok {
-							path = protocol.PeerPathP2P
-						} else if status.UDPRelayReady {
-							path = protocol.PeerPathUDPRelay
-						} else if status.WSSRelayReady {
-							path = protocol.PeerPathWSSRelay
-						} else if status.RelayAvailable {
-							path = protocol.PeerPathWSSRelay
-						}
-					}
-					network.Peers = append(network.Peers, NetworkPeerState{NodeID: peer.NodeID, Name: peer.Name, VirtualIP: peer.VirtualIP, Path: path, Online: path != protocol.PeerPathOffline})
-				}
-			}
-		}
-	}
-	return config, network
-}
-
-func copyStringMap(source map[string]string) map[string]string {
-	if len(source) == 0 {
-		return nil
-	}
-	result := make(map[string]string, len(source))
-	for key, value := range source {
-		result[key] = value
-	}
-	return result
-}
-
-func publicConfig(config Config) PublicConfig {
-	return PublicConfig{CoordinatorURL: config.CoordinatorURL, STUN: config.STUN, Relay: config.Relay, Username: config.Username, DisplayName: config.DisplayName, TunName: config.TunName}
-}
-
-func (d *Desktop) saveConfigLocked() error {
-	data, err := json.MarshalIndent(d.config, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(d.configPath, data, 0o600)
-}
-
-func applyPackagedNetworkDefaults(config *Config) bool {
-	if config == nil {
-		return false
-	}
-	changed := migrateKnownValue(&config.CoordinatorURL, defaultCoordinatorURL,
-		"", "http://127.0.0.1:8080", "http://localhost:8080")
-	changed = migrateKnownValue(&config.STUN, defaultSTUNServers,
-		"", "127.0.0.1:3478", "localhost:3478", "38.76.183.75:3478", "node.shuan.space:3478") || changed
-	changed = migrateKnownValue(&config.Relay, defaultRelayAddress,
-		"", "127.0.0.1:3479", "localhost:3479", "node.shuan.space:3479", "38.76.183.75:3479") || changed
-	trimmedTunName := strings.TrimSpace(config.TunName)
-	if trimmedTunName == "" {
-		trimmedTunName = "VirtualLAN"
-	}
-	if config.TunName != trimmedTunName {
-		config.TunName = trimmedTunName
-		changed = true
-	}
-	return changed
-}
-
-func migrateKnownValue(target *string, packaged string, legacy ...string) bool {
-	current := strings.TrimSpace(*target)
-	for _, value := range legacy {
-		if strings.EqualFold(current, value) {
-			if *target == packaged {
-				return false
-			}
-			*target = packaged
-			return true
-		}
-	}
-	if *target != current {
-		*target = current
-		return true
-	}
-	return false
-}
-
-func applicationConfigDir() (string, error) {
-	directory, err := os.UserConfigDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(directory, "virtual-lan"), nil
-}
-
-func newCredential() (string, error) {
-	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(raw), nil
-}
-
-func decodeLocalJSON(w http.ResponseWriter, r *http.Request, target any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
-	defer r.Body.Close()
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		writeLocalError(w, http.StatusBadRequest, "è¯·æ±‚æ ¼å¼é”™è¯¯")
-		return false
-	}
-	return true
-}
-
-func writeLocalJSON(w http.ResponseWriter, status int, value any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
-}
-
-func writeLocalError(w http.ResponseWriter, status int, message string) {
-	writeLocalJSON(w, status, map[string]string{"error": message})
-}
+	×otâÚ$z{-®éÜj×2Â.{Ù{¹Î‹ùîhê^[{.XÎjÚ"" —Ğ •òÒ÷2å&VÖ÷fR†Bç7F÷f–ÆR •òÒ÷2å&VÖ÷fR‡F–6¶WDf–ÆR •òÒ÷2å&VÖ÷fR†Bç7FGW4f–ÆR§Ğ ¦gVæ2†B¤FW6·F÷’7F÷æWGv÷&²‚’° –Bæ×RäÆö6²‚ –6öÖÖæB£ÒBæ6öÖÖæ@ —7F÷f–ÆR£ÒBç7F÷f–ÆP ––b6öÖÖæBÓÒæ–Â° –Bæ×RåVæÆö6²‚ –BçW6Tf–ÆUG&ç6fW'4f÷$æWGv÷&²‚ —&WGW&à —Ğ –BææWGv÷&²å7FGW2Ò'7F÷–ær  –BææWGv÷&²äÆöw2ÒVæB†BææWGv÷&²äÆöw2Â.jÚ>YÊZèXZijŞ[È(
+b" –Bæ×RåVæÆö6²‚ –BçW6Tf–ÆUG&ç6fW'4f÷$æWGv÷&²‚ •òÒ÷2åw&—FTf–ÆR‡7F÷f–ÆRÂµÖ'—FR‚'7F÷"’Âóc –vògVæ2‚’° —F–ÖW"£ÒF–ÖRäæWuF–ÖW"ƒB¢F–ÖRå6V6öæB –FVfW"F–ÖW"å7F÷‚ “Â×F–ÖW"ä0 –Bæ×RäÆö6²‚ —7F–ÆÅ'Vææ–ær£ÒBæ6öÖÖæBÓÒ6öÖÖæ@ –Bæ×RåVæÆö6²‚ ––b7F–ÆÅ'Vææ–ærbb6öÖÖæBå&ö6W72Òæ–Â° •òÒ6öÖÖæBå&ö6W72ä¶–ÆÂ‚ —Ğ —Ò‚§Ğ ¦gVæ2†B¤FW6·F÷’7F÷æWGv÷&´æEv—B‡&VçB6öçFW‡Bä6öçFW‡B’W'&÷"° –Bç7F÷æWGv÷&²‚ –7G‚Â6æ6VÂ£Ò6öçFW‡Båv—F…F–ÖV÷WB‡&VçBÂr§F–ÖRå6V6öæB –FVfW"6æ6VÂ‚ —F–6¶W"£ÒF–ÖRäæWuF–6¶W"ƒ¢F–ÖRäÖ–ÆÆ—6V6öæB –FVfW"F–6¶W"å7F÷‚ –f÷"° –Bæ×RäÆö6²‚ —7F÷VB£ÒBæ6öÖÖæBÓÒæ–À –Bæ×RåVæÆö6²‚ ––b7F÷VB° —&WGW&âæ–À —Ğ —6VÆV7B° –66RÂÖ7G‚äFöæR‚“  —&WGW&âW'&÷'2äæWr‚.zØ[è^{Ù{¹Îj[ø>XÎjÚ.‹h^i{nûÉ¾Šû~K¸îŠëî{Úîš^iú^yÈ¾{Ù{¹Îiz^[ùr" –66RÂ×F–6¶W"ä3  —Ğ —Ğ§Ğ ¦gVæ2†B¤FW6·F÷’&W6öÇfU'VçF–ÖTÆö6¶VB‚’‡7G&–ærÂ7G&–ærÂW'&÷"’° –W†V7WF&ÆRÂW'"£Ò÷2äW†V7WF&ÆR‚ ––bW'"Òæ–Â° —&WGW&â""Â""ÂW'  —Ğ –W†V7WF&ÆTF—"£Òf–ÆWF‚äF—"†W†V7WF&ÆR –6Æ–VçEF‚£ÒBç&W6öÇfT6Æ–VçEF„Æö6¶VB†W†V7WF&ÆTF—" –FÆÄ6æF–FFW2£Òµ×7G&–æw° –Bæ6öæf–råv–çGVäDÄÂÂf–ÆWF‚ä¦ö–â†W†V7WF&ÆTF—"Â'v–çGVâæFÆÂ"’À –f–ÆWF‚ä6ÆVâ†f–ÆWF‚ä¦ö–â†W†V7WF&ÆTF—"Â"ââ"Â'F†—&E÷'G’"Â'v–çGVâ"Â'v–çGVâæFÆÂ"’’À –f–ÆWF‚ä6ÆVâ†f–ÆWF‚ä¦ö–â†W†V7WF&ÆTF—"Â"ââ"Â'F†—&E÷'G’"Â'v–çGVâ"Â&&–â"Â&ÖCcB"Â'v–çGVâæFÆÂ"’’À —Ğ —v–çGVäDÄÂ£Òf—'7Df–ÆR†FÆÄ6æF–FFW2 ––b6Æ–VçEF‚ÓÒ""° —&WGW&â""Â""ÂW'&÷'2äæWr‚.h›îKˆŞX‹6Æ–VçBæW†^ûÈÎŠû~˜xŞikièN[»®h‰nYÊŠëî{ÚîKŠŞhÈ~Zé¢" —Ğ ––bv–çGVäDÄÂÓÒ""° —&WGW&â""Â""ÂW'&÷'2äæWr‚.h›îKˆŞX‹iÈiXy¨Bv–çGVâæFÆÂ" —Ğ —&WGW&â6Æ–VçEF‚Âv–çGVäDÄÂÂæ–À§Ğ ¦gVæ2†B¤FW6·F÷’&W6öÇfT6Æ–VçEF„Æö6¶VB†W†V7WF&ÆTF—"7G&–ær’7G&–ær° ––bW†V7WF&ÆTF—"ÓÒ""° ––bW†V7WF&ÆRÂW'"£Ò÷2äW†V7WF&ÆR‚“²W'"ÓÒæ–Â° –W†V7WF&ÆTF—"Òf–ÆWF‚äF—"†W†V7WF&ÆR —Ğ —Ğ —&WGW&âf—'7Df–ÆR…µ×7G&–æw¶Bæ6öæf–rä6Æ–VçEF‚Âf–ÆWF‚ä¦ö–â†W†V7WF&ÆTF—"Â&6Æ–VçBæW†R"’Âf–ÆWF‚ä¦ö–â†W†V7WF&ÆTF—"Â&6Æ–VçB"—Ò§Ğ ¦gVæ2f—'7Df–ÆR†6æF–FFW2µ×7G&–ær’7G&–ær° –f÷"òÂ6æF–FFR£Ò&ævR6æF–FFW2° ––b6æF–FFRÓÒ""° –6öçF–çVP —Ğ –'6öÇWFRÂW'"£Òf–ÆWF‚ä'2†6æF–FFR ––bW'"Òæ–Â° –6öçF–çVP —Ğ ––æfòÂW'"£Ò÷2å7FB†'6öÇWFR ––bW'"ÓÒæ–Âbb–æfòä—4F—"‚’° —&WGW&â'6öÇWFP —Ğ —Ğ —&WGW&â" §Ğ ¦gVæ2†B¤FW6·F÷’—77VU&ööÕF–6¶WB†7G‚6öçFW‡Bä6öçFW‡BÂ&ööÔ”BÂæöFT”BÂV&Æ–4¶W’7G&–ær’‡F–6¶WBå6–væVBÂ&ööÂÂW'&÷"’° –Bæ×RäÆö6²‚ –7&VFVçF–Â£ÒBæ6öæf–rä7&VFVçF–À –Bæ×RåVæÆö6²‚ —f"6–væVBF–6¶WBå6–væV@ –W'"£ÒBç6ö6–Ä¥4ôâ†7G‚Â‡GGäÖWF†öE÷7BÂ"÷c÷6ö6–Â÷&öö×2ò"·W&ÂåF„W66R‡&ööÔ”B’²"÷F–6¶WB"ÂÖ·7G&–æu×7G&–æw° ’&æöFUö–B#¢æöFT”BÂ'V&Æ–5ö¶W’#¢V&Æ–4¶W’Â&7&VFVçF–Â#¢7&VFVçF–ÂÀ —ÒÂg6–væVB ––bW'"ÓÒæ–Â° ––b6–væVBåFö¶VâÓÒ""ÇÂ6–væVBäW‡—&W4Bä—5¦W&ò‚’° —&WGW&âF–6¶WBå6–væVG·ÒÂfÇ6RÂW'&÷'2äæWr‚.iÈŞXªYš‹ùNY¹îK¨niziXy¨Nh‹ş™{NzZhÚâ" —Ğ —&WGW&â6–væVBÂG'VRÂæ–À —Ğ —f"&VÖ÷FTW'"§&VÖ÷FT”W'&÷  ––bW'&÷'2ä2†W'"Âg&VÖ÷FTW'"’bb‡&VÖ÷FTW'"å7FGW46öFRÓÒ‡GGå7FGW4æ÷Df÷VæBÇÂ&VÖ÷FTW'"å7FGW46öFRÓÒ‡GGå7FGW4æ÷D–×ÆVÖVçFVB’° —&WGW&âF–6¶WBå6–væVG·ÒÂfÇ6RÂæ–À —Ğ —&WGW&âF–6¶WBå6–væVG·ÒÂfÇ6RÂf×BäW'&÷&b‚.yK>Šû~h‹ş™{NŠëş™zîzZhÚîZK‹JS¢Wr"ÂW'"§Ğ ¦gVæ2†B¤FW6·F÷’—77VTæWGv÷&µF–6¶WB†7G‚6öçFW‡Bä6öçFW‡BÂæöFT”BÂV&Æ–4¶W’7G&–ær’‡F–6¶WBå6–væVBÂ&ööÂÂW'&÷"’° –Bæ×RäÆö6²‚ –7&VFVçF–Â£ÒBæ6öæf–rä7&VFVçF–À –Bæ×RåVæÆö6²‚ —f"6–væVBF–6¶WBå6–væV@ –W'"£ÒBç6ö6–Ä¥4ôâ†7G‚Â‡GGäÖWF†öE÷7BÂ"÷c÷6ö6–ÂöæWGv÷&²÷F–6¶WB"ÂÖ·7G&–æu×7G&–æw° ’&æöFUö–B#¢æöFT”BÂ'V&Æ–5ö¶W’#¢V&Æ–4¶W’Â&7&VFVçF–Â#¢7&VFVçF–ÂÀ —ÒÂg6–væVB ––bW'"ÓÒæ–Â° ––b6–væVBåFö¶VâÓÒ""ÇÂ6–væVBäW‡—&W4Bä—5¦W&ò‚’° —&WGW&âF–6¶WBå6–væVG·ÒÂfÇ6RÂW'&÷'2äæWr‚.iÈŞXªYš‹ùNY¹îK¨niziXy¨NXZ[{Ù{¹ÎzZhÚâ" —Ğ —&WGW&â6–væVBÂG'VRÂæ–À —Ğ —f"&VÖ÷FTW'"§&VÖ÷FT”W'&÷  ––bW'&÷'2ä2†W'"Âg&VÖ÷FTW'"’bb&VÖ÷FTW'"å7FGW46öFRÓÒ‡GGå7FGW4æ÷D–×ÆVÖVçFVB° —&WGW&âF–6¶WBå6–væVG·ÒÂfÇ6RÂæ–À —Ğ ––bW'&÷'2ä2†W'"Âg&VÖ÷FTW'"’bb&VÖ÷FTW'"å7FGW46öFRÓÒ‡GGå7FGW4æ÷Df÷VæB° —&WGW&âF–6¶WBå6–væVG·ÒÂfÇ6RÂW'&÷'2äæWr‚.XØş‹>iÈŞXªYšx˜iÊÎ‹ø~iz~ûÈÎKˆŞiJşhÈXZ[‰™®h¹ş{Ù{¹ÎûÈÎŠû~XXi»NikiÈŞXªYš‚" —Ğ —&WGW&âF–6¶WBå6–væVG·ÒÂfÇ6RÂf×BäW'&÷&b‚.yK>Šû~XZ[{Ù{¹ÎzZhÚîZK‹JS¢Wr"ÂW'"§Ğ ¦gVæ2†B¤FW6·F÷’&Vg&W6„æWGv÷&µF–6¶WB†6öÖÖæB¦W†V2ä6ÖBÂæöFT”BÂV&Æ–4¶W’7G&–ærÂW‡—&W4BF–ÖRåF–ÖR’° —&VæWtB£Ò&ööÕF–6¶WE&VæWvÅF–ÖR†W‡—&W4B –f÷"° –Bæ×RäÆö6²‚ —'Vææ–ær£ÒBæ6öÖÖæBÓÒ6öÖÖæ@ –Bæ×RåVæÆö6²‚ ––b'Vææ–ær° —&WGW&à —Ğ –FVÆ’£ÒR¢F–ÖRå6V6öæ@ —VçF–Å&VæWvÂ£ÒF–ÖRåVçF–Â‡&VæWtB ––bVçF–Å&VæWvÂâbbVçF–Å&VæWvÂÂFVÆ’° –FVÆ’ÒVçF–Å&VæWvÀ —Ğ ––bVçF–Å&VæWvÂÃÒ° –FVÆ’Ò  —Ğ —F–ÖW"£ÒF–ÖRäæWuF–ÖW"†FVÆ’ “Â×F–ÖW"ä0 —F–ÖW"å7F÷‚  ––bF–ÖRäæ÷r‚’ä&Vf÷&R‡&VæWtB’° –6öçF–çVP —Ğ –7G‚Â6æ6VÂ£Ò6öçFW‡Båv—F…F–ÖV÷WB†6öçFW‡Bä&6¶w&÷VæB‚’Â‚§F–ÖRå6V6öæB —6–væVBÂ7W÷'FVBÂW'"£ÒBæ—77VTæWGv÷&µF–6¶WB†7G‚ÂæöFT”BÂV&Æ–4¶W’ –6æ6VÂ‚ ––bW'"Òæ–ÂÇÂ7W÷'FVB° –ÖW76vR£Ò.XZ[{Ù{¹ÎzZhÚî{ºŞiÉşZK‹JR  ––bW'"Òæ–Â° –ÖW76vR³Ò#¢"²W'"äW'&÷"‚ —Ğ –BæVæD6öÖÖæDÆör†6öÖÖæBÂÖW76vR —&VæWtBÒF–ÖRäæ÷r‚’äFBƒR¢F–ÖRå6V6öæB –6öçF–çVP —Ğ –Bæ×RäÆö6²‚ ––bBæ6öÖÖæBÒ6öÖÖæB° –Bæ×RåVæÆö6²‚ —&WGW&à —Ğ –W'"Òw&—FU&ööÕF–6¶WB†BçF–6¶WDf–ÆRÂ6–væVBåFö¶Vâ ––bW'"ÓÒæ–Â° –BææWGv÷&²äÆöw2ÒVæB†BææWGv÷&²äÆöw2Â.XZ[{Ù{¹ÎzZhÚî[{.ˆz®Xª{ºŞiÉò" ––bÆVâ†BææWGv÷&²äÆöw2’â#° –BææWGv÷&²äÆöw2ÒVæB…µ×7G&–ær†æ–Â’ÂBææWGv÷&²äÆöw5¶ÆVâ†BææWGv÷&²äÆöw2’Ó#¥Òâââ —Ğ —Ğ –Bæ×RåVæÆö6²‚ ––bW'"Òæ–Â° –BæVæD6öÖÖæDÆör†6öÖÖæBÂ.XiXZ^{ºŞiÉşXZ[{Ù{¹ÎzZhÚîZK‹JS¢"¶W'"äW'&÷"‚’ —&VæWtBÒF–ÖRäæ÷r‚’äFBƒR¢F–ÖRå6V6öæB –6öçF–çVP —Ğ –W‡—&W4BÒ6–væVBäW‡—&W4@ —&VæWtBÒ&ööÕF–6¶WE&VæWvÅF–ÖR†W‡—&W4B —Ğ§Ğ ¦gVæ2&ööÕF–6¶WE&VæWvÅF–ÖR†W‡—&W4BF–ÖRåF–ÖR’F–ÖRåF–ÖR° —&VÖ–æ–ær£ÒF–ÖRåVçF–Â†W‡—&W4B ––b&VÖ–æ–ærÃÒ° —&WGW&âF–ÖRäæ÷r‚ —Ğ –Ö&v–â£Ò"¢F–ÖRäÖ–çWFP ––bF†—&B£Ò&VÖ–æ–ærò3²F†—&BÂÖ&v–â° –Ö&v–âÒF†—&@ —Ğ —&WGW&âW‡—&W4BäFB‚ÖÖ&v–â§Ğ ¦gVæ2†B¤FW6·F÷’VæD6öÖÖæDÆör†6öÖÖæB¦W†V2ä6ÖBÂÖW76vR7G&–ær’° –Bæ×RäÆö6²‚ –FVfW"Bæ×RåVæÆö6²‚ ––bBæ6öÖÖæBÒ6öÖÖæB° —&WGW&à —Ğ –BææWGv÷&²äÆöw2ÒVæB†BææWGv÷&²äÆöw2ÂÖW76vR ––bÆVâ†BææWGv÷&²äÆöw2’â#° –BææWGv÷&²äÆöw2ÒVæB…µ×7G&–ær†æ–Â’ÂBææWGv÷&²äÆöw5¶ÆVâ†BææWGv÷&²äÆöw2’Ó#¥Òâââ —Ğ§Ğ ¦gVæ2w&—FU&ööÕF–6¶WB‡F‚ÂfÇVR7G&–ær’W'&÷"° ––bF‚ÓÒ""ÇÂfÇVRÓÒ""° —&WGW&âW'&÷'2äæWr‚'&ööÒF–6¶WBF‚æBfÇVR&R&WV—&VB" —Ğ –F—&V7F÷'’£Òf–ÆWF‚äF—"‡F‚ —FV×÷&'’ÂW'"£Ò÷2ä7&VFUFV×†F—&V7F÷'’Â"ç&ööÒ×F–6¶WBÒ¢çF×" ––bW'"Òæ–Â° —&WGW&âW'  —Ğ —FV×÷&'•F‚£ÒFV×÷&'’äæÖR‚ –FVfW"÷2å&VÖ÷fR‡FV×÷&'•F‚ ––bW'"£ÒFV×÷&'’ä6†ÖöBƒóc“²W'"Òæ–Â° —FV×÷&'’ä6Æ÷6R‚ —&WGW&âW'  —Ğ ––bòÂW'"£ÒFV×÷&'’åw&—FU7G&–ær‡fÇVR“²W'"Òæ–Â° —FV×÷&'’ä6Æ÷6R‚ —&WGW&âW'  —Ğ ––bW'"£ÒFV×÷&'’å7–æ2‚“²W'"Òæ–Â° —FV×÷&'’ä6Æ÷6R‚ —&WGW&âW'  —Ğ ––bW'"£ÒFV×÷&'’ä6Æ÷6R‚“²W'"Òæ–Â° —&WGW&âW'  —Ğ ––bW'"£Ò÷2å&VæÖR‡FV×÷&'•F‚ÂF‚“²W'"Òæ–Â° —&WGW&âW'  —Ğ —&WGW&âæ–À§Ğ ¦gVæ2†B¤FW6·F÷’6ö6–Ä¥4ôâ†7G‚6öçFW‡Bä6öçFW‡BÂÖWF†öBÂF‚7G&–ærÂ&öG’Â&W7VÇBç’’W'&÷"° –Bæ×RäÆö6²‚ –6öæf–r£ÒBæ6öæf–p –Bæ×RåVæÆö6²‚ —&WGW&âBç&VÖ÷FT¥4ôåv—F„6öæf–r†7G‚Â6öæf–rÂÖWF†öBÂF‚Â&öG’Â&W7VÇBÂG'VR§Ğ ¦gVæ2†B¤FW6·F÷’&VÖ÷FT¥4ôåv—F„6öæf–r†7G‚6öçFW‡Bä6öçFW‡BÂ6öæf–r6öæf–rÂÖWF†öBÂF‚7G&–ærÂ&öG’Â&W7VÇBç’ÂWF†VçF–6FVB&ööÂ’W'&÷"° —f"&VFW"–òå&VFW  ––b&öG’Òæ–Â° –Væ6öFVBÂW'"£Ò§6öâäÖ'6†Â†&öG’ ––bW'"Òæ–Â° —&WGW&âW'  —Ğ —&VFW"Ò'—FW2äæWu&VFW"†Væ6öFVB —Ğ —&WVW7BÂW'"£Ò‡GGäæWu&WVW7Ev—F„6öçFW‡B†7G‚ÂÖWF†öBÂ7G&–æw2åG&–Õ&–v‡B†6öæf–rä6ö÷&F–æF÷%U$ÂÂ"ò"’·F‚Â&VFW" ––bW'"Òæ–Â° —&WGW&âW'  —Ğ —&WVW7Bä†VFW"å6WB‚$6öçFVçBÕG—R"Â&Æ–6F–öâö§6öâ" —&WVW7Bä†VFW"å6WB‚%‚Õf—'GVÂÔÄâÕFö¶Vâ"Â6öæf–räFWÆ÷–ÖVçEFö¶Vâ ––bWF†VçF–6FVB° ––b6öæf–rå6W76–öåFö¶VâÓÒ""° —&WGW&âW'&÷'2äæWr‚.[	®iÊ®y›¾[ÙR" —Ğ —&WVW7Bä†VFW"å6WB‚$WF†÷&—¦F–öâ"Â$&V&W""¶6öæf–rå6W76–öåFö¶Vâ —Ğ —&W7öç6RÂW'"£ÒBæ‡GGäFò‡&WVW7B ––bW'"Òæ–Â° —&WGW&âf×BäW'&÷&b‚.izk9^‹ùîhê^XØş‹>iÈŞXªYšƒ¢Wr"ÂW'" —Ğ –FVfW"&W7öç6Rä&öG’ä6Æ÷6R‚ –FFÂW'"£Ò–òå&VDÆÂ†–òäÆ–Ö—E&VFW"‡&W7öç6Rä&öG’ÂÃÃ#’ ––bW'"Òæ–Â° —&WGW&âW'  —Ğ ––b&W7öç6Rå7FGW46öFRÂ#ÇÂ&W7öç6Rå7FGW46öFRãÒ3° —f"”W'&÷"7G'V7B° ”W'&÷"7G&–ær§6öã¢&W'&÷"&  —Ğ •òÒ§6öâåVæÖ'6†Â†FFÂf”W'&÷" ––b”W'&÷"äW'&÷"ÓÒ""° –”W'&÷"äW'&÷"Ò7G&–æw2åG&–Õ76R‡7G&–ær†FF’ —Ğ —&WGW&âg&VÖ÷FT”W'&÷'µ7FGW46öFS¢&W7öç6Rå7FGW46öFRÂ7FGW3¢&W7öç6Rå7FGW2ÂÖW76vS¢”W'&÷"äW'&÷'Ğ —Ğ ––b&W7VÇBÒæ–ÂbbÆVâ†FF’â° ––bW'"£Ò§6öâåVæÖ'6†Â†FFÂ&W7VÇB“²W'"Òæ–Â° —&WGW&âf×BäW'&÷&b‚.Šz>iéiÈŞXªYšY8Ş[©C¢Wr"ÂW'" —Ğ —Ğ —&WGW&âæ–À§Ğ §G—R&VÖ÷FT”W'&÷"7G'V7B° •7FGW46öFR–ç@ •7FGW27G&–æp ”ÖW76vR7G&–æp§Ğ ¦gVæ2†R§&VÖ÷FT”W'&÷"’W'&÷"‚’7G&–ær° —&WGW&âf×Bå7&–çFb‚.iÈŞXªYš‹ùNY¹âW3¢W2"ÂRå7FGW2ÂRäÖW76vR§Ğ ¦gVæ2†B¤FW6·F÷’7FFU6æ6†÷B‚’„6öæf–rÂæWGv÷&µ7FFR’° –Bæ×RäÆö6²‚ –6öæf–r£ÒBæ6öæf–p –æWGv÷&²£ÒBææWGv÷&° –æWGv÷&²äÆöw2ÒVæB…µ×7G&–ær†æ–Â’ÂBææWGv÷&²äÆöw2âââ –æWGv÷&²äF—&V7DVæGö–çG2Ò6÷•7G&–ætÖ†BææWGv÷&²äF—&V7DVæGö–çG2 –æWGv÷&²å&VÆ•F‡2ÒVæB…µ×&÷Fö6öÂå&VÆ•F…7FGW2†æ–Â’ÂBææWGv÷&²å&VÆ•F‡2âââ –æWGv÷&²ä”4UF‡2ÒVæB…µ×&÷Fö6öÂä”4UF…7FGW2†æ–Â’ÂBææWGv÷&²ä”4UF‡2âââ —7FGW5F‚£ÒBç7FGW4f–ÆP –Bæ×RåVæÆö6²‚ –æWGv÷&²åVW'2ÒµÔæWGv÷&µVW%7FFW·Ğ ––b†æWGv÷&²å7FGW2ÓÒ&6öææV7FVB"ÇÂæWGv÷&²å7FGW2ÓÒ'G&ç7÷'EööæÇ’"’bb7FGW5F‚Ò""° ––bVæ6öFVBÂW'"£Ò÷2å&VDf–ÆR‡7FGW5F‚“²W'"ÓÒæ–Â° —f"7FGW2&÷Fö6öÂä6Æ–VçE7FGW0 ––b§6öâåVæÖ'6†Â†Væ6öFVBÂg7FGW2’ÓÒæ–Âbb7FGW2å&ööÔ”BÓÒæWGv÷&²å&ööÔ”BbbF–ÖRå6–æ6R‡7FGW2åWFFVDB’ÃÒ‚§F–ÖRå6V6öæB° –æWGv÷&²äF—&V7DVæGö–çG2Ò6÷•7G&–ætÖ‡7FGW2äF—&V7DVæGö–çG2 –æWGv÷&²äF—&V7EVW'2ÒÆVâ‡7FGW2äF—&V7EVW'2 –F—&V7B£ÒÖ¶R†Ö·7G&–æu×7G'V7G·ÒÂÆVâ‡7FGW2äF—&V7EVW'2’ –f÷"òÂæöFT”B£Ò&ævR7FGW2äF—&V7EVW'2° –F—&V7E¶æöFT”EÒÒ7G'V7G·×·Ğ —Ğ –æWGv÷&²å&VÆ”f–Æ&ÆRÒ7FGW2å&VÆ”f–Æ&ÆP –æWGv÷&²åTE&VÆ•&VG’Ò7FGW2åTE&VÆ•&VG –æWGv÷&²åT”5&VÆ•&VG’Ò7FGW2åT”5&VÆ•&VG –æWGv÷&²åu55&VÆ•&VG’Ò7FGW2åu55&VÆ•&VG –æWGv÷&²å6VÆV7FVE&VÆ’Ò7FGW2å6VÆV7FVE&VÆ –æWGv÷&²å&VÆ•F‡2ÒVæB…µ×&÷Fö6öÂå&VÆ•F…7FGW2†æ–Â’Â7FGW2å&VÆ•F‡2âââ –æWGv÷&²ä”4UF‡2ÒVæB…µ×&÷Fö6öÂä”4UF…7FGW2†æ–Â’Â7FGW2ä”4UF‡2âââ –æWGv÷&²å÷'DÖ–ærÒ7FGW2å÷'DÖ–æp –æWGv÷&²äæWGv÷&µöÆ–7’Ò7FGW2äæWGv÷&µöÆ–7 –æWGv÷&²äÖ–æV7&gDÄå&VG’Ò7FGW2äÖ–æV7&gDÄå&VG –æWGv÷&²ävÖU&öf–ÆW2ÒVæB…µ×&÷Fö6öÂävÖU&öf–ÆU7FGW2†æ–Â’Â7FGW2ävÖU&öf–ÆW2âââ –f÷"òÂVW"£Ò&ævR7FGW2åVW'2° —F‚£Ò7FGW2åVW%F‡5·VW"äæöFT”EĞ ––bF‚ÓÒ""° —F‚Ò&÷Fö6öÂåVW%F„öffÆ–æP ––bòÂö²£ÒF—&V7E·VW"äæöFT”EÓ²ö²° —F‚Ò&÷Fö6öÂåVW%F…%  —ÒVÇ6R–b7FGW2åTE&VÆ•&VG’° —F‚Ò&÷Fö6öÂåVW%F…TE&VÆ —ÒVÇ6R–b7FGW2åT”5&VÆ•&VG’° —F‚Ò&÷Fö6öÂåVW%F…T”5&VÆ —ÒVÇ6R–b7FGW2åu55&VÆ•&VG’° —F‚Ò&÷Fö6öÂåVW%F…u55&VÆ —ÒVÇ6R–b7FGW2å&VÆ”f–Æ&ÆR° —F‚Ò&÷Fö6öÂåVW%F…u55&VÆ —Ğ —Ğ –æWGv÷&²åVW'2ÒVæB†æWGv÷&²åVW'2ÂæWGv÷&µVW%7FFW´æöFT”C¢VW"äæöFT”BÂæÖS¢VW"äæÖRÂf—'GVÄ•¢VW"åf—'GVÄ•ÂFƒ¢F‚ÂöæÆ–æS¢F‚Ò&÷Fö6öÂåVW%F„öffÆ–æWÒ —Ğ —Ğ —Ğ —Ğ —&WGW&â6öæf–rÂæWGv÷&°§Ğ ¦gVæ26÷•7G&–ætÖ‡6÷W&6RÖ·7G&–æu×7G&–ær’Ö·7G&–æu×7G&–ær° ––bÆVâ‡6÷W&6R’ÓÒ° —&WGW&âæ–À —Ğ —&W7VÇB£ÒÖ¶R†Ö·7G&–æu×7G&–ærÂÆVâ‡6÷W&6R’ –f÷"¶W’ÂfÇVR£Ò&ævR6÷W&6R° —&W7VÇE¶¶W•ÒÒfÇVP —Ğ —&WGW&â&W7VÇ@§Ğ ¦gVæ2V&Æ–46öæf–r†6öæf–r6öæf–r’V&Æ–46öæf–r° —&WGW&âV&Æ–46öæf–w´6ö÷&F–æF÷%U$Ã¢6öæf–rä6ö÷&F–æF÷%U$ÂÂ5ETã¢6öæf–rå5ETâÂ&VÆ“¢6öæf–rå&VÆ’ÂW6W&æÖS¢6öæf–råW6W&æÖRÂF—7Æ”æÖS¢6öæf–räF—7Æ”æÖRÂGVäæÖS¢6öæf–råGVäæÖWĞ§Ğ ¦gVæ2†B¤FW6·F÷’6fT6öæf–tÆö6¶VB‚’W'&÷"° –FFÂW'"£Ò§6öâäÖ'6†Ä–æFVçB†Bæ6öæf–rÂ""Â"" ––bW'"Òæ–Â° —&WGW&âW'  —Ğ —&WGW&â÷2åw&—FTf–ÆR†Bæ6öæf–uF‚ÂFFÂóc§Ğ ¦gVæ2Ç•6¶vVDæWGv÷&´FVfVÇG2†6öæf–r¤6öæf–r’&ööÂ° ––b6öæf–rÓÒæ–Â° —&WGW&âfÇ6P —Ğ –6†ævVB£ÒÖ–w&FT¶æ÷våfÇVR‚f6öæf–rä6ö÷&F–æF÷%U$ÂÂFVfVÇD6ö÷&F–æF÷%U$ÂÀ ’""Â&‡GG¢òó#rããã£ƒƒ"Â&‡GG¢òöÆö6Æ†÷7C£ƒƒ" –6†ævVBÒÖ–w&FT¶æ÷våfÇVR‚f6öæf–rå5ETâÂFVfVÇE5ETå6W'fW'2À ’""Â##rããã£3Cs‚"Â&Æö6Æ†÷7C£3Cs‚"Â#3‚ãsbãƒ2ãsS£3Cs‚"Â&æöFRç6‡Vâç76S£3Cs‚"À ’#3‚ãsbãƒ2ãsS£3Cs‚Ç7GVâæÂævöövÆRæ6öÓ£“3"ÆvÆö&Âç7GVâçGv–Æ–òæ6öÓ£3Cs‚"’ÇÂ6†ævV@ –6†ævVBÒÖ–w&FT¶æ÷våfÇVR‚f6öæf–rå&VÆ’ÂFVfVÇE&VÆ”FG&W72À ’""Â##rããã£3Cs’"Â&Æö6Æ†÷7C£3Cs’"Â&æöFRç6‡Vâç76S£3Cs’"Â#3‚ãsbãƒ2ãsS£3Cs’"À ’#3‚ãsbãƒ2ãsS£3Cs’Çw73¢ò÷6‡Vâç76R÷c÷&VÆ’"’ÇÂ6†ævV@ —G&–ÖÖVEGVäæÖR£Ò7G&–æw2åG&–Õ76R†6öæf–råGVäæÖR ––bG&–ÖÖVEGVäæÖRÓÒ""° —G&–ÖÖVEGVäæÖRÒ%f—'GVÄÄâ  —Ğ ––b6öæf–råGVäæÖRÒG&–ÖÖVEGVäæÖR° –6öæf–råGVäæÖRÒG&–ÖÖVEGVäæÖP –6†ævVBÒG'VP —Ğ —&WGW&â6†ævV@§Ğ ¦gVæ2Ö–w&FT¶æ÷våfÇVR‡F&vWB§7G&–ærÂ6¶vVB7G&–ærÂÆVv7’ââç7G&–ær’&ööÂ° –7W'&VçB£Ò7G&–æw2åG&–Õ76R‚§F&vWB –f÷"òÂfÇVR£Ò&ævRÆVv7’° ––b7G&–æw2äWVÄföÆB†7W'&VçBÂfÇVR’° ––b§F&vWBÓÒ6¶vVB° —&WGW&âfÇ6P —Ğ ’§F&vWBÒ6¶vV@ —&WGW&âG'VP —Ğ —Ğ ––b§F&vWBÒ7W'&VçB° ’§F&vWBÒ7W'&Vç@ —&WGW&âG'VP —Ğ —&WGW&âfÇ6P§Ğ ¦gVæ2Æ–6F–öä6öæf–tF—"‚’‡7G&–ærÂW'&÷"’° –F—&V7F÷'’ÂW'"£Ò÷2åW6W$6öæf–tF—"‚ ––bW'"Òæ–Â° —&WGW&â""ÂW'  —Ğ —&WGW&âf–ÆWF‚ä¦ö–â†F—&V7F÷'’Â'f—'GVÂÖÆâ"’Âæ–À§Ğ ¦gVæ2æWt7&VFVçF–Â‚’‡7G&–ærÂW'&÷"’° —&r£ÒÖ¶R…µÖ'—FRÂ3" ––bòÂW'"£Ò&æBå&VB‡&r“²W'"Òæ–Â° —&WGW&â""ÂW'  —Ğ —&WGW&â&6ScBå&uU$ÄVæ6öF–æräVæ6öFUFõ7G&–ær‡&r’Âæ–À§Ğ ¦gVæ2FV6öFTÆö6Ä¥4ôâ‡r‡GGå&W7öç6Uw&—FW"Â"¦‡GGå&WVW7BÂF&vWBç’’&ööÂ° —"ä&öG’Ò‡GGäÖ„'—FW5&VFW"‡rÂ"ä&öG’ÂcCÃÃ –FVfW""ä&öG’ä6Æ÷6R‚ –FV6öFW"£Ò§6öâäæWtFV6öFW"‡"ä&öG’ –FV6öFW"äF—6ÆÆ÷uVæ¶æ÷väf–VÆG2‚ ––bW'"£ÒFV6öFW"äFV6öFR‡F&vWB“²W'"Òæ–Â° —w&—FTÆö6ÄW'&÷"‡rÂ‡GGå7FGW4&E&WVW7BÂ.Šû~k.jÎ[Èş™IŠúò" —&WGW&âfÇ6P —Ğ —&WGW&âG'VP§Ğ ¦gVæ2w&—FTÆö6Ä¥4ôâ‡r‡GGå&W7öç6Uw&—FW"Â7FGW2–çBÂfÇVRç’’° —rä†VFW"‚’å6WB‚$6öçFVçBÕG—R"Â&Æ–6F–öâö§6öã²6†'6WC×WFbÓ‚" —rä†VFW"‚’å6WB‚$66†RÔ6öçG&öÂ"Â&æò×7F÷&R" —råw&—FT†VFW"‡7FGW2 •òÒ§6öâäæWtVæ6öFW"‡r’äVæ6öFR‡fÇVR§Ğ ¦gVæ2w&—FTÆö6ÄW'&÷"‡r‡GGå&W7öç6Uw&—FW"Â7FGW2–çBÂÖW76vR7G&–ær’° —w&—FTÆö6Ä¥4ôâ‡rÂ7FGW2ÂÖ·7G&–æu×7G&–æw²&W'&÷"#¢ÖW76vWÒ§Ğ

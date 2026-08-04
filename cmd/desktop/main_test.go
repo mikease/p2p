@@ -38,8 +38,8 @@ func TestNewDesktopMigratesKnownLegacyNetworkDefaults(t *testing.T) {
 	directory := t.TempDir()
 	legacy := Config{
 		CoordinatorURL: "http://127.0.0.1:8080",
-		STUN:           "38.76.183.75:3478",
-		Relay:          "node.shuan.space:3479",
+		STUN:           "38.76.183.75:3478,stun.l.google.com:19302,global.stun.twilio.com:3478",
+		Relay:          "38.76.183.75:3479,wss://shuan.space/v1/relay",
 		Username:       "existing_user",
 		SessionToken:   "keep-session",
 	}
@@ -384,403 +384,4 @@ func TestDesktopCoordinatorCheck(t *testing.T) {
 	request = httptest.NewRequest(http.MethodGet, "/api/coordinator/check?url=not-a-url", nil)
 	response = httptest.NewRecorder()
 	mux.ServeHTTP(response, request)
-	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"reachable":false`) {
-		t.Fatalf("invalid check status=%d body=%s", response.Code, response.Body.String())
-	}
-}
-
-func TestDesktopSetupRejectsNonHTTPServer(t *testing.T) {
-	desktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	mux := http.NewServeMux()
-	desktop.registerAPI(mux)
-	for _, coordinatorURL := range []string{"coordinator.local", "file:///tmp/server", "ftp://coordinator.local"} {
-		response := localJSONRequest(t, mux, http.MethodPost, "/api/setup", map[string]string{
-			"coordinator_url": coordinatorURL,
-			"username":        "alice_player",
-			"display_name":    "Alice",
-		})
-		if response.Code != http.StatusBadRequest {
-			t.Fatalf("url=%q status=%d body=%s", coordinatorURL, response.Code, response.Body.String())
-		}
-	}
-}
-
-func TestTwoDesktopsExchangeEndToEndEncryptedVoiceSignal(t *testing.T) {
-	statePath := filepath.Join(t.TempDir(), "social.json")
-	store, err := social.NewStore(statePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	remoteMux := http.NewServeMux()
-	(&social.API{Store: store, Events: social.NewEventHub()}).Register(remoteMux)
-	remote := httptest.NewServer(remoteMux)
-	defer remote.Close()
-
-	aliceDesktop, _ := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
-	bobDesktop, _ := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
-	aliceMux := http.NewServeMux()
-	bobMux := http.NewServeMux()
-	aliceDesktop.registerAPI(aliceMux)
-	bobDesktop.registerAPI(bobMux)
-	alice := setupDesktopUser(t, aliceMux, remote.URL, "alice_voice_e2e", "Alice")
-	bob := setupDesktopUser(t, bobMux, remote.URL, "bob_voice_e2e", "Bob")
-
-	response := localJSONRequest(t, aliceMux, http.MethodPost, "/api/friends/request", map[string]string{"username": "bob_voice_e2e"})
-	var friendRequest social.FriendRequestView
-	if response.Code != http.StatusOK || json.NewDecoder(response.Body).Decode(&friendRequest) != nil {
-		t.Fatalf("friend request status=%d body=%s", response.Code, response.Body.String())
-	}
-	response = localJSONRequest(t, bobMux, http.MethodPost, "/api/friends/accept", map[string]string{"request_id": friendRequest.ID})
-	if response.Code != http.StatusOK {
-		t.Fatalf("friend accept status=%d body=%s", response.Code, response.Body.String())
-	}
-	response = localJSONRequest(t, aliceMux, http.MethodPost, "/api/rooms", map[string]string{"name": "Encrypted Voice Room"})
-	var room social.RoomView
-	if response.Code != http.StatusOK || json.NewDecoder(response.Body).Decode(&room) != nil {
-		t.Fatalf("room create status=%d body=%s", response.Code, response.Body.String())
-	}
-	response = localJSONRequest(t, aliceMux, http.MethodPost, "/api/rooms/invite", map[string]string{"room_id": room.ID, "user_id": bob.ID})
-	if response.Code != http.StatusOK {
-		t.Fatalf("room invite status=%d body=%s", response.Code, response.Body.String())
-	}
-
-	bobServer := httptest.NewServer(bobMux)
-	defer bobServer.Close()
-	eventConnection, err := websocket.Dial("ws"+strings.TrimPrefix(bobServer.URL, "http")+"/api/events", "", bobServer.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer eventConnection.Close()
-	time.Sleep(100 * time.Millisecond)
-	payload := map[string]any{"description": map[string]string{"type": "offer", "sdp": "secret-voice-sdp"}}
-	response = localJSONRequest(t, aliceMux, http.MethodPost, "/api/voice/signal", map[string]any{
-		"room_id": room.ID, "recipient_id": bob.ID, "call_id": "call_desktop_01", "signal_id": "signal_desktop_01", "kind": "invite", "payload": payload,
-	})
-	if response.Code != http.StatusAccepted {
-		t.Fatalf("voice relay status=%d body=%s", response.Code, response.Body.String())
-	}
-	_ = eventConnection.SetReadDeadline(time.Now().Add(2 * time.Second))
-	var event social.Event
-	if err := websocket.JSON.Receive(eventConnection, &event); err != nil {
-		t.Fatal(err)
-	}
-	if event.Type != "voice_signal" || event.Voice == nil || event.Voice.Sender.ID != alice.ID || event.Voice.RecipientID != bob.ID || event.Voice.Envelope != nil || event.Voice.SenderDevicePublicKey != "" || !bytes.Contains(event.Voice.Payload, []byte("secret-voice-sdp")) {
-		t.Fatalf("unexpected decrypted voice event: %#v", event)
-	}
-	serverState, err := os.ReadFile(statePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(serverState, []byte("secret-voice-sdp")) {
-		t.Fatal("coordinator persisted voice SDP plaintext")
-	}
-}
-
-func TestTwoDesktopsExchangeEndToEndEncryptedChat(t *testing.T) {
-	statePath := filepath.Join(t.TempDir(), "social.json")
-	store, err := social.NewStore(statePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	remoteMux := http.NewServeMux()
-	(&social.API{Store: store, Events: social.NewEventHub()}).Register(remoteMux)
-	remote := httptest.NewServer(remoteMux)
-	defer remote.Close()
-
-	aliceDesktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	bobDesktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	aliceMux := http.NewServeMux()
-	bobMux := http.NewServeMux()
-	aliceDesktop.registerAPI(aliceMux)
-	bobDesktop.registerAPI(bobMux)
-	alice := setupDesktopUser(t, aliceMux, remote.URL, "alice_e2e", "Alice")
-	bob := setupDesktopUser(t, bobMux, remote.URL, "bob_e2e", "Bob")
-
-	response := localJSONRequest(t, aliceMux, http.MethodPost, "/api/friends/request", map[string]string{"username": "bob_e2e"})
-	if response.Code != http.StatusOK {
-		t.Fatalf("friend request status=%d body=%s", response.Code, response.Body.String())
-	}
-	var friendRequest social.FriendRequestView
-	if err := json.NewDecoder(response.Body).Decode(&friendRequest); err != nil {
-		t.Fatal(err)
-	}
-	response = localJSONRequest(t, bobMux, http.MethodPost, "/api/friends/accept", map[string]string{"request_id": friendRequest.ID})
-	if response.Code != http.StatusOK {
-		t.Fatalf("friend accept status=%d body=%s", response.Code, response.Body.String())
-	}
-	response = localJSONRequest(t, aliceMux, http.MethodPost, "/api/rooms", map[string]string{"name": "Encrypted Room"})
-	if response.Code != http.StatusOK {
-		t.Fatalf("create room status=%d body=%s", response.Code, response.Body.String())
-	}
-	var room social.RoomView
-	if err := json.NewDecoder(response.Body).Decode(&room); err != nil {
-		t.Fatal(err)
-	}
-	response = localJSONRequest(t, aliceMux, http.MethodPost, "/api/rooms/invite", map[string]string{"room_id": room.ID, "user_id": bob.ID})
-	if response.Code != http.StatusOK {
-		t.Fatalf("invite status=%d body=%s", response.Code, response.Body.String())
-	}
-
-	bobServer := httptest.NewServer(bobMux)
-	defer bobServer.Close()
-	bobEvents, err := websocket.Dial("ws"+strings.TrimPrefix(bobServer.URL, "http")+"/api/events", "", bobServer.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer bobEvents.Close()
-	time.Sleep(100 * time.Millisecond)
-	secret := "alice-to-bob-e2e-secret"
-	response = localJSONRequest(t, aliceMux, http.MethodPost, "/api/rooms/message", map[string]string{
-		"room_id": room.ID, "client_id": "desktop-e2e-0001", "text": secret,
-	})
-	if response.Code != http.StatusOK {
-		t.Fatalf("encrypted send status=%d body=%s", response.Code, response.Body.String())
-	}
-	_ = bobEvents.SetReadDeadline(time.Now().Add(2 * time.Second))
-	var event social.Event
-	if err := websocket.JSON.Receive(bobEvents, &event); err != nil {
-		t.Fatal(err)
-	}
-	if event.Message == nil || event.Message.Text != secret || !event.Message.Encrypted || event.Message.DecryptionFailed || event.Message.Sender.ID != alice.ID {
-		t.Fatalf("Bob received unexpected encrypted event: %#v", event)
-	}
-	serverState, err := os.ReadFile(statePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(serverState, []byte(secret)) {
-		t.Fatal("coordinator persisted two-party chat plaintext")
-	}
-	bobHistory, err := os.ReadFile(filepath.Join(bobDesktop.configDir, "chat-history.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(bobHistory, []byte(secret)) {
-		t.Fatal("Bob local history persisted plaintext")
-	}
-}
-
-func TestLocalOnlyRejectsRemoteAndForeignOrigin(t *testing.T) {
-	desktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler := desktop.localOnly(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	}))
-
-	request := httptest.NewRequest(http.MethodGet, "/", nil)
-	request.RemoteAddr = "203.0.113.10:4567"
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusForbidden {
-		t.Fatalf("remote request status=%d", response.Code)
-	}
-
-	request = httptest.NewRequest(http.MethodGet, "/", nil)
-	request.RemoteAddr = "127.0.0.1:4567"
-	request.Header.Set("Origin", "https://example.test")
-	response = httptest.NewRecorder()
-	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusForbidden {
-		t.Fatalf("foreign origin status=%d", response.Code)
-	}
-
-	request = httptest.NewRequest(http.MethodGet, "/", nil)
-	request.RemoteAddr = "127.0.0.1:4567"
-	request.Header.Set("Origin", "http://127.0.0.1:8188")
-	response = httptest.NewRecorder()
-	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusNoContent {
-		t.Fatalf("local origin status=%d", response.Code)
-	}
-}
-
-func TestDesktopPreflightAndLocalLogout(t *testing.T) {
-	desktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	desktop.mu.Lock()
-	desktop.config.SessionToken = "local-session"
-	desktop.config.UserID = "user-local"
-	if err := desktop.saveConfigLocked(); err != nil {
-		desktop.mu.Unlock()
-		t.Fatal(err)
-	}
-	desktop.mu.Unlock()
-	mux := http.NewServeMux()
-	desktop.registerAPI(mux)
-
-	request := httptest.NewRequest(http.MethodGet, "/api/preflight", nil)
-	response := httptest.NewRecorder()
-	mux.ServeHTTP(response, request)
-	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "runtime_ready") || !strings.Contains(response.Body.String(), "administrator") {
-		t.Fatalf("preflight status=%d body=%s", response.Code, response.Body.String())
-	}
-	response = localJSONRequest(t, mux, http.MethodPost, "/api/logout", map[string]any{})
-	if response.Code != http.StatusOK {
-		t.Fatalf("logout status=%d body=%s", response.Code, response.Body.String())
-	}
-	config, _ := desktop.stateSnapshot()
-	if config.SessionToken != "" || config.UserID != "" {
-		t.Fatalf("logout retained local session: %#v", config)
-	}
-}
-
-func TestDesktopUIUsesLobbyNavigationAndGuidedSetup(t *testing.T) {
-	html, err := webAssets.ReadFile("web/index.html")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, required := range []string{"data-page=\"home\"", "data-page=\"room\"", "data-page=\"friends\"", "data-page=\"chat\"", "data-page=\"files\"", "data-page=\"settings\"", "data-setup-step=\"4\"", "homeJoinForm", "roomReadyMessage", "settingsRuntimeText"} {
-		if !bytes.Contains(html, []byte(required)) {
-			t.Fatalf("desktop UI missing %q", required)
-		}
-	}
-}
-
-func TestNetworkSnapshotIncludesPeerVirtualIPAndPath(t *testing.T) {
-	desktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	statusPath := filepath.Join(desktop.configDir, "network-status.json")
-	status := protocol.ClientStatus{
-		RoomID: "room-ui", NodeID: "alice-node", VirtualIP: "10.231.0.2", Network: "10.231.0.0/16",
-		Peers:       []protocol.Peer{{NodeID: "bob-node", Name: "Bob", VirtualIP: "10.231.0.3"}, {NodeID: "carol-node", Name: "Carol", VirtualIP: "10.231.0.4"}},
-		DirectPeers: []string{"bob-node"}, PeerPaths: map[string]string{"bob-node": protocol.PeerPathP2P, "carol-node": protocol.PeerPathUDPRelay},
-		RelayAvailable: true, UDPRelayReady: true, NetworkPolicy: protocol.NetworkPolicySocial,
-		MinecraftLANReady: true, UpdatedAt: time.Now(),
-	}
-	encoded, _ := json.Marshal(status)
-	if err := os.WriteFile(statusPath, encoded, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	desktop.mu.Lock()
-	desktop.statusFile = statusPath
-	desktop.network = NetworkState{Status: "connected", RoomID: "room-ui", VirtualIP: "10.231.0.2", Logs: []string{}}
-	desktop.mu.Unlock()
-	_, network := desktop.stateSnapshot()
-	if !network.RelayAvailable || !network.UDPRelayReady || !network.MinecraftLANReady || network.NetworkPolicy != protocol.NetworkPolicySocial || len(network.Peers) != 2 || network.Peers[0].NodeID != "bob-node" || network.Peers[0].Path != protocol.PeerPathP2P || network.Peers[0].VirtualIP != "10.231.0.3" || network.Peers[1].Path != protocol.PeerPathUDPRelay {
-		t.Fatalf("unexpected network peer snapshot: %#v", network)
-	}
-}
-
-func TestClientLogTrackingUsesLiveDirectPeerSet(t *testing.T) {
-	desktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	desktop.scanClient(strings.NewReader(strings.Join([]string{
-		"WireGuard ready: adapter=VirtualLAN address=10.231.0.2 network=10.231.0.0/16 mtu=1100",
-		"direct path established: peer=bob addr=192.0.2.2:1000",
-		"direct path established: peer=bob addr=192.0.2.2:1000",
-		"direct path established: peer=charlie addr=192.0.2.3:1000",
-		"direct path expired: peer=bob fallback=relay",
-	}, "\n")))
-
-	_, network := desktop.stateSnapshot()
-	if network.Status != "connected" || network.VirtualIP != "10.231.0.2" || network.DirectPeers != 1 {
-		t.Fatalf("unexpected network state: %#v", network)
-	}
-}
-
-func TestClientLogReportsAdapterFailure(t *testing.T) {
-	desktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	desktop.scanClient(strings.NewReader("client: start virtual adapter: open Wintun: access denied\n"))
-	_, network := desktop.stateSnapshot()
-	if network.Status != "error" || !strings.Contains(network.LastError, "Wintun") {
-		t.Fatalf("unexpected network failure state: %#v", network)
-	}
-}
-
-func TestClientLogReportsTransportOnlyWithDirectEndpoint(t *testing.T) {
-	desktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	desktop.scanClient(strings.NewReader(strings.Join([]string{
-		"client: start virtual adapter: configure Wintun: object already exists",
-		"direct path established: peer=bob addr=112.43.49.81:12390",
-	}, "\n")))
-	_, network := desktop.stateSnapshot()
-	if network.Status != "transport_only" || network.DirectPeers != 1 || network.DirectEndpoints["bob"] != "112.43.49.81:12390" {
-		t.Fatalf("unexpected transport-only state: %#v", network)
-	}
-}
-
-func TestClientLogReportsPunchBeforeAdapterResult(t *testing.T) {
-	desktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	desktop.mu.Lock()
-	desktop.network.Status = "starting"
-	desktop.network.RoomID = "room"
-	desktop.mu.Unlock()
-	desktop.scanClient(strings.NewReader("direct path established: peer=bob addr=198.51.100.22:4567\n"))
-	_, network := desktop.stateSnapshot()
-	if network.Status != "transport_only" || network.DirectEndpoints["bob"] != "198.51.100.22:4567" {
-		t.Fatalf("unexpected punch-only state: %#v", network)
-	}
-}
-
-func TestRoomTicketFileCanBeAtomicallyReplaced(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "room-ticket.txt")
-	if err := writeRoomTicket(path, "first-ticket"); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeRoomTicket(path, "second-ticket"); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "second-ticket" {
-		t.Fatalf("ticket file=%q; want replacement", data)
-	}
-}
-
-func localJSONRequest(t *testing.T, handler http.Handler, method, path string, value any) *httptest.ResponseRecorder {
-	t.Helper()
-	body, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	request := httptest.NewRequest(method, path, bytes.NewReader(body))
-	request.Header.Set("Content-Type", "application/json")
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, request)
-	return response
-}
-
-func setupDesktopUser(t *testing.T, handler http.Handler, coordinatorURL, username, displayName string) social.UserView {
-	t.Helper()
-	response := localJSONRequest(t, handler, http.MethodPost, "/api/setup", map[string]string{
-		"coordinator_url": coordinatorURL, "username": username, "display_name": displayName, "tun_name": "VirtualLAN-Test",
-	})
-	if response.Code != http.StatusOK {
-		t.Fatalf("setup %s status=%d body=%s", username, response.Code, response.Body.String())
-	}
-	var result struct {
-		User social.UserView `json:"user"`
-	}
-	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
-		t.Fatal(err)
-	}
-	return result.User
-}
+	if response.Code×N¶¶‰Ëkºwµçe¹u…¹åì‰‘•ÍÉ¥ÁÑ¥½¸ˆèµ…ÁmÍÑÉ¥¹uÍÑÉ¥¹ì‰ÑåÁ”ˆè€‰½™™•Èˆ°€‰Í‘Àˆè€‰Í•É•ĞµÙ½¥”µÍ‘À‰õô(%É•ÍÁ½¹Í”€ô±½…±)M=9I•ÅÕ•ÍĞ¡Ğ°…±¥•5Õà°¡ÑÑÀ¹5•Ñ¡½‘A½ÍĞ°€ˆ½…Á¤½Ù½¥”½Í¥¹…°ˆ°µ…ÁmÍÑÉ¥¹u…¹åì($$‰É½½µ}¥ˆèÉ½½´¹%°€‰É•¥Á¥•¹Ñ}¥ˆè‰½ˆ¹%°€‰…±±}¥ˆè€‰…±±}‘•Í­Ñ½Á|ÀÄˆ°€‰Í¥¹…±}¥ˆè€‰Í¥¹…±}‘•Í­Ñ½Á|ÀÄˆ°€‰­¥¹ˆè€‰¥¹Ù¥Ñ”ˆ°€‰Á…å±½…ˆèÁ…å±½…°(%ô¤(%¥˜É•ÍÁ½¹Í”¹½‘”€„ô¡ÑÑÀ¹MÑ…ÑÕÍ•ÁÑ•ì($%Ğ¹…Ñ…±˜ ‰Ù½¥”É•±…äÍÑ…ÑÕÌô•‰½‘äô•Ìˆ°É•ÍÁ½¹Í”¹½‘”°É•ÍÁ½¹Í”¹	½‘ä¹MÑÉ¥¹œ ¤¤(%ô(%|€ô•Ù•¹Ñ½¹¹•Ñ¥½¸¹M•ÑI•…‘•…‘±¥¹”¡Ñ¥µ”¹9½Ü ¤¹‘ È€¨Ñ¥µ”¹M•½¹¤¤(%Ù…È•Ù•¹ĞÍ½¥…°¹Ù•¹Ğ(%¥˜•ÉÈ€èôİ•‰Í½­•Ğ¹)M=8¹I••¥Ù”¡•Ù•¹Ñ½¹¹•Ñ¥½¸°€™•Ù•¹Ğ¤ì•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%¥˜•Ù•¹Ğ¹QåÁ”€„ô€‰Ù½¥•}Í¥¹…°ˆñğ•Ù•¹Ğ¹Y½¥”€ôô¹¥°ñğ•Ù•¹Ğ¹Y½¥”¹M•¹‘•È¹%€„ô…±¥”¹%ñğ•Ù•¹Ğ¹Y½¥”¹I•¥Á¥•¹Ñ%€„ô‰½ˆ¹%ñğ•Ù•¹Ğ¹Y½¥”¹¹Ù•±½Á”€„ô¹¥°ñğ•Ù•¹Ğ¹Y½¥”¹M•¹‘•É•Ù¥•AÕ‰±¥-•ä€„ô€ˆˆñğ€…‰åÑ•Ì¹½¹Ñ…¥¹Ì¡•Ù•¹Ğ¹Y½¥”¹A…å±½…°mu‰åÑ” ‰Í•É•ĞµÙ½¥”µÍ‘Àˆ¤¤ì($%Ğ¹…Ñ…±˜ ‰Õ¹•áÁ•Ñ•‘•ÉåÁÑ•Ù½¥”•Ù•¹Ğè€”Øˆ°•Ù•¹Ğ¤(%ô(%Í•ÉÙ•ÉMÑ…Ñ”°•ÉÈ€èô½Ì¹I•…‘¥±”¡ÍÑ…Ñ•A…Ñ ¤(%¥˜•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%¥˜‰åÑ•Ì¹½¹Ñ…¥¹Ì¡Í•ÉÙ•ÉMÑ…Ñ”°mu‰åÑ” ‰Í•É•ĞµÙ½¥”µÍ‘Àˆ¤¤ì($%Ğ¹…Ñ…° ‰½½É‘¥¹…Ñ½ÈÁ•ÉÍ¥ÍÑ•Ù½¥”M@Á±…¥¹Ñ•áĞˆ¤(%ô)ô()™Õ¹ŒQ•ÍÑQİ½•Í­Ñ½ÁÍá¡…¹•¹‘Q½¹‘¹ÉåÁÑ•‘¡…Ğ¡Ğ€©Ñ•ÍÑ¥¹œ¹P¤ì(%ÍÑ…Ñ•A…Ñ €èô™¥±•Á…Ñ ¹)½¥¸¡Ğ¹Q•µÁ¥È ¤°€‰Í½¥…°¹©Í½¸ˆ¤(%ÍÑ½É”°•ÉÈ€èôÍ½¥…°¹9•İMÑ½É”¡ÍÑ…Ñ•A…Ñ ¤(%¥˜•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%É•µ½Ñ•5Õà€èô¡ÑÑÀ¹9•İM•ÉÙ•5Õà ¤($ ™Í½¥…°¹A%íMÑ½É”èÍÑ½É”°Ù•¹ÑÌèÍ½¥…°¹9•İÙ•¹Ñ!Õˆ ¥ô¤¹I•¥ÍÑ•È¡É•µ½Ñ•5Õà¤(%É•µ½Ñ”€èô¡ÑÑÁÑ•ÍĞ¹9•İM•ÉÙ•È¡É•µ½Ñ•5Õà¤(%‘•™•ÈÉ•µ½Ñ”¹±½Í” ¤((%…±¥••Í­Ñ½À°•ÉÈ€èô¹•İ•Í­Ñ½À¡Ğ¹Q•µÁ¥È ¤°±½œ¹9•Ü¡¥¼¹¥Í…É°€ˆˆ°€À¤¤(%¥˜•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%‰½‰•Í­Ñ½À°•ÉÈ€èô¹•İ•Í­Ñ½À¡Ğ¹Q•µÁ¥È ¤°±½œ¹9•Ü¡¥¼¹¥Í…É°€ˆˆ°€À¤¤(%¥˜•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%…±¥•5Õà€èô¡ÑÑÀ¹9•İM•ÉÙ•5Õà ¤(%‰½‰5Õà€èô¡ÑÑÀ¹9•İM•ÉÙ•5Õà ¤(%…±¥••Í­Ñ½À¹É•¥ÍÑ•ÉA$¡…±¥•5Õà¤(%‰½‰•Í­Ñ½À¹É•¥ÍÑ•ÉA$¡‰½‰5Õà¤(%…±¥”€èôÍ•ÑÕÁ•Í­Ñ½ÁUÍ•È¡Ğ°…±¥•5Õà°É•µ½Ñ”¹UI0°€‰…±¥•}”É”ˆ°€‰±¥”ˆ¤(%‰½ˆ€èôÍ•ÑÕÁ•Í­Ñ½ÁUÍ•È¡Ğ°‰½‰5Õà°É•µ½Ñ”¹UI0°€‰‰½‰}”É”ˆ°€‰	½ˆˆ¤((%É•ÍÁ½¹Í”€èô±½…±)M=9I•ÅÕ•ÍĞ¡Ğ°…±¥•5Õà°¡ÑÑÀ¹5•Ñ¡½‘A½ÍĞ°€ˆ½…Á¤½™É¥•¹‘Ì½É•ÅÕ•ÍĞˆ°µ…ÁmÍÑÉ¥¹uÍÑÉ¥¹ì‰ÕÍ•É¹…µ”ˆè€‰‰½‰}”É”‰ô¤(%¥˜É•ÍÁ½¹Í”¹½‘”€„ô¡ÑÑÀ¹MÑ…ÑÕÍ=,ì($%Ğ¹…Ñ…±˜ ‰™É¥•¹É•ÅÕ•ÍĞÍÑ…ÑÕÌô•‰½‘äô•Ìˆ°É•ÍÁ½¹Í”¹½‘”°É•ÍÁ½¹Í”¹	½‘ä¹MÑÉ¥¹œ ¤¤(%ô(%Ù…È™É¥•¹‘I•ÅÕ•ÍĞÍ½¥…°¹É¥•¹‘I•ÅÕ•ÍÑY¥•Ü(%¥˜•ÉÈ€èô©Í½¸¹9•İ•½‘•È¡É•ÍÁ½¹Í”¹	½‘ä¤¹•½‘” ™™É¥•¹‘I•ÅÕ•ÍĞ¤ì•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%É•ÍÁ½¹Í”€ô±½…±)M=9I•ÅÕ•ÍĞ¡Ğ°‰½‰5Õà°¡ÑÑÀ¹5•Ñ¡½‘A½ÍĞ°€ˆ½…Á¤½™É¥•¹‘Ì½…•ÁĞˆ°µ…ÁmÍÑÉ¥¹uÍÑÉ¥¹ì‰É•ÅÕ•ÍÑ}¥ˆè™É¥•¹‘I•ÅÕ•ÍĞ¹%ô¤(%¥˜É•ÍÁ½¹Í”¹½‘”€„ô¡ÑÑÀ¹MÑ…ÑÕÍ=,ì($%Ğ¹…Ñ…±˜ ‰™É¥•¹…•ÁĞÍÑ…ÑÕÌô•‰½‘äô•Ìˆ°É•ÍÁ½¹Í”¹½‘”°É•ÍÁ½¹Í”¹	½‘ä¹MÑÉ¥¹œ ¤¤(%ô(%É•ÍÁ½¹Í”€ô±½…±)M=9I•ÅÕ•ÍĞ¡Ğ°…±¥•5Õà°¡ÑÑÀ¹5•Ñ¡½‘A½ÍĞ°€ˆ½…Á¤½É½½µÌˆ°µ…ÁmÍÑÉ¥¹uÍÑÉ¥¹ì‰¹…µ”ˆè€‰¹ÉåÁÑ•I½½´‰ô¤(%¥˜É•ÍÁ½¹Í”¹½‘”€„ô¡ÑÑÀ¹MÑ…ÑÕÍ=,ì($%Ğ¹…Ñ…±˜ ‰É•…Ñ”É½½´ÍÑ…ÑÕÌô•‰½‘äô•Ìˆ°É•ÍÁ½¹Í”¹½‘”°É•ÍÁ½¹Í”¹	½‘ä¹MÑÉ¥¹œ ¤¤(%ô(%Ù…ÈÉ½½´Í½¥…°¹I½½µY¥•Ü(%¥˜•ÉÈ€èô©Í½¸¹9•İ•½‘•È¡É•ÍÁ½¹Í”¹	½‘ä¤¹•½‘” ™É½½´¤ì•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%É•ÍÁ½¹Í”€ô±½…±)M=9I•ÅÕ•ÍĞ¡Ğ°…±¥•5Õà°¡ÑÑÀ¹5•Ñ¡½‘A½ÍĞ°€ˆ½…Á¤½É½½µÌ½¥¹Ù¥Ñ”ˆ°µ…ÁmÍÑÉ¥¹uÍÑÉ¥¹ì‰É½½µ}¥ˆèÉ½½´¹%°€‰ÕÍ•É}¥ˆè‰½ˆ¹%ô¤(%¥˜É•ÍÁ½¹Í”¹½‘”€„ô¡ÑÑÀ¹MÑ…ÑÕÍ=,ì($%Ğ¹…Ñ…±˜ ‰¥¹Ù¥Ñ”ÍÑ…ÑÕÌô•‰½‘äô•Ìˆ°É•ÍÁ½¹Í”¹½‘”°É•ÍÁ½¹Í”¹	½‘ä¹MÑÉ¥¹œ ¤¤(%ô((%‰½‰M•ÉÙ•È€èô¡ÑÑÁÑ•ÍĞ¹9•İM•ÉÙ•È¡‰½‰5Õà¤(%‘•™•È‰½‰M•ÉÙ•È¹±½Í” ¤(%‰½‰Ù•¹ÑÌ°•ÉÈ€èôİ•‰Í½­•Ğ¹¥…° ‰İÌˆ­ÍÑÉ¥¹Ì¹QÉ¥µAÉ•™¥à¡‰½‰M•ÉÙ•È¹UI0°€‰¡ÑÑÀˆ¤¬ˆ½…Á¤½•Ù•¹ÑÌˆ°€ˆˆ°‰½‰M•ÉÙ•È¹UI0¤(%¥˜•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%‘•™•È‰½‰Ù•¹ÑÌ¹±½Í” ¤(%Ñ¥µ”¹M±••À ÄÀÀ€¨Ñ¥µ”¹5¥±±¥Í•½¹¤(%Í•É•Ğ€èô€‰…±¥”µÑ¼µ‰½ˆµ”É”µÍ•É•Ğˆ(%É•ÍÁ½¹Í”€ô±½…±)M=9I•ÅÕ•ÍĞ¡Ğ°…±¥•5Õà°¡ÑÑÀ¹5•Ñ¡½‘A½ÍĞ°€ˆ½…Á¤½É½½µÌ½µ•ÍÍ…”ˆ°µ…ÁmÍÑÉ¥¹uÍÑÉ¥¹ì($$‰É½½µ}¥ˆèÉ½½´¹%°€‰±¥•¹Ñ}¥ˆè€‰‘•Í­Ñ½Àµ”É”´ÀÀÀÄˆ°€‰Ñ•áĞˆèÍ•É•Ğ°(%ô¤(%¥˜É•ÍÁ½¹Í”¹½‘”€„ô¡ÑÑÀ¹MÑ…ÑÕÍ=,ì($%Ğ¹…Ñ…±˜ ‰•¹ÉåÁÑ•Í•¹ÍÑ…ÑÕÌô•‰½‘äô•Ìˆ°É•ÍÁ½¹Í”¹½‘”°É•ÍÁ½¹Í”¹	½‘ä¹MÑÉ¥¹œ ¤¤(%ô(%|€ô‰½‰Ù•¹ÑÌ¹M•ÑI•…‘•…‘±¥¹”¡Ñ¥µ”¹9½Ü ¤¹‘ È€¨Ñ¥µ”¹M•½¹¤¤(%Ù…È•Ù•¹ĞÍ½¥…°¹Ù•¹Ğ(%¥˜•ÉÈ€èôİ•‰Í½­•Ğ¹)M=8¹I••¥Ù”¡‰½‰Ù•¹ÑÌ°€™•Ù•¹Ğ¤ì•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%¥˜•Ù•¹Ğ¹5•ÍÍ…”€ôô¹¥°ñğ•Ù•¹Ğ¹5•ÍÍ…”¹Q•áĞ€„ôÍ•É•Ğñğ€…•Ù•¹Ğ¹5•ÍÍ…”¹¹ÉåÁÑ•ñğ•Ù•¹Ğ¹5•ÍÍ…”¹•ÉåÁÑ¥½¹…¥±•ñğ•Ù•¹Ğ¹5•ÍÍ…”¹M•¹‘•È¹%€„ô…±¥”¹%ì($%Ğ¹…Ñ…±˜ ‰	½ˆÉ••¥Ù•Õ¹•áÁ•Ñ••¹ÉåÁÑ••Ù•¹Ğè€”Øˆ°•Ù•¹Ğ¤(%ô(%Í•ÉÙ•ÉMÑ…Ñ”°•ÉÈ€èô½Ì¹I•…‘¥±”¡ÍÑ…Ñ•A…Ñ ¤(%¥˜•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%¥˜‰åÑ•Ì¹½¹Ñ…¥¹Ì¡Í•ÉÙ•ÉMÑ…Ñ”°mu‰åÑ”¡Í•É•Ğ¤¤ì($%Ğ¹…Ñ…° ‰½½É‘¥¹…Ñ½ÈÁ•ÉÍ¥ÍÑ•Ñİ¼µÁ…ÉÑä¡…ĞÁ±…¥¹Ñ•áĞˆ¤(%ô(%‰½‰!¥ÍÑ½Éä°•ÉÈ€èô½Ì¹I•…‘¥±”¡™¥±•Á…Ñ ¹)½¥¸¡‰½‰•Í­Ñ½À¹½¹™¥¥È°€‰¡…Ğµ¡¥ÍÑ½Éä¹©Í½¸ˆ¤¤(%¥˜•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%¥˜‰åÑ•Ì¹½¹Ñ…¥¹Ì¡‰½‰!¥ÍÑ½Éä°mu‰åÑ”¡Í•É•Ğ¤¤ì($%Ğ¹…Ñ…° ‰	½ˆ±½…°¡¥ÍÑ½ÉäÁ•ÉÍ¥ÍÑ•Á±…¥¹Ñ•áĞˆ¤(%ô)ô()™Õ¹ŒQ•ÍÑ1½…±=¹±åI•©•ÑÍI•µ½Ñ•¹‘½É•¥¹=É¥¥¸¡Ğ€©Ñ•ÍÑ¥¹œ¹P¤ì(%‘•Í­Ñ½À°•ÉÈ€èô¹•İ•Í­Ñ½À¡Ğ¹Q•µÁ¥È ¤°±½œ¹9•Ü¡¥¼¹¥Í…É°€ˆˆ°€À¤¤(%¥˜•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%¡…¹‘±•È€èô‘•Í­Ñ½À¹±½…±=¹±ä¡¡ÑÑÀ¹!…¹‘±•ÉÕ¹Œ¡™Õ¹Œ¡Ü¡ÑÑÀ¹I•ÍÁ½¹Í•]É¥Ñ•È°|€©¡ÑÑÀ¹I•ÅÕ•ÍĞ¤ì($%Ü¹]É¥Ñ•!•…‘•È¡¡ÑÑÀ¹MÑ…ÑÕÍ9½½¹Ñ•¹Ğ¤(%ô¤¤((%É•ÅÕ•ÍĞ€èô¡ÑÑÁÑ•ÍĞ¹9•İI•ÅÕ•ÍĞ¡¡ÑÑÀ¹5•Ñ¡½‘•Ğ°€ˆ¼ˆ°¹¥°¤(%É•ÅÕ•ÍĞ¹I•µ½Ñ•‘‘È€ô€ˆÈÀÌ¸À¸ÄÄÌ¸ÄÀèĞÔØÜˆ(%É•ÍÁ½¹Í”€èô¡ÑÑÁÑ•ÍĞ¹9•İI•½É‘•È ¤(%¡…¹‘±•È¹M•ÉÙ•!QQ@¡É•ÍÁ½¹Í”°É•ÅÕ•ÍĞ¤(%¥˜É•ÍÁ½¹Í”¹½‘”€„ô¡ÑÑÀ¹MÑ…ÑÕÍ½É‰¥‘‘•¸ì($%Ğ¹…Ñ…±˜ ‰É•µ½Ñ”É•ÅÕ•ÍĞÍÑ…ÑÕÌô•ˆ°É•ÍÁ½¹Í”¹½‘”¤(%ô((%É•ÅÕ•ÍĞ€ô¡ÑÑÁÑ•ÍĞ¹9•İI•ÅÕ•ÍĞ¡¡ÑÑÀ¹5•Ñ¡½‘•Ğ°€ˆ¼ˆ°¹¥°¤(%É•ÅÕ•ÍĞ¹I•µ½Ñ•‘‘È€ô€ˆÄÈÜ¸À¸À¸ÄèĞÔØÜˆ(%É•ÅÕ•ÍĞ¹!•…‘•È¹M•Ğ ‰=É¥¥¸ˆ°€‰¡ÑÑÁÌè¼½•á…µÁ±”¹Ñ•ÍĞˆ¤(%É•ÍÁ½¹Í”€ô¡ÑÑÁÑ•ÍĞ¹9•İI•½É‘•È ¤(%¡…¹‘±•È¹M•ÉÙ•!QQ@¡É•ÍÁ½¹Í”°É•ÅÕ•ÍĞ¤(%¥˜É•ÍÁ½¹Í”¹½‘”€„ô¡ÑÑÀ¹MÑ…ÑÕÍ½É‰¥‘‘•¸ì($%Ğ¹…Ñ…±˜ ‰™½É•¥¸½É¥¥¸ÍÑ…ÑÕÌô•ˆ°É•ÍÁ½¹Í”¹½‘”¤(%ô((%É•ÅÕ•ÍĞ€ô¡ÑÑÁÑ•ÍĞ¹9•İI•ÅÕ•ÍĞ¡¡ÑÑÀ¹5•Ñ¡½‘•Ğ°€ˆ¼ˆ°¹¥°¤(%É•ÅÕ•ÍĞ¹I•µ½Ñ•‘‘È€ô€ˆÄÈÜ¸À¸À¸ÄèĞÔØÜˆ(%É•ÅÕ•ÍĞ¹!•…‘•È¹M•Ğ ‰=É¥¥¸ˆ°€‰¡ÑÑÀè¼¼ÄÈÜ¸À¸À¸ÄèàÄààˆ¤(%É•ÍÁ½¹Í”€ô¡ÑÑÁÑ•ÍĞ¹9•İI•½É‘•È ¤(%¡…¹‘±•È¹M•ÉÙ•!QQ@¡É•ÍÁ½¹Í”°É•ÅÕ•ÍĞ¤(%¥˜É•ÍÁ½¹Í”¹½‘”€„ô¡ÑÑÀ¹MÑ…ÑÕÍ9½½¹Ñ•¹Ğì($%Ğ¹…Ñ…±˜ ‰±½…°½É¥¥¸ÍÑ…ÑÕÌô•ˆ°É•ÍÁ½¹Í”¹½‘”¤(%ô)ô()™Õ¹ŒQ•ÍÑ•Í­Ñ½ÁAÉ•™±¥¡Ñ¹‘1½…±1½½ÕĞ¡Ğ€©Ñ•ÍÑ¥¹œ¹P¤ì(%‘•Í­Ñ½À°•ÉÈ€èô¹•İ•Í­Ñ½À¡Ğ¹Q•µÁ¥È ¤°±½œ¹9•Ü¡¥¼¹¥Í…É°€ˆˆ°€À¤¤(%¥˜•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%‘•Í­Ñ½À¹µÔ¹1½¬ ¤(%‘•Í­Ñ½À¹½¹™¥œ¹M•ÍÍ¥½¹Q½­•¸€ô€‰±½…°µÍ•ÍÍ¥½¸ˆ(%‘•Í­Ñ½À¹½¹™¥œ¹UÍ•É%€ô€‰ÕÍ•Èµ±½…°ˆ(%¥˜•ÉÈ€èô‘•Í­Ñ½À¹Í…Ù•½¹™¥1½­• ¤ì•ÉÈ€„ô¹¥°ì($%‘•Í­Ñ½À¹µÔ¹U¹±½¬ ¤($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%‘•Í­Ñ½À¹µÔ¹U¹±½¬ ¤(%µÕà€èô¡ÑÑÀ¹9•İM•ÉÙ•5Õà ¤(%‘•Í­Ñ½À¹É•¥ÍÑ•ÉA$¡µÕà¤((%É•ÅÕ•ÍĞ€èô¡ÑÑÁÑ•ÍĞ¹9•İI•ÅÕ•ÍĞ¡¡ÑÑÀ¹5•Ñ¡½‘•Ğ°€ˆ½…Á¤½ÁÉ•™±¥¡Ğˆ°¹¥°¤(%É•ÍÁ½¹Í”€èô¡ÑÑÁÑ•ÍĞ¹9•İI•½É‘•È ¤(%µÕà¹M•ÉÙ•!QQ@¡É•ÍÁ½¹Í”°É•ÅÕ•ÍĞ¤(%¥˜É•ÍÁ½¹Í”¹½‘”€„ô¡ÑÑÀ¹MÑ…ÑÕÍ=,ñğ€…ÍÑÉ¥¹Ì¹½¹Ñ…¥¹Ì¡É•ÍÁ½¹Í”¹	½‘ä¹MÑÉ¥¹œ ¤°€‰ÉÕ¹Ñ¥µ•}É•…‘äˆ¤ñğ€…ÍÑÉ¥¹Ì¹½¹Ñ…¥¹Ì¡É•ÍÁ½¹Í”¹	½‘ä¹MÑÉ¥¹œ ¤°€‰…‘µ¥¹¥ÍÑÉ…Ñ½Èˆ¤ì($%Ğ¹…Ñ…±˜ ‰ÁÉ•™±¥¡ĞÍÑ…ÑÕÌô•‰½‘äô•Ìˆ°É•ÍÁ½¹Í”¹½‘”°É•ÍÁ½¹Í”¹	½‘ä¹MÑÉ¥¹œ ¤¤(%ô(%É•ÍÁ½¹Í”€ô±½…±)M=9I•ÅÕ•ÍĞ¡Ğ°µÕà°¡ÑÑÀ¹5•Ñ¡½‘A½ÍĞ°€ˆ½…Á¤½±½½ÕĞˆ°µ…ÁmÍÑÉ¥¹u…¹åíô¤(%¥˜É•ÍÁ½¹Í”¹½‘”€„ô¡ÑÑÀ¹MÑ…ÑÕÍ=,ì($%Ğ¹…Ñ…±˜ ‰±½½ÕĞÍÑ…ÑÕÌô•‰½‘äô•Ìˆ°É•ÍÁ½¹Í”¹½‘”°É•ÍÁ½¹Í”¹	½‘ä¹MÑÉ¥¹œ ¤¤(%ô(%½¹™¥œ°|€èô‘•Í­Ñ½À¹ÍÑ…Ñ•M¹…ÁÍ¡½Ğ ¤(%¥˜½¹™¥œ¹M•ÍÍ¥½¹Q½­•¸€„ô€ˆˆñğ½¹™¥œ¹UÍ•É%€„ô€ˆˆì($%Ğ¹…Ñ…±˜ ‰±½½ÕĞÉ•Ñ…¥¹•±½…°Í•ÍÍ¥½¸è€”Øˆ°½¹™¥œ¤(%ô)ô()™Õ¹ŒQ•ÍÑ•Í­Ñ½Á]¥¹ÑÕ¹I•Á…¥ÉUÍ•Í=İ¹•‘IÕ¹Ñ¥µ•¹‘I•½É‘ÍI•ÍÕ±Ğ¡Ğ€©Ñ•ÍÑ¥¹œ¹P¤ì(%‘•Í­Ñ½À°•ÉÈ€èô¹•İ•Í­Ñ½À¡Ğ¹Q•µÁ¥È ¤°±½œ¹9•Ü¡¥¼¹¥Í…É°€ˆˆ°€À¤¤(%¥˜•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%±¥•¹ÑA…Ñ €èô™¥±•Á…Ñ ¹)½¥¸¡Ğ¹Q•µÁ¥È ¤°€‰±¥•¹Ğ¹•á”ˆ¤(%‘±±A…Ñ €èô™¥±•Á…Ñ ¹)½¥¸¡Ğ¹Q•µÁ¥È ¤°€‰İ¥¹ÑÕ¸¹‘±°ˆ¤(%¥˜•ÉÈ€èô½Ì¹]É¥Ñ•¥±”¡±¥•¹ÑA…Ñ °mu‰åÑ” ‰Ñ•ÍĞˆ¤°€Á¼ØÀÀ¤ì•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%¥˜•ÉÈ€èô½Ì¹]É¥Ñ•¥±”¡‘±±A…Ñ °mu‰åÑ” ‰Ñ•ÍĞˆ¤°€Á¼ØÀÀ¤ì•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%‘•Í­Ñ½À¹µÔ¹1½¬ ¤(%‘•Í­Ñ½À¹½¹™¥œ¹±¥•¹ÑA…Ñ €ô±¥•¹ÑA…Ñ (%‘•Í­Ñ½À¹½¹™¥œ¹]¥¹ÑÕ¹10€ô‘±±A…Ñ (%‘•Í­Ñ½À¹½¹™¥œ¹QÕ¹9…µ”€ô€‰Y¥ÉÑÕ…±18ˆ(%‘•Í­Ñ½À¹µÔ¹U¹±½¬ ¤(%…±±•€èô™…±Í”(%‘•Í­Ñ½À¹É•Á…¥ÉIÕ¹¹•È€ô™Õ¹Œ¡|½¹Ñ•áĞ¹½¹Ñ•áĞ°½Ñ±¥•¹Ğ°½Ñ10°½Ñ9…µ”ÍÑÉ¥¹œ¤€¡]¥¹ÑÕ¹I•Á…¥ÉI•ÍÕ±Ğ°•ÉÉ½È¤ì($%…±±•€ôÑÉÕ”($%¥˜½Ñ±¥•¹Ğ€„ô±¥•¹ÑA…Ñ ñğ½Ñ10€„ô‘±±A…Ñ ñğ½Ñ9…µ”€„ô€‰Y¥ÉÑÕ…±18ˆì($$%Ğ¹…Ñ…±˜ ‰Õ¹•áÁ•Ñ•É•Á…¥ÈÉÕ¹Ñ¥µ”±¥•¹Ğô•Ä‘±°ô•Ä¹…µ”ô•Äˆ°½Ñ±¥•¹Ğ°½Ñ10°½Ñ9…µ”¤($%ô($%É•ÑÕÉ¸]¥¹ÑÕ¹I•Á…¥ÉI•ÍÕ±Ñì($$%‘…ÁÑ•É9…µ”è€‰Y¥ÉÑÕ…±18ˆ°‘…ÁÑ•ÉU%è€‰ìÙÁİÀÌµ	´ÑÔÀµÕµÌåÑÉÍôˆ°($$%%¹Ñ•É™…•%¹‘•àè€Øä°É¥Ù•ÉY•ÉÍ¥½¸è€ˆÀ¸ÄĞˆ°I•µ½Ù•‘%AØĞè€Ä°MÑ…‰±•%‘•¹Ñ¥ÑäèÑÉÕ”°($%ô°¹¥°(%ô(%µÕà€èô¡ÑÑÀ¹9•İM•ÉÙ•5Õà ¤(%‘•Í­Ñ½À¹É•¥ÍÑ•ÉA$¡µÕà¤(%É•ÍÁ½¹Í”€èô±½…±)M=9I•ÅÕ•ÍĞ¡Ğ°µÕà°¡ÑÑÀ¹5•Ñ¡½‘A½ÍĞ°€ˆ½…Á¤½¹•Ñİ½É¬½É•Á…¥Èˆ°µ…ÁmÍÑÉ¥¹u…¹åíô¤(%¥˜É•ÍÁ½¹Í”¹½‘”€„ô¡ÑÑÀ¹MÑ…ÑÕÍ=,ñğ€……±±•ñğ€…ÍÑÉ¥¹Ì¹½¹Ñ…¥¹Ì¡É•ÍÁ½¹Í”¹	½‘ä¹MÑÉ¥¹œ ¤°€‰ÍÑ…‰±•}¥‘•¹Ñ¥ÑäˆéÑÉÕ•€¤ì($%Ğ¹…Ñ…±˜ ‰É•Á…¥ÈÍÑ…ÑÕÌô•…±±•ô•Ø‰½‘äô•Ìˆ°É•ÍÁ½¹Í”¹½‘”°…±±•°É•ÍÁ½¹Í”¹	½‘ä¹MÑÉ¥¹œ ¤¤(%ô(%|°¹•Ñİ½É¬€èô‘•Í­Ñ½À¹ÍÑ…Ñ•M¹…ÁÍ¡½Ğ ¤(%¥˜¹•Ñİ½É¬¹MÑ…ÑÕÌ€„ô€‰ÍÑ½ÁÁ•ˆñğ¹•Ñİ½É¬¹1…ÍÑÉÉ½È€„ô€ˆˆñğ€…ÍÑÉ¥¹Ì¹½¹Ñ…¥¹Ì¡ÍÑÉ¥¹Ì¹)½¥¸¡¹•Ñİ½É¬¹1½Ì°€‰q¸ˆ¤°€‰]¥¹ÑÕ¸ƒ’ş»–’7šš~—¦k¢şˆ¤ì($%Ğ¹…Ñ…±˜ ‰Õ¹•áÁ•Ñ•É•Á…¥É•¹•Ñİ½É¬ÍÑ…Ñ”è€”Øˆ°¹•Ñİ½É¬¤(%ô)ô()™Õ¹ŒQ•ÍÑ•Í­Ñ½ÁU%UÍ•Í1½‰‰å9…Ù¥…Ñ¥½¹¹‘Õ¥‘•‘M•ÑÕÀ¡Ğ€©Ñ•ÍÑ¥¹œ¹P¤ì(%¡Ñµ°°•ÉÈ€èôİ•‰ÍÍ•ÑÌ¹I•…‘¥±” ‰İ•ˆ½¥¹‘•à¹¡Ñµ°ˆ¤(%¥˜•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%™½È|°É•ÅÕ¥É•€èôÉ…¹”muÍÑÉ¥¹ì‰‘…Ñ„µÁ…”õp‰¡½µ•pˆˆ°€‰‘…Ñ„µÁ…”õp‰É½½µpˆˆ°€‰‘…Ñ„µÁ…”õp‰™É¥•¹‘Ípˆˆ°€‰‘…Ñ„µÁ…”õp‰¡…Ñpˆˆ°€‰‘…Ñ„µÁ…”õp‰™¥±•Ípˆˆ°€‰‘…Ñ„µÁ…”õp‰Í•ÑÑ¥¹Ípˆˆ°€‰‘…Ñ„µÍ•ÑÕÀµÍÑ•ÀõpˆÑpˆˆ°€‰¡½µ•)½¥¹½É´ˆ°€‰É½½µI•…‘å5•ÍÍ…”ˆ°€‰Í•ÑÑ¥¹ÍIÕ¹Ñ¥µ•Q•áĞˆ°€‰Í•ÑÑ¥¹ÍI•Á…¥É	ÕÑÑ½¸‰ôì($%¥˜€…‰åÑ•Ì¹½¹Ñ…¥¹Ì¡¡Ñµ°°mu‰åÑ”¡É•ÅÕ¥É•¤¤ì($$%Ğ¹…Ñ…±˜ ‰‘•Í­Ñ½ÀU$µ¥ÍÍ¥¹œ€•Äˆ°É•ÅÕ¥É•¤($%ô(%ô)ô()™Õ¹ŒQ•ÍÑ9•Ñİ½É­M¹…ÁÍ¡½Ñ%¹±Õ‘•ÍA••ÉY¥ÉÑÕ…±%A¹‘A…Ñ ¡Ğ€©Ñ•ÍÑ¥¹œ¹P¤ì(%‘•Í­Ñ½À°•ÉÈ€èô¹•İ•Í­Ñ½À¡Ğ¹Q•µÁ¥È ¤°±½œ¹9•Ü¡¥¼¹¥Í…É°€ˆˆ°€À¤¤(%¥˜•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%ÍÑ…ÑÕÍA…Ñ €èô™¥±•Á…Ñ ¹)½¥¸¡‘•Í­Ñ½À¹½¹™¥¥È°€‰¹•Ñİ½É¬µÍÑ…ÑÕÌ¹©Í½¸ˆ¤(%ÍÑ…ÑÕÌ€èôÁÉ½Ñ½½°¹±¥•¹ÑMÑ…ÑÕÍì($%I½½µ%è€‰É½½´µÕ¤ˆ°9½‘•%è€‰…±¥”µ¹½‘”ˆ°Y¥ÉÑÕ…±%@è€ˆÄÀ¸ÈÌÄ¸À¸Èˆ°9•Ñİ½É¬è€ˆÄÀ¸ÈÌÄ¸À¸À¼ÄØˆ°($%A••ÉÌè€€€€€€muÁÉ½Ñ½½°¹A••Éíí9½‘•%è€‰‰½ˆµ¹½‘”ˆ°9…µ”è€‰	½ˆˆ°Y¥ÉÑÕ…±%@è€ˆÄÀ¸ÈÌÄ¸À¸Ì‰ô°í9½‘•%è€‰…É½°µ¹½‘”ˆ°9…µ”è€‰…É½°ˆ°Y¥ÉÑÕ…±%@è€ˆÄÀ¸ÈÌÄ¸À¸Ğ‰õô°($%¥É•ÑA••ÉÌèmuÍÑÉ¥¹ì‰‰½ˆµ¹½‘”‰ô°A••ÉA…Ñ¡Ìèµ…ÁmÍÑÉ¥¹uÍÑÉ¥¹ì‰‰½ˆµ¹½‘”ˆèÁÉ½Ñ½½°¹A••ÉA…Ñ¡@É@°€‰…É½°µ¹½‘”ˆèÁÉ½Ñ½½°¹A••ÉA…Ñ¡UAI•±…åô°($%I•±…åÙ…¥±…‰±”èÑÉÕ”°UAI•±…åI•…‘äèÑÉÕ”°9•Ñİ½É­A½±¥äèÁÉ½Ñ½½°¹9•Ñİ½É­A½±¥åM½¥…°°($%5¥¹•É…™Ñ19I•…‘äèÑÉÕ”°UÁ‘…Ñ•‘ĞèÑ¥µ”¹9½Ü ¤°(%ô(%•¹½‘•°|€èô©Í½¸¹5…ÉÍ¡…°¡ÍÑ…ÑÕÌ¤(%¥˜•ÉÈ€èô½Ì¹]É¥Ñ•¥±”¡ÍÑ…ÑÕÍA…Ñ °•¹½‘•°€Á¼ØÀÀ¤ì•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%‘•Í­Ñ½À¹µÔ¹1½¬ ¤(%‘•Í­Ñ½À¹ÍÑ…ÑÕÍ¥±”€ôÍÑ…ÑÕÍA…Ñ (%‘•Í­Ñ½À¹¹•Ñİ½É¬€ô9•Ñİ½É­MÑ…Ñ•íMÑ…ÑÕÌè€‰½¹¹•Ñ•ˆ°I½½µ%è€‰É½½´µÕ¤ˆ°Y¥ÉÑÕ…±%@è€ˆÄÀ¸ÈÌÄ¸À¸Èˆ°1½ÌèmuÍÑÉ¥¹íõô(%‘•Í­Ñ½À¹µÔ¹U¹±½¬ ¤(%|°¹•Ñİ½É¬€èô‘•Í­Ñ½À¹ÍÑ…Ñ•M¹…ÁÍ¡½Ğ ¤(%¥˜€…¹•Ñİ½É¬¹I•±…åÙ…¥±…‰±”ñğ€…¹•Ñİ½É¬¹UAI•±…åI•…‘äñğ€…¹•Ñİ½É¬¹5¥¹•É…™Ñ19I•…‘äñğ¹•Ñİ½É¬¹9•Ñİ½É­A½±¥ä€„ôÁÉ½Ñ½½°¹9•Ñİ½É­A½±¥åM½¥…°ñğ±•¸¡¹•Ñİ½É¬¹A••ÉÌ¤€„ô€Èñğ¹•Ñİ½É¬¹A••ÉÍlÁt¹9½‘•%€„ô€‰‰½ˆµ¹½‘”ˆñğ¹•Ñİ½É¬¹A••ÉÍlÁt¹A…Ñ €„ôÁÉ½Ñ½½°¹A••ÉA…Ñ¡@É@ñğ¹•Ñİ½É¬¹A••ÉÍlÁt¹Y¥ÉÑÕ…±%@€„ô€ˆÄÀ¸ÈÌÄ¸À¸Ìˆñğ¹•Ñİ½É¬¹A••ÉÍlÅt¹A…Ñ €„ôÁÉ½Ñ½½°¹A••ÉA…Ñ¡UAI•±…äì($%Ğ¹…Ñ…±˜ ‰Õ¹•áÁ•Ñ•¹•Ñİ½É¬Á••ÈÍ¹…ÁÍ¡½Ğè€”Øˆ°¹•Ñİ½É¬¤(%ô)ô()™Õ¹ŒQ•ÍÑ±¥•¹Ñ1½QÉ…­¥¹UÍ•Í1¥Ù•¥É•ÑA••ÉM•Ğ¡Ğ€©Ñ•ÍÑ¥¹œ¹P¤ì(%‘•Í­Ñ½À°•ÉÈ€èô¹•İ•Í­Ñ½À¡Ğ¹Q•µÁ¥È ¤°±½œ¹9•Ü¡¥¼¹¥Í…É°€ˆˆ°€À¤¤(%¥˜•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%‘•Í­Ñ½À¹Í…¹±¥•¹Ğ¡ÍÑÉ¥¹Ì¹9•İI•…‘•È¡ÍÑÉ¥¹Ì¹)½¥¸¡muÍÑÉ¥¹ì($$‰]¥É•Õ…ÉÉ•…‘äè…‘…ÁÑ•ÈõY¥ÉÑÕ…±18…‘‘É•ÍÌôÄÀ¸ÈÌÄ¸À¸È¹•Ñİ½É¬ôÄÀ¸ÈÌÄ¸À¸À¼ÄØµÑÔôÄÄÀÀˆ°($$‰‘¥É•ĞÁ…Ñ •ÍÑ…‰±¥Í¡•èÁ••Èõ‰½ˆ…‘‘ÈôÄäÈ¸À¸È¸ÈèÄÀÀÀˆ°($$‰‘¥É•ĞÁ…Ñ •ÍÑ…‰±¥Í¡•èÁ••Èõ‰½ˆ…‘‘ÈôÄäÈ¸À¸È¸ÈèÄÀÀÀˆ°($$‰‘¥É•ĞÁ…Ñ •ÍÑ…‰±¥Í¡•èÁ••Èõ¡…É±¥”…‘‘ÈôÄäÈ¸À¸È¸ÌèÄÀÀÀˆ°($$‰‘¥É•ĞÁ…Ñ •áÁ¥É•èÁ••Èõ‰½ˆ™…±±‰…¬õÉ•±…äˆ°(%ô°€‰q¸ˆ¤¤¤((%|°¹•Ñİ½É¬€èô‘•Í­Ñ½À¹ÍÑ…Ñ•M¹…ÁÍ¡½Ğ ¤(%¥˜¹•Ñİ½É¬¹MÑ…ÑÕÌ€„ô€‰½¹¹•Ñ•ˆñğ¹•Ñİ½É¬¹Y¥ÉÑÕ…±%@€„ô€ˆÄÀ¸ÈÌÄ¸À¸Èˆñğ¹•Ñİ½É¬¹¥É•ÑA••ÉÌ€„ô€Äì($%Ğ¹…Ñ…±˜ ‰Õ¹•áÁ•Ñ•¹•Ñİ½É¬ÍÑ…Ñ”è€”Øˆ°¹•Ñİ½É¬¤(%ô)ô()™Õ¹ŒQ•ÍÑ±¥•¹Ñ1½I•Á½ÉÑÍ‘…ÁÑ•É…¥±ÕÉ”¡Ğ€©Ñ•ÍÑ¥¹œ¹P¤ì(%‘•Í­Ñ½À°•ÉÈ€èô¹•İ•Í­Ñ½À¡Ğ¹Q•µÁ¥È ¤°±½œ¹9•Ü¡¥¼¹¥Í…É°€ˆˆ°€À¤¤(%¥˜•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%‘•Í­Ñ½À¹Í…¹±¥•¹Ğ¡ÍÑÉ¥¹Ì¹9•İI•…‘•È ‰±¥•¹ĞèÍÑ…ÉĞÙ¥ÉÑÕ…°…‘…ÁÑ•Èè½Á•¸]¥¹ÑÕ¸è…•ÍÌ‘•¹¥•‘q¸ˆ¤¤(%|°¹•Ñİ½É¬€èô‘•Í­Ñ½À¹ÍÑ…Ñ•M¹…ÁÍ¡½Ğ ¤(%¥˜¹•Ñİ½É¬¹MÑ…ÑÕÌ€„ô€‰•ÉÉ½Èˆñğ€…ÍÑÉ¥¹Ì¹½¹Ñ…¥¹Ì¡¹•Ñİ½É¬¹1…ÍÑÉÉ½È°€‰]¥¹ÑÕ¸ˆ¤ì($%Ğ¹…Ñ…±˜ ‰Õ¹•áÁ•Ñ•¹•Ñİ½É¬™…¥±ÕÉ”ÍÑ…Ñ”è€”Øˆ°¹•Ñİ½É¬¤(%ô)ô()™Õ¹ŒQ•ÍÑ±¥•¹Ñ1½I•Á½ÉÑÍQÉ…¹ÍÁ½ÉÑ=¹±å]¥Ñ¡¥É•Ñ¹‘Á½¥¹Ğ¡Ğ€©Ñ•ÍÑ¥¹œ¹P¤ì(%‘•Í­Ñ½À°•ÉÈ€èô¹•İ•Í­Ñ½À¡Ğ¹Q•µÁ¥È ¤°±½œ¹9•Ü¡¥¼¹¥Í…É°€ˆˆ°€À¤¤(%¥˜•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%‘•Í­Ñ½À¹Í…¹±¥•¹Ğ¡ÍÑÉ¥¹Ì¹9•İI•…‘•È¡ÍÑÉ¥¹Ì¹)½¥¸¡muÍÑÉ¥¹ì($$‰±¥•¹ĞèÍÑ…ÉĞÙ¥ÉÑÕ…°…‘…ÁÑ•Èè½¹™¥ÕÉ”]¥¹ÑÕ¸è½‰©•Ğ…±É•…‘ä•á¥ÍÑÌˆ°($$‰‘¥É•ĞÁ…Ñ •ÍÑ…‰±¥Í¡•èÁ••Èõ‰½ˆ…‘‘ÈôÄÄÈ¸ĞÌ¸Ğä¸àÄèÄÈÌäÀˆ°(%ô°€‰q¸ˆ¤¤¤(%|°¹•Ñİ½É¬€èô‘•Í­Ñ½À¹ÍÑ…Ñ•M¹…ÁÍ¡½Ğ ¤(%¥˜¹•Ñİ½É¬¹MÑ…ÑÕÌ€„ô€‰ÑÉ…¹ÍÁ½ÉÑ}½¹±äˆñğ¹•Ñİ½É¬¹¥É•ÑA••ÉÌ€„ô€Äñğ¹•Ñİ½É¬¹¥É•Ñ¹‘Á½¥¹ÑÍl‰‰½ˆ‰t€„ô€ˆÄÄÈ¸ĞÌ¸Ğä¸àÄèÄÈÌäÀˆì($%Ğ¹…Ñ…±˜ ‰Õ¹•áÁ•Ñ•ÑÉ…¹ÍÁ½ÉĞµ½¹±äÍÑ…Ñ”è€”Øˆ°¹•Ñİ½É¬¤(%ô)ô()™Õ¹ŒQ•ÍÑ±¥•¹Ñ1½I•Á½ÉÑÍAÕ¹¡	•™½É•‘…ÁÑ•ÉI•ÍÕ±Ğ¡Ğ€©Ñ•ÍÑ¥¹œ¹P¤ì(%‘•Í­Ñ½À°•ÉÈ€èô¹•İ•Í­Ñ½À¡Ğ¹Q•µÁ¥È ¤°±½œ¹9•Ü¡¥¼¹¥Í…É°€ˆˆ°€À¤¤(%¥˜•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%‘•Í­Ñ½À¹µÔ¹1½¬ ¤(%‘•Í­Ñ½À¹¹•Ñİ½É¬¹MÑ…ÑÕÌ€ô€‰ÍÑ…ÉÑ¥¹œˆ(%‘•Í­Ñ½À¹¹•Ñİ½É¬¹I½½µ%€ô€‰É½½´ˆ(%‘•Í­Ñ½À¹µÔ¹U¹±½¬ ¤(%‘•Í­Ñ½À¹Í…¹±¥•¹Ğ¡ÍÑÉ¥¹Ì¹9•İI•…‘•È ‰‘¥É•ĞÁ…Ñ •ÍÑ…‰±¥Í¡•èÁ••Èõ‰½ˆ…‘‘ÈôÄäà¸ÔÄ¸ÄÀÀ¸ÈÈèĞÔØİq¸ˆ¤¤(%|°¹•Ñİ½É¬€èô‘•Í­Ñ½À¹ÍÑ…Ñ•M¹…ÁÍ¡½Ğ ¤(%¥˜¹•Ñİ½É¬¹MÑ…ÑÕÌ€„ô€‰ÑÉ…¹ÍÁ½ÉÑ}½¹±äˆñğ¹•Ñİ½É¬¹¥É•Ñ¹‘Á½¥¹ÑÍl‰‰½ˆ‰t€„ô€ˆÄäà¸ÔÄ¸ÄÀÀ¸ÈÈèĞÔØÜˆì($%Ğ¹…Ñ…±˜ ‰Õ¹•áÁ•Ñ•ÁÕ¹ µ½¹±äÍÑ…Ñ”è€”Øˆ°¹•Ñİ½É¬¤(%ô)ô()™Õ¹ŒQ•ÍÑI½½µQ¥­•Ñ¥±•…¹	•Ñ½µ¥…±±åI•Á±…•¡Ğ€©Ñ•ÍÑ¥¹œ¹P¤ì(%Á…Ñ €èô™¥±•Á…Ñ ¹)½¥¸¡Ğ¹Q•µÁ¥È ¤°€‰É½½´µÑ¥­•Ğ¹ÑáĞˆ¤(%¥˜•ÉÈ€èôİÉ¥Ñ•I½½µQ¥­•Ğ¡Á…Ñ °€‰™¥ÉÍĞµÑ¥­•Ğˆ¤ì•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%¥˜•ÉÈ€èôİÉ¥Ñ•I½½µQ¥­•Ğ¡Á…Ñ °€‰Í•½¹µÑ¥­•Ğˆ¤ì•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%‘…Ñ„°•ÉÈ€èô½Ì¹I•…‘¥±”¡Á…Ñ ¤(%¥˜•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%¥˜ÍÑÉ¥¹œ¡‘…Ñ„¤€„ô€‰Í•½¹µÑ¥­•Ğˆì($%Ğ¹…Ñ…±˜ ‰Ñ¥­•Ğ™¥±”ô•Äìİ…¹ĞÉ•Á±…•µ•¹Ğˆ°‘…Ñ„¤(%ô)ô()™Õ¹Œ±½…±)M=9I•ÅÕ•ÍĞ¡Ğ€©Ñ•ÍÑ¥¹œ¹P°¡…¹‘±•È¡ÑÑÀ¹!…¹‘±•È°µ•Ñ¡½°Á…Ñ ÍÑÉ¥¹œ°Ù…±Õ”…¹ä¤€©¡ÑÑÁÑ•ÍĞ¹I•ÍÁ½¹Í•I•½É‘•Èì(%Ğ¹!•±Á•È ¤(%‰½‘ä°•ÉÈ€èô©Í½¸¹5…ÉÍ¡…°¡Ù…±Õ”¤(%¥˜•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%É•ÅÕ•ÍĞ€èô¡ÑÑÁÑ•ÍĞ¹9•İI•ÅÕ•ÍĞ¡µ•Ñ¡½°Á…Ñ °‰åÑ•Ì¹9•İI•…‘•È¡‰½‘ä¤¤(%É•ÅÕ•ÍĞ¹!•…‘•È¹M•Ğ ‰½¹Ñ•¹ĞµQåÁ”ˆ°€‰…ÁÁ±¥…Ñ¥½¸½©Í½¸ˆ¤(%É•ÍÁ½¹Í”€èô¡ÑÑÁÑ•ÍĞ¹9•İI•½É‘•È ¤(%¡…¹‘±•È¹M•ÉÙ•!QQ@¡É•ÍÁ½¹Í”°É•ÅÕ•ÍĞ¤(%É•ÑÕÉ¸É•ÍÁ½¹Í”)ô()™Õ¹ŒÍ•ÑÕÁ•Í­Ñ½ÁUÍ•È¡Ğ€©Ñ•ÍÑ¥¹œ¹P°¡…¹‘±•È¡ÑÑÀ¹!…¹‘±•È°½½É‘¥¹…Ñ½ÉUI0°ÕÍ•É¹…µ”°‘¥ÍÁ±…å9…µ”ÍÑÉ¥¹œ¤Í½¥…°¹UÍ•ÉY¥•Üì(%Ğ¹!•±Á•È ¤(%É•ÍÁ½¹Í”€èô±½…±)M=9I•ÅÕ•ÍĞ¡Ğ°¡…¹‘±•È°¡ÑÑÀ¹5•Ñ¡½‘A½ÍĞ°€ˆ½…Á¤½Í•ÑÕÀˆ°µ…ÁmÍÑÉ¥¹uÍÑÉ¥¹ì($$‰½½É‘¥¹…Ñ½É}ÕÉ°ˆè½½É‘¥¹…Ñ½ÉUI0°€‰ÕÍ•É¹…µ”ˆèÕÍ•É¹…µ”°€‰‘¥ÍÁ±…å}¹…µ”ˆè‘¥ÍÁ±…å9…µ”°€‰ÑÕ¹}¹…µ”ˆè€‰Y¥ÉÑÕ…±18µQ•ÍĞˆ°(%ô¤(%¥˜É•ÍÁ½¹Í”¹½‘”€„ô¡ÑÑÀ¹MÑ…ÑÕÍ=,ì($%Ğ¹…Ñ…±˜ ‰Í•ÑÕÀ€•ÌÍÑ…ÑÕÌô•‰½‘äô•Ìˆ°ÕÍ•É¹…µ”°É•ÍÁ½¹Í”¹½‘”°É•ÍÁ½¹Í”¹	½‘ä¹MÑÉ¥¹œ ¤¤(%ô(%Ù…ÈÉ•ÍÕ±ĞÍÑÉÕĞì($%UÍ•ÈÍ½¥…°¹UÍ•ÉY¥•Ü©Í½¸è‰ÕÍ•È‰€(%ô(%¥˜•ÉÈ€èô©Í½¸¹9•İ•½‘•È¡É•ÍÁ½¹Í”¹	½‘ä¤¹•½‘” ™É•ÍÕ±Ğ¤ì•ÉÈ€„ô¹¥°ì($%Ğ¹…Ñ…°¡•ÉÈ¤(%ô(%É•ÑÕÉ¸É•ÍÕ±Ğ¹UÍ•È)ô(

@@ -13,6 +13,8 @@ Windows 内测版可直接从 GitHub Releases 下载：
 - [Virtual LAN v1.1.2](https://github.com/mikease/p2p/releases/tag/v1.1.2)
 - Release 同时提供 Windows amd64 安装包和免安装 ZIP。
 
+仓库当前源码为 1.2.0 开发线；在正式 Authenticode 签名和跨公网真机验收完成前，不会把本地生成的未签名测试包冒充新的 Release。
+
 首次使用时解压全部文件，双击 `virtual-lan.exe` 并同意管理员权限确认。安装版和免安装版都不需要单独配置网络服务。
 
 ## 已实现功能
@@ -22,7 +24,8 @@ Windows 内测版可直接从 GitHub Releases 下载：
 - Wails v2 + Vue 3 + TypeScript 原生 Windows 桌面界面。
 - Material 风格导航、深色/浅色主题、系统托盘和首次运行引导。
 - 桌面应用直接持有虚拟网卡权限，登录后自动加入全局设备网络；切换聊天房间不重启网络。
-- 自动配置 `shuan.space` 协调服务、多 STUN 回退，以及 UDP/WSS 双中继地址。
+- 自动配置 `shuan.space` 协调服务、多 STUN 回退，以及可扩展的多地区 UDP/QUIC/WSS 中继地址。
+- 设置页显示实时中继评分、ICE、路由器端口映射、游戏网络配置、防火墙修复和双重签名更新状态。
 
 ### 好友、房间与聊天
 
@@ -37,12 +40,12 @@ Windows 内测版可直接从 GitHub Releases 下载：
 ### 网络核心
 
 - Wintun 虚拟网卡与 `wireguard-go` 单播数据面。
-- 客户端共享一个 UDP Socket，完成 STUN 映射发现和同时 UDP 打洞。
-- 优先选择经过验证的 P2P 直连路径，失败后自动回退 UDP Relay；当 UDP 被阻断时，可通过 HTTPS 443 上的 WSS Relay 转发。
+- 客户端共享一个 UDP Socket，完成 STUN、标准 ICE、IPv4/IPv6 候选检查和同时 UDP 打洞，并可选申请 UPnP、NAT-PMP 或 PCP 映射。
+- 优先选择经过验证的 P2P 直连路径，失败后按 RTT、抖动、丢包和优先级评分自动选择 UDP、QUIC DATAGRAM 或 WSS Relay。
 - “链接”页按设备准确显示 `P2P 直连`、`UDP 中继`、`WSS 中继` 或 `离线`，不再把两种中继合并成模糊状态。
 - 本机网卡、地址或 NAT 映射变化后会自动刷新候选地址、清除旧路径并重新打洞，不需要重启 Wintun 或切换聊天房间。
 - 协调服务器按设备分配并持久化稳定的虚拟 IPv4 地址，默认地址池为 `10.231.0.0/16`；重启服务器后地址保持不变。
-- 支持子网广播和 IPv4 组播复制；Minecraft Java 版的 `224.0.2.60:4445` 局域网公告会自动进入虚拟网卡，让已授权好友在“多人游戏”中发现开放到局域网的世界。
+- 按游戏白名单复制发现流量，覆盖 Minecraft Java/Bedrock、Factorio、Source 与 Terraria 端口说明；未知广播、错误端口和畸形包不会扩散到远端。详细规则见[游戏网络配置](doc/GAME_PROFILES.md)。
 - 普通单播流量由 WireGuard 端到端保护；打洞、诊断和广播/组播使用全局网络绑定的 AES-256-GCM 通道。
 - 支持短期全局网络票据、账号版本撤销、设备公钥固定和 Relay 实时权限内省；房间票据仅保留给旧客户端兼容。
 - 全局网络默认采用 `social` 授权策略：同账号设备、好友设备和共同房间成员设备可互访；移除最后一条社交关系后，相关设备会在下一次心跳从彼此路由表中移除。
@@ -97,6 +100,8 @@ START-HERE.txt
 4. 右上角关闭按钮默认隐藏到托盘并保持网络；设置为“直接关闭”或从托盘退出时，应用会同步断开网络。
 
 安装包升级时会自动清理旧版本遗留的 `VirtualLANNetwork` 服务。详细说明见 [Windows 网络生命周期文档](doc/WINDOWS_SERVICE.md)。
+
+正式签名与更新清单发布流程见 [Windows 签名与自动更新](doc/RELEASE_SIGNING.md)；两台至多台真机测试见 [跨 NAT 自动化测试](doc/NAT_TESTING.md)。
 
 ### 从源码构建
 

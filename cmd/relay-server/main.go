@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
 	"crypto/subtle"
+	"crypto/tls"
+	"encoding/json"
 	"flag"
 	"log"
 	"net"
@@ -9,6 +12,7 @@ import (
 	"os"
 	"time"
 
+	quic "github.com/quic-go/quic-go"
 	"golang.org/x/net/websocket"
 	"virtual-lan/control/ticket"
 	"virtual-lan/internal/serverconfig"
@@ -35,6 +39,10 @@ func main() {
 	}
 	listen := flag.String("listen", ":3479", "UDP listen address")
 	httpListen := flag.String("http-listen", ":8081", "HTTP listen address for health checks and WebSocket relay")
+	quicListen := flag.String("quic-listen", "", "optional QUIC datagram relay listen address, for example :3480")
+	quicCert := flag.String("quic-cert", "", "TLS certificate PEM for the QUIC relay")
+	quicKey := flag.String("quic-key", "", "TLS private key PEM for the QUIC relay")
+	region := flag.String("region", "", "operator-defined relay region shown in health checks and logs")
 	token := flag.String("token", deploymentToken, "shared relay token")
 	ticketSecret := flag.String("ticket-secret", ticketSecretValue, "server-only room ticket signing secret (32+ characters)")
 	ticketTTL := flag.Duration("ticket-ttl", 10*time.Minute, "maximum accepted room ticket duration")
@@ -53,7 +61,7 @@ func main() {
 		logger.Fatal(err)
 	}
 	defer conn.Close()
-	logger.Printf("listening on %s room-ticket-enforcement=%t", conn.LocalAddr(), *ticketSecret != "")
+	logger.Printf("listening on %s region=%q room-ticket-enforcement=%t", conn.LocalAddr(), *region, *ticketSecret != "")
 
 	var authorize func(room, source, credential string) bool
 	if *ticketSecret != "" {
@@ -81,16 +89,24 @@ func main() {
 	}
 	registry := relay.NewAuthorizedRegistry(authorize, 30*time.Second)
 	webSocketHub := relay.NewAuthorizedWebSocketHub(authorize, 30*time.Second)
+	quicHub := relay.NewAuthorizedQUICHub(authorize, 30*time.Second)
 	if *bandwidthRate < 0 || *bandwidthBurst < 0 {
 		logger.Fatal("relay bandwidth values must not be negative")
 	}
 	registry.SetBandwidthLimit(*bandwidthRate, *bandwidthBurst)
 	webSocketHub.SetBandwidthLimit(*bandwidthRate, *bandwidthBurst)
+	quicHub.SetBandwidthLimit(*bandwidthRate, *bandwidthBurst)
 	logger.Printf("per-node bandwidth rate=%dB/s burst=%dB", *bandwidthRate, *bandwidthBurst)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(response http.ResponseWriter, _ *http.Request) {
 		response.Header().Set("Content-Type", "application/json")
-		_, _ = response.Write([]byte(`{"status":"ok"}`))
+		_ = json.NewEncoder(response).Encode(struct {
+			Status    string `json:"status"`
+			Region    string `json:"region,omitempty"`
+			UDP       bool   `json:"udp"`
+			QUIC      bool   `json:"quic"`
+			WebSocket bool   `json:"websocket"`
+		}{Status: "ok", Region: *region, UDP: true, QUIC: *quicListen != "", WebSocket: true})
 	})
 	mux.Handle("/v1/relay", websocket.Handler(webSocketHub.Serve))
 	httpServer := &http.Server{
@@ -105,6 +121,32 @@ func main() {
 			logger.Fatalf("WebSocket relay: %v", err)
 		}
 	}()
+	if *quicListen != "" {
+		if *quicCert == "" || *quicKey == "" {
+			logger.Fatal("QUIC relay requires both -quic-cert and -quic-key")
+		}
+		certificate, err := tls.LoadX509KeyPair(*quicCert, *quicKey)
+		if err != nil {
+			logger.Fatalf("load QUIC TLS certificate: %v", err)
+		}
+		listener, err := quic.ListenAddr(*quicListen, &tls.Config{
+			MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}, NextProtos: []string{relay.QUICALPN},
+		}, &quic.Config{EnableDatagrams: true, MaxIdleTimeout: 45 * time.Second, KeepAlivePeriod: 10 * time.Second})
+		if err != nil {
+			logger.Fatalf("listen QUIC relay: %v", err)
+		}
+		logger.Printf("QUIC datagram relay listening on %s", listener.Addr())
+		go func() {
+			for {
+				connection, err := listener.Accept(context.Background())
+				if err != nil {
+					logger.Printf("accept QUIC relay connection: %v", err)
+					return
+				}
+				go quicHub.ServeConn(connection.Context(), connection)
+			}
+		}()
+	}
 	go func() {
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()

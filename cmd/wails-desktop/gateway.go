@@ -108,6 +108,17 @@ func (g *Gateway) Stop() {
 }
 
 func (g *Gateway) Call(method, path, body string) (string, error) {
+	return g.callWithClient(g.client, method, path, body)
+}
+
+func (g *Gateway) CallWithTimeout(method, path, body string, timeout time.Duration) (string, error) {
+	if timeout <= 0 {
+		return "", errors.New("invalid local service timeout")
+	}
+	return g.callWithClient(&http.Client{Timeout: timeout}, method, path, body)
+}
+
+func (g *Gateway) callWithClient(client *http.Client, method, path, body string) (string, error) {
 	if !allowedMethod(method) || !strings.HasPrefix(path, "/api/") || strings.Contains(path, "..") {
 		return "", errors.New("invalid local service request")
 	}
@@ -124,7 +135,7 @@ func (g *Gateway) Call(method, path, body string) (string, error) {
 	if body != "" {
 		request.Header.Set("Content-Type", "application/json")
 	}
-	response, err := g.client.Do(request)
+	response, err := client.Do(request)
 	if err != nil {
 		return "", fmt.Errorf("call Go desktop service: %w", err)
 	}

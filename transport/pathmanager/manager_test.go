@@ -49,3 +49,61 @@ func TestClearForcesPathRediscovery(t *testing.T) {
 		t.Fatalf("clear removed=%v snapshot=%v", removed, m.Snapshot())
 	}
 }
+
+func TestMultiplePathsPreferIPv6AndKeepHysteresis(t *testing.T) {
+	m := New(time.Minute)
+	now := time.Now()
+	m.now = func() time.Time { return now }
+	v4 := &net.UDPAddr{IP: net.ParseIP("198.51.100.1"), Port: 1001}
+	v6 := &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 1001}
+	m.ObserveCandidate("peer", v4, "srflx", 20*time.Millisecond)
+	m.ObserveCandidate("peer", v6, "host", 25*time.Millisecond)
+	selected, ok := m.Direct("peer")
+	if !ok || selected.IP.To4() != nil {
+		t.Fatalf("expected IPv6 path, got %v", selected)
+	}
+	// A tiny v4 improvement must not flap the nominated route.
+	m.ObserveCandidate("peer", v4, "srflx", 10*time.Millisecond)
+	selected, _ = m.Direct("peer")
+	if selected.IP.To4() != nil {
+		t.Fatalf("small score change caused a route flap: %v", selected)
+	}
+}
+
+func TestProbeAckRequiresSameAddressAndMeasuresRTT(t *testing.T) {
+	m := New(time.Minute)
+	now := time.Now()
+	m.now = func() time.Time { return now }
+	addr := &net.UDPAddr{IP: net.ParseIP("203.0.113.1"), Port: 2000}
+	token := m.BeginProbe("peer", addr, "mapped")
+	if token == "" {
+		t.Fatal("empty probe token")
+	}
+	now = now.Add(30 * time.Millisecond)
+	wrong := &net.UDPAddr{IP: net.ParseIP("203.0.113.2"), Port: 2000}
+	if _, ok := m.Acknowledge("peer", wrong, token); ok {
+		t.Fatal("wrong address acknowledged the probe")
+	}
+	path, ok := m.Acknowledge("peer", addr, token)
+	if !ok || path.RTT != 30*time.Millisecond || path.ProbesAcked != 1 {
+		t.Fatalf("unexpected acknowledged path: %+v ok=%v", path, ok)
+	}
+}
+
+func TestPruneKeepsPeerWhileAlternatePathIsHealthy(t *testing.T) {
+	m := New(10 * time.Second)
+	now := time.Now()
+	m.now = func() time.Time { return now }
+	old := &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 1}
+	fresh := &net.UDPAddr{IP: net.ParseIP("192.0.2.2"), Port: 2}
+	m.Observe("peer", old, 0)
+	now = now.Add(8 * time.Second)
+	m.Observe("peer", fresh, 0)
+	now = now.Add(3 * time.Second)
+	if removed := m.Prune(); len(removed) != 0 {
+		t.Fatalf("peer removed with a healthy alternate path: %v", removed)
+	}
+	if got := len(m.AllSnapshot()["peer"]); got != 1 {
+		t.Fatalf("expected one retained path, got %d", got)
+	}
+}

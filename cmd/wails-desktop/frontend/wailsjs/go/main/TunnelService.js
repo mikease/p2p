@@ -9,3 +9,7 @@ export function Connect(arg1) {
 export function Disconnect() {
   return window['go']['main']['TunnelService']['Disconnect']();
 }
+
+export function Repair() {
+  return window['go']['main']['TunnelService']['Repair']();
+}

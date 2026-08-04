@@ -72,6 +72,7 @@ func (h *HTTP) heartbeat(w http.ResponseWriter, r *http.Request) {
 		len(req.Name) > protocol.MaxNameLength ||
 		strings.ContainsAny(req.Room, "\x00\r\n") || strings.ContainsAny(req.NodeID, "\x00\r\n") ||
 		strings.ContainsAny(req.Name, "\x00\r\n") || len(req.Candidates) > protocol.MaxCandidates || !validCandidates(req.Candidates) ||
+		!validICEOffers(req.NodeID, req.ICEOffers) ||
 		keyErr != nil || len(publicKey) != 32 {
 		http.Error(w, "invalid heartbeat", http.StatusBadRequest)
 		return
@@ -135,6 +136,27 @@ func (h *HTTP) heartbeat(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewEncoder(w).Encode(result); err != nil && h.Logger != nil {
 		h.Logger.Printf("encode response: %v", err)
 	}
+}
+
+func validICEOffers(localNodeID string, offers map[string]protocol.ICESession) bool {
+	if len(offers) > protocol.MaxCandidates {
+		return false
+	}
+	for target, offer := range offers {
+		if target == "" || target == localNodeID || len(target) > protocol.MaxNodeIDLength || strings.ContainsAny(target, "\x00\r\n") ||
+			offer.Generation == "" || len(offer.Generation) > protocol.MaxICECredentialLength ||
+			offer.Ufrag == "" || len(offer.Ufrag) > protocol.MaxICECredentialLength ||
+			offer.Password == "" || len(offer.Password) > protocol.MaxICECredentialLength ||
+			len(offer.Candidates) > protocol.MaxCandidates {
+			return false
+		}
+		for _, candidate := range offer.Candidates {
+			if candidate == "" || len(candidate) > protocol.MaxICECandidateLength || strings.ContainsAny(candidate, "\x00\r\n") {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (h *HTTP) authorizedGlobalPeers(localNodeID string, live []protocol.Peer, devices []social.NetworkDevice) []protocol.Peer {
@@ -307,7 +329,7 @@ func writeHTTPJSON(w http.ResponseWriter, status int, value any) {
 
 func validCandidates(values []protocol.Candidate) bool {
 	for _, candidate := range values {
-		if candidate.Type != "host" && candidate.Type != "srflx" {
+		if candidate.Type != "host" && candidate.Type != "srflx" && candidate.Type != "mapped" {
 			return false
 		}
 		if candidate.Addr == "" || len(candidate.Addr) > protocol.MaxCandidateAddrLength {
