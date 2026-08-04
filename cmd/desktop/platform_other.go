@@ -31,3 +31,15 @@ func chooseSourceFile() (string, error) {
 func chooseDestinationFile(string) (string, error) {
 	return "", errors.New("native file selection is only implemented on Windows")
 }
+
+func platformFirewall(context.Context, string, bool) (FirewallReport, error) {
+	return FirewallReport{Supported: false, Error: "firewall management is only implemented on Windows"}, nil
+}
+
+func verifyUpdateInstaller(context.Context, string) error {
+	return errors.New("update installation is only implemented on Windows")
+}
+
+func launchUpdateInstaller(string) error {
+	return errors.New("update installation is only implemented on Windows")
+}

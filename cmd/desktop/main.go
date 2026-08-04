@@ -36,6 +36,7 @@ import (
 	"virtual-lan/control/protocol"
 	"virtual-lan/control/social"
 	"virtual-lan/control/ticket"
+	"virtual-lan/internal/autoupdate"
 )
 
 //go:embed web/*
@@ -79,22 +80,28 @@ type PublicConfig struct {
 }
 
 type NetworkState struct {
-	Status            string             `json:"status"`
-	RoomID            string             `json:"room_id,omitempty"`
-	RoomName          string             `json:"room_name,omitempty"`
-	VirtualIP         string             `json:"virtual_ip,omitempty"`
-	DirectPeers       int                `json:"direct_peers"`
-	DirectEndpoints   map[string]string  `json:"direct_endpoints,omitempty"`
-	RelayAvailable    bool               `json:"relay_available"`
-	UDPRelayReady     bool               `json:"udp_relay_ready"`
-	WSSRelayReady     bool               `json:"wss_relay_ready"`
-	NetworkPolicy     string             `json:"network_policy,omitempty"`
-	MinecraftLANReady bool               `json:"minecraft_lan_ready"`
-	Peers             []NetworkPeerState `json:"peers"`
-	StartedAt         time.Time          `json:"started_at,omitempty"`
-	LastError         string             `json:"last_error,omitempty"`
-	AccessMode        string             `json:"access_mode,omitempty"`
-	Logs              []string           `json:"logs"`
+	Status            string                       `json:"status"`
+	RoomID            string                       `json:"room_id,omitempty"`
+	RoomName          string                       `json:"room_name,omitempty"`
+	VirtualIP         string                       `json:"virtual_ip,omitempty"`
+	DirectPeers       int                          `json:"direct_peers"`
+	DirectEndpoints   map[string]string            `json:"direct_endpoints,omitempty"`
+	RelayAvailable    bool                         `json:"relay_available"`
+	UDPRelayReady     bool                         `json:"udp_relay_ready"`
+	QUICRelayReady    bool                         `json:"quic_relay_ready"`
+	WSSRelayReady     bool                         `json:"wss_relay_ready"`
+	SelectedRelay     string                       `json:"selected_relay,omitempty"`
+	RelayPaths        []protocol.RelayPathStatus   `json:"relay_paths,omitempty"`
+	ICEPaths          []protocol.ICEPathStatus     `json:"ice_paths,omitempty"`
+	PortMapping       protocol.PortMappingStatus   `json:"port_mapping"`
+	NetworkPolicy     string                       `json:"network_policy,omitempty"`
+	MinecraftLANReady bool                         `json:"minecraft_lan_ready"`
+	GameProfiles      []protocol.GameProfileStatus `json:"game_profiles,omitempty"`
+	Peers             []NetworkPeerState           `json:"peers"`
+	StartedAt         time.Time                    `json:"started_at,omitempty"`
+	LastError         string                       `json:"last_error,omitempty"`
+	AccessMode        string                       `json:"access_mode,omitempty"`
+	Logs              []string                     `json:"logs"`
 }
 
 type NetworkPeerState struct {
@@ -105,27 +112,58 @@ type NetworkPeerState struct {
 	Online    bool   `json:"online"`
 }
 
+type WintunRepairResult struct {
+	AdapterName    string `json:"adapter_name"`
+	AdapterGUID    string `json:"adapter_guid"`
+	InterfaceIndex uint32 `json:"interface_index"`
+	DriverVersion  string `json:"driver_version"`
+	RemovedIPv4    int    `json:"removed_ipv4"`
+	StableIdentity bool   `json:"stable_identity"`
+	Restarted      bool   `json:"restarted"`
+}
+
+type FirewallReport struct {
+	Supported       bool   `json:"supported"`
+	FirewallEnabled bool   `json:"firewall_enabled"`
+	RulePresent     bool   `json:"rule_present"`
+	NeedsRepair     bool   `json:"needs_repair"`
+	Program         string `json:"program,omitempty"`
+	RuleName        string `json:"rule_name,omitempty"`
+	Error           string `json:"error,omitempty"`
+}
+
+type wintunRepairRunner func(context.Context, string, string, string) (WintunRepairResult, error)
+type firewallRunner func(context.Context, string, bool) (FirewallReport, error)
+
 type Desktop struct {
-	mu            sync.Mutex
-	launchMu      sync.Mutex
-	configPath    string
-	configDir     string
-	config        Config
-	network       NetworkState
-	command       *exec.Cmd
-	stopFile      string
-	ticketFile    string
-	statusFile    string
-	directPeers   map[string]struct{}
-	chatHistory   *chatcrypto.HistoryStore
-	fileMu        sync.Mutex
-	fileServer    *filetransfer.Server
-	filePicks     map[string]pickedFile
-	fileJobs      map[string]*fileJob
-	fileAccepting map[string]struct{}
-	fileJobStore  *filetransfer.JobStore
-	logger        *log.Logger
-	http          *http.Client
+	mu                sync.Mutex
+	launchMu          sync.Mutex
+	configPath        string
+	configDir         string
+	config            Config
+	network           NetworkState
+	command           *exec.Cmd
+	stopFile          string
+	ticketFile        string
+	statusFile        string
+	directPeers       map[string]struct{}
+	chatHistory       *chatcrypto.HistoryStore
+	fileMu            sync.Mutex
+	fileServer        *filetransfer.Server
+	filePicks         map[string]pickedFile
+	fileJobs          map[string]*fileJob
+	fileAccepting     map[string]struct{}
+	fileJobStore      *filetransfer.JobStore
+	logger            *log.Logger
+	http              *http.Client
+	repairRunner      wintunRepairRunner
+	firewallRunner    firewallRunner
+	firewall          FirewallReport
+	firewallCheckedAt time.Time
+	updater           *autoupdate.Client
+	updateMu          sync.Mutex
+	updateStatus      autoupdate.Status
+	updateManifest    autoupdate.Manifest
 }
 
 type bootstrapResponse struct {
@@ -134,6 +172,8 @@ type bootstrapResponse struct {
 	Snapshot      *social.Snapshot    `json:"snapshot,omitempty"`
 	Devices       []social.DeviceView `json:"devices,omitempty"`
 	Network       NetworkState        `json:"network"`
+	Firewall      FirewallReport      `json:"firewall"`
+	Update        autoupdate.Status   `json:"update"`
 	Error         string              `json:"error,omitempty"`
 }
 
@@ -203,6 +243,7 @@ func main() {
 		stopWhenParentExits(ctx, *parentPID, cancel)
 	}
 	go desktop.autoStartNetwork(ctx)
+	go desktop.autoUpdateLoop(ctx)
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -221,12 +262,14 @@ func newDesktop(configDir string, logger *log.Logger) (*Desktop, error) {
 	d := &Desktop{
 		configDir: configDir, configPath: filepath.Join(configDir, "desktop.json"),
 		logger: logger, http: &http.Client{Timeout: 8 * time.Second},
-		network:       NetworkState{Status: "stopped", Logs: []string{}},
-		directPeers:   make(map[string]struct{}),
-		fileServer:    filetransfer.NewServer(),
-		filePicks:     make(map[string]pickedFile),
-		fileJobs:      make(map[string]*fileJob),
-		fileAccepting: make(map[string]struct{}),
+		network:        NetworkState{Status: "stopped", Logs: []string{}},
+		directPeers:    make(map[string]struct{}),
+		fileServer:     filetransfer.NewServer(),
+		filePicks:      make(map[string]pickedFile),
+		fileJobs:       make(map[string]*fileJob),
+		fileAccepting:  make(map[string]struct{}),
+		repairRunner:   runWintunRepairCommand,
+		firewallRunner: platformFirewall,
 	}
 	data, err := os.ReadFile(d.configPath)
 	hadConfig := err == nil
@@ -255,6 +298,7 @@ func newDesktop(configDir string, logger *log.Logger) (*Desktop, error) {
 		return nil, fmt.Errorf("open encrypted file jobs: %w", err)
 	}
 	d.restoreFileJobs(d.fileJobStore.Records())
+	d.initializeUpdater()
 	return d, nil
 }
 
@@ -291,6 +335,12 @@ func (d *Desktop) registerAPI(mux *http.ServeMux) {
 	mux.Handle("GET /api/events", websocket.Handler(d.events))
 	mux.HandleFunc("POST /api/network/connect", d.connectNetwork)
 	mux.HandleFunc("POST /api/network/disconnect", d.disconnectNetwork)
+	mux.HandleFunc("POST /api/network/repair", d.repairNetwork)
+	mux.HandleFunc("GET /api/firewall", d.firewallStatusHandler)
+	mux.HandleFunc("POST /api/firewall/repair", d.firewallRepairHandler)
+	mux.HandleFunc("GET /api/update", d.updateStatusHandler)
+	mux.HandleFunc("POST /api/update/check", d.updateCheckHandler)
+	mux.HandleFunc("POST /api/update/install", d.updateInstallHandler)
 	mux.HandleFunc("POST /api/network/release-ui", d.releaseNetworkForUI)
 }
 
@@ -316,7 +366,7 @@ func (d *Desktop) localOnly(next http.Handler) http.Handler {
 
 func (d *Desktop) bootstrap(w http.ResponseWriter, r *http.Request) {
 	config, network := d.stateSnapshot()
-	response := bootstrapResponse{SetupRequired: config.SessionToken == "", Config: publicConfig(config), Network: network}
+	response := bootstrapResponse{SetupRequired: config.SessionToken == "", Config: publicConfig(config), Network: network, Firewall: d.firewallSnapshot(r.Context(), false), Update: d.updateSnapshot()}
 	if !response.SetupRequired {
 		var snapshot social.Snapshot
 		if err := d.socialJSON(r.Context(), http.MethodGet, "/v1/social/snapshot", nil, &snapshot); err != nil {
@@ -1185,6 +1235,15 @@ func (d *Desktop) disconnectNetwork(w http.ResponseWriter, r *http.Request) {
 	writeLocalJSON(w, http.StatusOK, map[string]bool{"stopped": true})
 }
 
+func (d *Desktop) repairNetwork(w http.ResponseWriter, r *http.Request) {
+	result, err := d.repairWintun(r.Context())
+	if err != nil {
+		writeLocalError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeLocalJSON(w, http.StatusOK, result)
+}
+
 func (d *Desktop) releaseNetworkForUI(w http.ResponseWriter, _ *http.Request) {
 	d.stopNetwork()
 	writeLocalJSON(w, http.StatusOK, map[string]bool{"retained_by_service": false})
@@ -1193,6 +1252,10 @@ func (d *Desktop) releaseNetworkForUI(w http.ResponseWriter, _ *http.Request) {
 func (d *Desktop) startNetwork(ctx context.Context) error {
 	d.launchMu.Lock()
 	defer d.launchMu.Unlock()
+	return d.startNetworkLocked(ctx)
+}
+
+func (d *Desktop) startNetworkLocked(ctx context.Context) error {
 	d.mu.Lock()
 	if d.command != nil {
 		d.mu.Unlock()
@@ -1278,6 +1341,88 @@ func (d *Desktop) startNetwork(ctx context.Context) error {
 		go d.refreshNetworkTicket(command, identity.NodeID(), identity.PublicKey(), signedTicket.ExpiresAt)
 	}
 	return nil
+}
+
+func (d *Desktop) repairWintun(parent context.Context) (WintunRepairResult, error) {
+	ctx, cancel := context.WithTimeout(parent, 28*time.Second)
+	defer cancel()
+	d.launchMu.Lock()
+	defer d.launchMu.Unlock()
+
+	if err := d.stopNetworkAndWait(ctx); err != nil {
+		return WintunRepairResult{}, err
+	}
+	d.mu.Lock()
+	d.network.Status = "repairing"
+	d.network.LastError = ""
+	d.network.Logs = append(d.network.Logs, "正在修复 VirtualLAN 虚拟网卡…", "正在检查固定网卡身份、Wintun 驱动和数据环")
+	clientPath, wintunDLL, runtimeErr := d.resolveRuntimeLocked()
+	adapterName := strings.TrimSpace(d.config.TunName)
+	shouldRestart := d.config.SessionToken != ""
+	runner := d.repairRunner
+	d.mu.Unlock()
+	if runtimeErr != nil {
+		d.recordWintunRepairFailure(runtimeErr)
+		return WintunRepairResult{}, runtimeErr
+	}
+	if runner == nil {
+		err := errors.New("Wintun 修复程序未初始化")
+		d.recordWintunRepairFailure(err)
+		return WintunRepairResult{}, err
+	}
+	result, err := runner(ctx, clientPath, wintunDLL, adapterName)
+	if err != nil {
+		d.recordWintunRepairFailure(err)
+		return result, err
+	}
+	d.mu.Lock()
+	d.network.Logs = append(d.network.Logs,
+		fmt.Sprintf("Wintun 修复检查通过: adapter=%s interface=%d driver=%s removed_ipv4=%d", result.AdapterName, result.InterfaceIndex, result.DriverVersion, result.RemovedIPv4),
+	)
+	if !result.StableIdentity {
+		d.network.Logs = append(d.network.Logs, "检测到旧版随机网卡身份；当前网卡可用，新建网卡时将自动切换到固定 GUID")
+	}
+	d.network.Status = "stopped"
+	d.mu.Unlock()
+	if shouldRestart {
+		if err := d.startNetworkLocked(ctx); err != nil {
+			d.recordWintunRepairFailure(fmt.Errorf("修复成功但恢复网络失败: %w", err))
+			return result, fmt.Errorf("修复成功但恢复网络失败: %w", err)
+		}
+		result.Restarted = true
+	}
+	return result, nil
+}
+
+func (d *Desktop) recordWintunRepairFailure(err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.network.Status = "error"
+	d.network.LastError = err.Error()
+	d.network.Logs = append(d.network.Logs, "VirtualLAN 虚拟网卡修复失败: "+err.Error())
+}
+
+func runWintunRepairCommand(ctx context.Context, clientPath, wintunDLL, adapterName string) (WintunRepairResult, error) {
+	command := exec.CommandContext(ctx, clientPath,
+		"-repair-wintun", "-wintun-dll", wintunDLL, "-tun-name", adapterName,
+	)
+	configureChildProcess(command)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		message := strings.TrimSpace(string(output))
+		if message == "" {
+			message = err.Error()
+		}
+		return WintunRepairResult{}, fmt.Errorf("Wintun 修复检查失败: %s", message)
+	}
+	var result WintunRepairResult
+	if err := json.Unmarshal(bytes.TrimSpace(output), &result); err != nil {
+		return WintunRepairResult{}, fmt.Errorf("解析 Wintun 修复结果失败: %w", err)
+	}
+	if result.AdapterName == "" || result.InterfaceIndex == 0 || result.DriverVersion == "" {
+		return result, errors.New("Wintun 修复程序返回了不完整的网卡信息")
+	}
+	return result, nil
 }
 
 func (d *Desktop) scanClient(reader io.Reader) {
@@ -1414,13 +1559,12 @@ func (d *Desktop) resolveRuntimeLocked() (string, string, error) {
 		return "", "", err
 	}
 	executableDir := filepath.Dir(executable)
-	clientCandidates := []string{d.config.ClientPath, filepath.Join(executableDir, "client.exe"), filepath.Join(executableDir, "client")}
+	clientPath := d.resolveClientPathLocked(executableDir)
 	dllCandidates := []string{
 		d.config.WintunDLL, filepath.Join(executableDir, "wintun.dll"),
 		filepath.Clean(filepath.Join(executableDir, "..", "third_party", "wintun", "wintun.dll")),
 		filepath.Clean(filepath.Join(executableDir, "..", "third_party", "wintun", "bin", "amd64", "wintun.dll")),
 	}
-	clientPath := firstFile(clientCandidates)
 	wintunDLL := firstFile(dllCandidates)
 	if clientPath == "" {
 		return "", "", errors.New("找不到 client.exe，请重新构建或在设置中指定")
@@ -1429,6 +1573,15 @@ func (d *Desktop) resolveRuntimeLocked() (string, string, error) {
 		return "", "", errors.New("找不到有效的 wintun.dll")
 	}
 	return clientPath, wintunDLL, nil
+}
+
+func (d *Desktop) resolveClientPathLocked(executableDir string) string {
+	if executableDir == "" {
+		if executable, err := os.Executable(); err == nil {
+			executableDir = filepath.Dir(executable)
+		}
+	}
+	return firstFile([]string{d.config.ClientPath, filepath.Join(executableDir, "client.exe"), filepath.Join(executableDir, "client")})
 }
 
 func firstFile(candidates []string) string {
@@ -1679,6 +1832,8 @@ func (d *Desktop) stateSnapshot() (Config, NetworkState) {
 	network := d.network
 	network.Logs = append([]string(nil), d.network.Logs...)
 	network.DirectEndpoints = copyStringMap(d.network.DirectEndpoints)
+	network.RelayPaths = append([]protocol.RelayPathStatus(nil), d.network.RelayPaths...)
+	network.ICEPaths = append([]protocol.ICEPathStatus(nil), d.network.ICEPaths...)
 	statusPath := d.statusFile
 	d.mu.Unlock()
 	network.Peers = []NetworkPeerState{}
@@ -1687,15 +1842,22 @@ func (d *Desktop) stateSnapshot() (Config, NetworkState) {
 			var status protocol.ClientStatus
 			if json.Unmarshal(encoded, &status) == nil && status.RoomID == network.RoomID && time.Since(status.UpdatedAt) <= 8*time.Second {
 				network.DirectEndpoints = copyStringMap(status.DirectEndpoints)
+				network.DirectPeers = len(status.DirectPeers)
 				direct := make(map[string]struct{}, len(status.DirectPeers))
 				for _, nodeID := range status.DirectPeers {
 					direct[nodeID] = struct{}{}
 				}
 				network.RelayAvailable = status.RelayAvailable
 				network.UDPRelayReady = status.UDPRelayReady
+				network.QUICRelayReady = status.QUICRelayReady
 				network.WSSRelayReady = status.WSSRelayReady
+				network.SelectedRelay = status.SelectedRelay
+				network.RelayPaths = append([]protocol.RelayPathStatus(nil), status.RelayPaths...)
+				network.ICEPaths = append([]protocol.ICEPathStatus(nil), status.ICEPaths...)
+				network.PortMapping = status.PortMapping
 				network.NetworkPolicy = status.NetworkPolicy
 				network.MinecraftLANReady = status.MinecraftLANReady
+				network.GameProfiles = append([]protocol.GameProfileStatus(nil), status.GameProfiles...)
 				for _, peer := range status.Peers {
 					path := status.PeerPaths[peer.NodeID]
 					if path == "" {
@@ -1704,6 +1866,8 @@ func (d *Desktop) stateSnapshot() (Config, NetworkState) {
 							path = protocol.PeerPathP2P
 						} else if status.UDPRelayReady {
 							path = protocol.PeerPathUDPRelay
+						} else if status.QUICRelayReady {
+							path = protocol.PeerPathQUICRelay
 						} else if status.WSSRelayReady {
 							path = protocol.PeerPathWSSRelay
 						} else if status.RelayAvailable {

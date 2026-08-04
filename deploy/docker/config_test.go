@@ -72,6 +72,23 @@ func TestDockerfileBuildsOnlyServerPrograms(t *testing.T) {
 	}
 }
 
+func TestOptionalQUICOverlayRequiresCertificateAndPublishesUDP(t *testing.T) {
+	data, err := os.ReadFile("compose.quic.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := string(data)
+	for _, required := range []string{
+		"-quic-listen=:3480", "-quic-cert=/run/certs/quic.crt", "-quic-key=/run/certs/quic.key",
+		"VIRTUAL_LAN_RELAY_QUIC_PORT:-3480", "VIRTUAL_LAN_QUIC_CERT_PATH", "VIRTUAL_LAN_QUIC_KEY_PATH",
+		"-region=${VIRTUAL_LAN_RELAY_REGION:-default}",
+	} {
+		if !strings.Contains(config, required) {
+			t.Errorf("compose.quic.yml must contain %q", required)
+		}
+	}
+}
+
 func TestSecretInitializerSupportsNonRootContainers(t *testing.T) {
 	data, err := os.ReadFile("init-secrets.sh")
 	if err != nil {

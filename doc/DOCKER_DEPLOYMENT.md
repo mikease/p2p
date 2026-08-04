@@ -6,7 +6,7 @@
 |---|---:|---|
 | Caddy + Coordinator | TCP 80、TCP/UDP 443 | HTTPS、账号、好友、房间、候选交换与票据签发 |
 | STUN | UDP 3478 | 获取客户端公网 UDP 映射 |
-| Relay | UDP 3479、经反代的 WSS 443 | P2P 无法建立时转发端到端加密数据包；UDP 不通时自动走 WSS |
+| Relay | UDP 3479、可选 QUIC UDP 3480、经反代的 WSS 443 | P2P 无法建立时转发端到端加密数据包，并按实时质量自动选择回退线路 |
 
 Relay 与 Coordinator 的票据内省只通过 Docker 内部网络通信。公网 Caddy 会拒绝 `/v1/tickets/introspect` 和 `/v1/admin/*`，不会把内部令牌或管理入口暴露给客户端。
 
@@ -17,7 +17,7 @@ Relay 与 Coordinator 的票据内省只通过 Docker 内部网络通信。公�
 - 一个具有公网 IPv4 的 Linux 服务器；建议至少 1 核 CPU、1 GiB 内存。
 - 已安装 Docker Engine 与 Docker Compose v2 插件。
 - 一个域名，例如 `lan.example.com`，其 A 记录指向服务器公网 IPv4；使用 IPv6 时再配置 AAAA。
-- 云厂商安全组和系统防火墙允许 TCP 80、TCP 443、UDP 3478、UDP 3479。WSS Relay 复用 TCP 443，不需要增加公网端口；UDP 443 只用于 Caddy HTTP/3，可选但建议开放。
+- 云厂商安全组和系统防火墙允许 TCP 80、TCP 443、UDP 3478、UDP 3479。启用 QUIC Relay 时还要允许 UDP 3480。WSS Relay 复用 TCP 443，不需要增加公网 TCP 端口；UDP 443 只用于 Caddy HTTP/3，可选但建议开放。
 
 中继流量取决于玩家的游戏、文件和语音流量。P2P 直连成功时不会经过服务器；只有失败回退中继时才消耗服务器带宽。
 
@@ -68,6 +68,14 @@ cat secrets/deployment_token
 docker compose up -d --build
 docker compose ps
 ```
+
+需要 QUIC DATAGRAM 中继时，准备一份与中继域名匹配、链完整且未过期的受信任 TLS 证书和私钥，设置 `.env` 中的 `VIRTUAL_LAN_QUIC_CERT_PATH`、`VIRTUAL_LAN_QUIC_KEY_PATH`、`VIRTUAL_LAN_RELAY_REGION`，再用可选覆盖文件启动：
+
+```bash
+docker compose -f compose.yml -f compose.quic.yml up -d --build
+```
+
+私钥只读挂载到 Relay 容器，不进入镜像和仓库。不能使用自签名证书：正式客户端会校验证书主机名和系统信任链。QUIC 使用 RFC 9221 DATAGRAM，保留应用现有端到端加密内层，丢包时不在传输层重传。
 
 首次启动时 Caddy 会自动申请 HTTPS 证书。DNS 尚未生效、80/443 被占用或防火墙未开放时，证书申请会失败。查看日志：
 
@@ -134,7 +142,25 @@ Cloudflare 橙云可以代理这条 WSS 443 连接；`node.shuan.space` 的 STUN
 
 - 协调服务器：`https://lan.example.com`
 - STUN：`lan.example.com:3478`
-- 中继：`lan.example.com:3479,wss://lan.example.com/v1/relay`
+- 中继：`udp://lan.example.com:3479?id=local-udp&region=local,quic://lan.example.com:3480?id=local-quic&region=local,wss://lan.example.com/v1/relay?id=local-wss&region=local`
+
+客户端仍兼容旧式 `host:3479,wss://host/v1/relay`。每个端点可带 `id`、`region`、`priority` 参数；客户端每 5 秒探测，综合 RTT、抖动、探测丢包、传输方式和人工优先级评分，并保留切换余量防止线路抖动。
+
+### 多地区 Relay
+
+每个地区独立部署 Relay，并让它使用同一套票据校验信任关系。地区节点不应复制 Coordinator 的账号数据库；生产环境应让地区 Relay 通过受保护链路访问主 Coordinator 的 `/v1/tickets/introspect`，并使用相同的内部令牌。内省端点不得暴露给普通公网客户端。
+
+例如三个地区可以下发为一条逗号分隔配置（域名仅为格式示例）：
+
+```text
+udp://east.relay.example.com:3479?id=east-udp&region=cn-east,
+quic://east.relay.example.com:3480?id=east-quic&region=cn-east,
+wss://east.relay.example.com/v1/relay?id=east-wss&region=cn-east,
+quic://south.relay.example.com:3480?id=south-quic&region=cn-south,
+wss://overseas.relay.example.com/v1/relay?id=overseas-wss&region=ap-southeast
+```
+
+先逐个地区验证 `/healthz`、UDP 注册确认、QUIC 证书和 WSS Upgrade，再写入正式客户端配置。没有真实部署和监控的占位地址不要放入默认值。
 
 正式客户端会自动使用打包时设置的协调器、STUN、中继和虚拟网卡参数，首次引导只显示欢迎、账号、环境检测和进入大厅。自建发行版应在构建前替换客户端默认地址，不应要求普通用户手工填写网络参数或任何服务器密钥。
 

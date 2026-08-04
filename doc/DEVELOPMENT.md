@@ -1,6 +1,6 @@
 # Virtual LAN 开发文档
 
-最后更新：2026-07-27
+最后更新：2026-08-04
 
 ## 文档维护规则
 
@@ -605,3 +605,79 @@ Wails 窗口通过强类型 Go Binding 调用 loopback-only 本地服务，并�
 - 完整发布目录为 `bin/release-1.1.2/virtual-lan-wails-windows-amd64`，只包含 `virtual-lan.exe`、`desktop-service.exe`、`client.exe`、`wintun.dll` 与 `START-HERE.txt`。安装包 `bin/installer-1.1.2/Virtual-LAN-1.1.2-windows-amd64-setup.exe` 大小 `13,004,549` 字节，SHA-256 为 `6C0D2DB36C5C6198754E98F738A827F1B99905A9C2EA6946FBF905C49E036614`；免安装包 `bin/installer-1.1.2/Virtual-LAN-1.1.2-windows-amd64-portable.zip` 大小 `11,471,227` 字节，SHA-256 为 `8616F9DB6B84998B173FCA8E5EA46EB00D7ABBA0C23E8B5FF62B0DB8715D5D65`。ZIP 五文件清单正确，两个命令行侧车帮助启动正常，官方 amd64 Wintun 的 Authenticode 签名有效。
 - `bin` 已清理为 `release-1.1.2`、`installer-1.1.2` 和 `tools`；1.1.1 的旧发布目录与安装包已移出项目并暂存到系统临时目录，不再与本次测试版本混放。
 - 本版本针对 Minecraft Java 版；基岩版使用不同的局域网发现协议，尚未接入。自动化可以证明组播包进入加密虚拟网络并完整到达远端 TUN，但不能代替两台真实 Windows 主机上的 Minecraft 房间列表测试。Windows 防火墙仍可能阻止 Java/Minecraft 接收 VirtualLAN 网络的数据，主程序和安装器也尚未代码签名。
+
+### 2026-08-04：Wintun 复杂 Windows 环境稳定性优化
+
+- 参考本机网易 UU Lanplay 6.13.2.666 的可观察行为和 Wintun 0.14.1 官方接口，保留稳定的 `VirtualLAN` 网卡名称并优先打开已有适配器；新建适配器使用 VirtualLAN 自有的固定 GUID，使 Windows NLA 身份可重复，打开或创建失败时短暂重试，避免随机名称不断遗留隐藏网卡。没有复制 UU 的闭源代码、名称、虚拟网段或专有协议，本轮也没有修改候选交换、NAT 打洞、加密、P2P/Relay 路径选择、WireGuard 或 Minecraft 组播逻辑。
+- 创建成功后读取 Wintun 返回的接口 LUID，并通过 Windows IP Helper 等待同一个接口真实注册完成，替代固定休眠一秒和仅凭名称猜测网卡。后续配置全程绑定该 LUID/接口索引，降低重名、残留网卡、多 VPN 和多虚拟网卡环境下配错接口的风险。
+- IPv4 与 MTU 配置优先使用原生 IP Helper API：清理该 Wintun 上的过期 IPv4、写入目标地址、设置 MTU、关闭自动跃点并固定接口跃点为 5，同时明确禁止默认路由，再等待重复地址检测进入可用状态；若系统网络栈拒绝原生路径，仍使用按数字接口索引定位的 `netsh` 重试作为兼容回退。不会修改默认网关，也不会自动删除驱动或重置系统网络；UU 启用的跨接口转发没有照搬，避免扩大本机网络转发边界。
+- Wintun 会话启动前校验实际加载的驱动版本，并把版本和接口索引写入联机日志；继续使用官方示例的 4 MiB 环形缓冲。发送环在瞬时满载时按 Wintun 官方建议丢弃单包，不再把短暂拥塞升级为 WireGuard 写入故障。
+- 补充固定 GUID、接口策略、驱动版本格式、Windows MIB 行的 LUID、接口索引、IPv4、前缀和非法参数回归测试；非 Windows 桩实现同步保持接口一致。Vue TypeScript/Vite 生产构建、根模块 `go test ./...`、`go vet ./...`、`go build ./cmd/...`、Wails 模块 `go test ./...`、`go vet ./...`，以及 Linux amd64/CGO 关闭的全部命令交叉构建均通过。
+- 使用与项目依赖一致的 Wails CLI 2.13.0 生成免安装 Windows amd64 程序，目录为 `bin/release-wintun-optimized/virtual-lan-wails-windows-amd64`，包含 `virtual-lan.exe`、`desktop-service.exe`、`client.exe`、`wintun.dll` 和 `START-HERE.txt`。两个侧车帮助命令正常退出，Wintun 为 amd64 且 WireGuard LLC 数字签名有效。便携 ZIP 为 `bin/Virtual-LAN-Wintun-Optimized-portable.zip`，大小 `11,031,007` 字节，SHA-256 为 `BC6E44E39898456D8980C121B3BEEA196104A5512C89D3E4E6DD9D5959B525A6`。
+- 在目标 Windows 复杂网卡环境中以管理员权限运行免安装程序完成真实冒烟：Wails、桌面侧车和新版网络核心均保持运行，账号自动连接 `mesh-global` 并取得 `10.231.0.2/16`；日志依次出现 WSS Relay 确认、虚拟网络分配、`Wintun ready`、Minecraft 路由和 `WireGuard ready`，没有网络错误。系统中的 `VirtualLAN` 接口为 Up/Connected，GUID 精确匹配 `{6F0D7D03-CDBF-4F50-B5DF-DFC39E4D2FA3}`，接口索引 69，Wintun 驱动 0.14，地址状态 Preferred，MTU 803，接口跃点 5，路由表没有默认路由；本机虚拟 IP 连续 Ping 两次均在 1 ms 内且零丢包。
+- 剩余风险：本次测试时两个授权对端均离线，因此尚不能代替两台在线 Windows 主机验证远端虚拟 IP Ping、跨 NAT P2P 直连、P2P/Relay 实际切换和游戏流量。驱动损坏或系统网络组件异常时仍应显式报错并由用户修复，不进行高风险的自动卸载或网络重置。下一步是让另一个授权设备上线，验证 `direct path established`、远端虚拟 IP Ping 和 Minecraft 房间发现；之后再检查重启、异常退出后是否复用同一固定 GUID 网卡。
+
+### 2026-08-04：用户主动修复 VirtualLAN 虚拟网卡
+
+- 设置与诊断的“网络配置”页新增“修复虚拟网卡”。用户确认后，桌面服务串行停止当前网络核心，调用 `client.exe -repair-wintun` 专用模式，打开或新建本程序拥有的稳定名称适配器，验证固定身份、官方 Wintun 驱动版本和 4 MiB 数据环能够启动，清理该接口的旧 IPv4 与 Minecraft 活动路由，关闭探测会话后自动申请新票据并恢复全局网络。兼容网页设置页提供相同入口。
+- 修复操作只处理名称/LUID 精确匹配的 `VirtualLAN` Wintun；不会调用 `netcfg` 全局网络重置、不会卸载共享 Wintun 驱动，也不会删除网易 UU、WireGuard、Tailscale、VPN 或其他软件的虚拟网卡。旧版随机 GUID 网卡仍可安全复用并给出日志提示，新建网卡统一使用 VirtualLAN 固定 GUID。非管理员界面禁用按钮，桌面网关为这项本地操作单独使用 35 秒超时。
+- 回归测试覆盖修复 API 的自有运行文件选择、结构化结果、稳定身份、清理数量和日志状态；根模块 `go test ./...`、`go vet ./...`、`go build ./cmd/...`，Wails 模块 `go test ./...`、`go vet ./...`，Vue TypeScript/Vite 生产构建及 Linux amd64/CGO 关闭交叉构建均通过。当前浏览器自动化控制不可用，界面由 Vue 类型检查、响应式 CSS 和生产 Wails 构建验证。
+- 修正真实 Windows 网卡描述兼容性：Wintun 以隧道类型 `VirtualLAN` 创建适配器后，系统显示的描述是 `VirtualLAN Tunnel`，旧安全判断却只接受包含 `Wintun` 的描述，导致自有网卡被误报为“non-Wintun adapter”，同时让原生 IP Helper 配置错误回退到 `netsh`。现在由 Wintun 句柄返回的 LUID、固定 GUID 和精确的 `VirtualLAN Tunnel` 描述共同确认自有接口，仍拒绝 Intel、VMware、网易 UU 等无关网卡；补充了真实描述、固定 GUID、旧随机 GUID及无关描述的回归测试。
+- 新免安装目录为 `bin/release-wintun-repair/virtual-lan-wails-windows-amd64`，五个文件齐全，随包 `client.exe -h` 包含 `-repair-wintun`，Wintun 为官方签名的 amd64 0.14.1。便携 ZIP 为 `bin/Virtual-LAN-Wintun-Repair-portable.zip`，大小 `11,042,550` 字节，SHA-256 为 `A436A4B9537EE9CB00E37A87F434C4DEAE31D1BD7D693853E402DC966B75BD8E`。
+- 剩余验证：基础 Wintun 创建、固定 GUID、IP/MTU/路由和本机 Ping 已在同一电脑以管理员权限通过；修正版命令在普通权限下已经越过错误的网卡类型判断，并按预期停在系统管理员权限检查。当前自动化会话没有管理员令牌，因此尚未完成真实按钮触发的“停止→清理→探测→自动重连”整链路。下一步手动以管理员身份启动本次新包，再点击修复按钮检查日志中的“Wintun 修复检查通过”和后续 `WireGuard ready`。
+
+### 2026-08-04：多地区 UDP/QUIC/WSS 中继与实时线路评分
+
+- 客户端中继配置从单个 UDP 加单个 WSS 扩展为任意数量的 UDP、QUIC DATAGRAM 和 WSS 端点。继续兼容 `host:3479,wss://host/v1/relay`，并支持 `udp://`、`quic://` 以及每端点 `id`、`region`、`priority` 参数；重复地址去重、非法协议和缺少端口/路径会在启动阶段明确拒绝。
+- 新增统一线路管理器。所有中继每 5 秒登记并测量确认往返时间，使用 EWMA 计算 RTT 和抖动、累计探测丢包，并加入传输方式及人工优先级形成可解释评分。选路保留 15% 或至少 10 分的切换余量，小幅测量变化不会反复切线；当前线路超过 12 秒没有确认时立即选择下一条健康线路。P2P 直连仍严格优先于全部中继，没有改变 WireGuard、端到端加密和授权模型。
+- Relay 服务新增基于 RFC 9221 的 QUIC DATAGRAM 数据面，要求 TLS 1.3、系统信任链校验、专用 ALPN、对端 DATAGRAM 能力确认，并复用现有短期票据内省、房间/设备身份固定、端到端加密内层和每节点带宽令牌桶。QUIC 不承诺传输层重传，适合游戏实时数据；可靠性仍由上层协议按需处理。
+- 客户端状态文件和桌面界面新增 `quic_relay`、选中中继以及每条线路的地区、地址、可用性、RTT、抖动、丢包和评分。成员路径显示实际被评分器选中的传输方式，不再用固定的 UDP→QUIC→WSS 展示优先级猜测。设置页提供实时线路列表和当前选中节点。
+- Docker 基础镜像升级到匹配模块要求的 Go 1.24；新增可选 `compose.quic.yml`，只在运维方提供与中继域名匹配的受信任证书和私钥时开放 UDP 3480。部署文档补充多地区格式、证书要求、健康检查和“未实际部署的占位节点不得写入正式默认值”约束；现有生产默认仍保持已部署的 UDP/WSS，避免宣称不存在的地区和 QUIC 服务可用。
+- 自动化验证：真实本机 QUIC 监听器使用临时证书让两个客户端登记并完成 DATAGRAM 转发；单测覆盖端点解析、RTT/抖动/丢包/传输评分、抗抖动与超时切换、精确成员路径和 Docker 可选覆盖文件。根模块 `go test ./...`、`go vet ./...`，Wails 模块 `go test ./...`、`go vet ./...`，Vue TypeScript 类型检查和 Vite 生产构建全部通过。Windows 没有可用 CGO 工具链，`go test -race` 无法运行；普通并发和协议测试已通过。
+- 剩余风险与下一步：当前只有本机临时 QUIC 端到端测试，没有可用的多地区公网主机、正式证书和监控数据，因此没有修改生产默认节点，也不能宣称跨地区切换已经实网通过。下一阶段建立两台至多台真机测试协调器、故障注入和结构化报告；运维部署至少两个真实地区后，再执行不同运营商/NAT 下的 P2P、UDP、QUIC、WSS 路径矩阵和长时间切换测试。
+
+### 2026-08-04：两台至多台真机跨 NAT 自动化框架
+
+- 新增 `nat-test-hub` 和 `nat-test-agent`。每台 NAT 后的真机只需主动向 HTTPS Hub 发送状态，不开放入站端口；Hub 自动依次下发 `direct-preferred` 与 `relay-only` 两个受限场景，所有预期 Agent 准备完成后才开始计时，节点暂时离线会暂停阶段，单项失败仍记录检查并自动继续下一项。
+- Agent 只能启动配置文件中预先指定的本地 `client.exe`，Hub 不能下发程序路径、Shell、文件读取、桌面控制或剪贴板操作。公网 Hub 强制 HTTPS 和至少 32 字符独立令牌；HTTP 仅在配置明确允许且目标为回环地址时用于本机冒烟。Hub 令牌、账号密码、设备凭据、票据和私钥均不会写入上传观察值。
+- 正式票据服务器支持每台真机使用独立测试账号和本地密码文件。Agent 读取或生成持久设备凭据、加载固定设备身份、登录并在每个阶段申请短期 `mesh-global` 票据；旧式自建环境仍可使用本地 `deployment_token_file`。密码登录到非回环协调器时同样强制 HTTPS。
+- 客户端状态新增本机候选和端到端加密测试消息发送/接收计数。Hub 报告逐 Agent 验证进程、状态新鲜度、候选、双向加密数据；逐设备对验证实际 `p2p` 或 UDP/QUIC/WSS 中继路径。可选 `-require-tun` 还会要求 Wintun 就绪，并由每台真机并发 Ping 每个远端稳定虚拟 IP。
+- 新增 `doc/NAT_TESTING.md`，说明 2/3/5 台设备、不同运营商、手机热点、IPv6 双栈和长时间稳定性矩阵；报告明确标记失败或未执行，不能用本机结果冒充公网。报告含地址、设备公钥与主机名，按诊断资料保护。
+- 自动化验证：状态机单测覆盖三 Agent 两阶段、失败仍完成、未知 Agent、客户端未就绪不提前计时；Agent/Hub 单测覆盖 HTTPS 边界、回环例外、持久设备凭据和精确 Bearer 鉴权。`scripts/run-nat-test-smoke.ps1` 实际构建并启动 Coordinator、UDP Relay、Hub、两个 Agent 和两个真实客户端进程；结构化报告中 Alice/Bob 第一阶段双向 `p2p`、第二阶段双向 `udp_relay`，候选和加密消息计数均通过，脚本退出码为 0。根模块 `go test ./...` 与 `go vet ./...` 通过。
+- 剩余验证与下一步：本机冒烟验证的是编排器和真实数据路径，不是跨 NAT 结论。当前没有第二台及更多可控真机，无法执行不同运营商、CGNAT、原生 IPv6、Wintun 远端 Ping和 30 分钟矩阵；工具已准备好，在各真机启动 Agent 后会自动生成事实报告。下一阶段补齐 ICE 候选检查表、IPv6 数据面和 UPnP/NAT-PMP/PCP 映射。
+
+### 2026-08-04：标准 ICE、IPv6 与路由器端口映射
+
+- 新增基于 Pion ICE v4 的目标设备独立 RFC ICE 会话。每一对设备使用独立、短期 ufrag/password 和候选清单，按节点 ID 确定 controlling/controlled 角色，执行候选配对、连通性检查、提名、同意保活及持续候选收集；支持 UDP IPv4 与 IPv6 host/srflx 候选。ICE 数据面验证成功后优先承载已有端到端加密数据包，失败时仍按“旧版加密打洞 → 已评分中继”降级，不改变 WireGuard 密钥、授权或虚拟 IP 路由。
+- Coordinator 只把某设备明确发给当前请求节点的 ICE offer 返回给该节点，不向其他成员泄露目标会话。HTTP 层限制 offer、凭据和候选数量/长度并拒绝控制字符。客户端状态会删除 Peer 中的 ufrag/password，只公开候选对端点和状态，修复自动化报告曾短暂包含 ICE 密码的问题。
+- 旧版直连路径从“每个 Peer 只记住最后一个来源地址”升级为多候选检查表：加密事务 token 必须由同一地址确认，统计 RTT、抖动、探测丢包和 consent freshness；IPv6、host、peer-reflexive、路由器映射及 STUN 映射使用可解释评分，并保留 15%/10 分迟滞避免频繁切换。状态文件能同时报告被提名路径与备用路径。
+- 新增可选且默认启用的 UPnP、NAT-PMP、PCP 管理器，绑定客户端已经监听的 UDP 端口，探测当前网关、创建映射、监听实际映射类型与外部端点、自动续租并在过期/关闭时撤销。只有有效租约会以 `mapped` 候选发布；路由器不支持或探测失败只进入诊断状态，不会中断 STUN、ICE、旧版打洞或中继。
+- 桌面状态与设置页新增标准 ICE 已连接数量、候选对端点以及路由器映射协议/公网地址；并修复桌面快照只依赖旧日志计算直连数量、导致 ICE 已连接仍显示 0 的问题。
+- 自动化验证：Pion 双 Agent 使用真实 UDP socket 完成标准 ICE 协商和数据传输；单测覆盖 target-scoped offer、错误地址 ACK、多路径 IPv6 选择/迟滞、备用路径保留、映射协议发现/租约/关闭及 ICE 凭据脱敏。跨 NAT 编排烟测再次实际启动两个 Client：direct-preferred 阶段双向 `p2p` 且加密消息通过，relay-only 阶段双向 `udp_relay`，脚本退出码 0。根模块相关测试与 vet、桌面测试、Vue TypeScript 和 Vite 生产构建均通过。
+- 真实边界：当前机器拥有原生全局 IPv6，因此本机双进程报告实际选中了 IPv6 P2P/ICE 候选；这仍不等于两家运营商的公网 IPv6 实测。当前网关没有宣告 UPnP/NAT-PMP/PCP，所以自动化只能证明“不支持时安全降级”，映射成功仍需在开启相应服务的真实路由器上验证。TURN 尚未配置，严格对称 NAT 由已有 UDP/QUIC/WSS 中继兜底。下一阶段进入签名安装包、自动更新、防火墙检测与一键修复。
+### 2026-08-04：Windows 防火墙修复与双重签名自动更新
+
+- 桌面服务新增 Windows 防火墙检测与一键修复，只管理程序自有的 `Virtual LAN Encrypted Network` 规则。规则绑定真实 `client.exe` 路径、仅允许 UDP 入站，不关闭防火墙、不重置系统规则、不暴露固定全局端口；测试通过伪造命令运行器覆盖规则存在、缺失与修复失败路径。
+- 新增自动更新核心：通过独立 `.sig` 文件验证 Ed25519 清单签名，严格解析三段版本号，限制响应与安装包大小，只接受 HTTPS 与安全重定向，下载后校验精确大小和 SHA-256。缓存文件名包含哈希，同一可信文件可安全复用，避免 Windows 目标文件已存在导致升级失败。
+- Windows 在下载完成及运行安装包前都会调用 `Get-AuthenticodeSignature`，要求状态为 `Valid` 且签名者非空。更新页面只允许运行已经完成全部验证的安装包；后台每六小时检查一次，服务器不可用只记录非致命错误。
+- `scripts/sign-windows-artifacts.ps1` 支持证书库指纹或仓库外 PFX，要求私钥、有效期与 Code Signing EKU，并为每个文件添加 SHA-256 Authenticode 签名和时间戳后复验。安装器构建的 `-RequireSignature` 模式缺少真实证书时直接失败，未签名测试构建不能生成更新清单。
+- 更新清单私钥生成在仓库外的 `D:\_tools\virtual-lan-release\update-ed25519.key`，仓库只嵌入公钥；正式流程见 `doc/RELEASE_SIGNING.md`。当前开发机未安装代码签名证书，因此本阶段没有把未签名产物冒充正式签名版本。
+- 回归通过：`go test ./internal/autoupdate ./cmd/desktop`、Wails 模块 `go test ./...`、Vue `vue-tsc --noEmit` 与 Vite production build；两个 PowerShell 发布脚本均通过语法分析。
+### 2026-08-04：按游戏限制广播、组播与端口配置
+
+- 新增 `client/gameprofile` 内置配置系统，覆盖 Minecraft Java、Minecraft Bedrock、Factorio、Source 引擎和 Terraria。配置只包含固定 ID、显示说明、受约束的 `/32` 发现路由、协议与端口元数据，不允许运行命令或声明任意系统路由。
+- Wintun 会话按配置安装 `224.0.2.60/32` 与 `255.255.255.255/32` active-only 路由；通用路由函数拒绝非 IPv4 `/32`、普通单播和宽网段。断开及虚拟网卡修复会清理所有程序自有发现路由。
+- 广播转发改为双端白名单：仅未分片 IPv4/UDP、精确组播目标或广播目标、精确目标端口匹配时才会通过加密隧道扇出。未知广播、TCP 广播、错误端口、错误组播和畸形包都被消费并丢弃，避免把整台电脑的广播域无条件扩展到远端。
+- 客户端状态新增每项配置的就绪状态、路由和端口，Wails“网络配置”页显示游戏适配卡片。页面明确说明发现流量与普通虚拟 IP 单播的区别。
+- 验证通过：配置解析/去重/未知 ID、协议/地址/端口白名单、危险路由拒绝、Minecraft Java 允许与错误端口丢弃、客户端/桌面/Wails Go 回归、Vue 类型检查与 Vite 生产构建。本地浏览器预览确认游戏卡片唯一可见、布局正常且干净会话无控制台 warning/error。
+- 最终 NAT 烟测首次暴露 Windows PowerShell 5.1 按系统 ANSI 代码页读取 Go 生成的无 BOM UTF-8 报告，加入中文游戏元数据后会损坏 JSON。脚本现已显式使用 `Get-Content -Encoding UTF8`，避免测试结果正确却在报告解析阶段误报失败。
+
+### 2026-08-04：1.2.0 最终回归与开发测试包
+
+- 根模块 `go test ./...` 与 `go vet ./...`、Wails 模块测试与 vet、Vue TypeScript 检查、Vite production build、兼容网页 JavaScript 语法检查和 `git diff --check` 通过。Coordinator、STUN、UDP/QUIC/WSS Relay、NAT Test Hub/Agent 的 Linux amd64、CGO 关闭构建通过。
+- 双客户端编排再次实际运行完成：`direct-preferred` 中 Alice/Bob 均为 `p2p`，`relay-only` 中双方均为 `udp_relay`，候选、进程新鲜度与双向加密消息检查全部通过。报告为 `bin/test-results/nat-test-loopback.json`；它证明本机真实进程与数据路径，不冒充不同运营商的跨 NAT 真机结果。
+- 安装器脚本修复两项构建缺陷：普通 Wails build 不会生成 WebView2 NSIS 暂存文件，现先执行 Wails NSIS 准备构建，再签名可执行负载并重新编译最终安装器；WebView2 bootstrapper 必须与固定 Wails 模块内嵌文件哈希一致且 Microsoft Authenticode 状态为 `Valid`。同时清理由模块缓存复制产生的只读暂存文件，重复构建已通过。
+- v1.2.0 非安装程序位于 `bin/release-1.2.0/virtual-lan-wails-windows-amd64`，五文件清单完整，`client.exe -h` 正常退出并包含 `-game-profiles`，官方 `wintun.dll` Authenticode 状态为 `Valid`。
+- 开发测试安装包为 `bin/installer-1.2.0/Virtual-LAN-1.2.0-windows-amd64-setup.exe`，大小 `14,842,005` 字节，SHA-256 `67A4B9D68066A4ACFA45CB7CBC4E4133EDA0B8CEC9A8D634F662BC6F4CE3775D`；免安装 ZIP 大小 `13,068,673` 字节，SHA-256 `CBCE8442871D1FC005A7C112DB136ABE60E0719BF4FA311986264F63074BFAE7`，内部恰好五个预期文件。
+- 当前开发机没有受信任的 Authenticode 代码签名证书，因此上述安装包明确为 `NotSigned` 开发测试包，未生成更新清单、未冒充正式发布。正式发布必须按 `doc/RELEASE_SIGNING.md` 使用 `-RequireSignature`，让脚本签名并复验三个可执行文件和最终安装器后再生成 Ed25519 更新清单。
+- 仍未执行的外部验证只有当前环境客观缺少的部分：至少两台不同运营商/NAT 的 Windows 真机、支持 UPnP/NAT-PMP/PCP 的真实路由器、多地区公网 Relay 主机与正式 TLS 证书、公开 CA 代码签名证书。自动化工具和严格失败条件已经就绪，不能用本机回环结果替代这些事实。

@@ -637,12 +637,53 @@ func TestDesktopPreflightAndLocalLogout(t *testing.T) {
 	}
 }
 
+func TestDesktopWintunRepairUsesOwnedRuntimeAndRecordsResult(t *testing.T) {
+	desktop, err := newDesktop(t.TempDir(), log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientPath := filepath.Join(t.TempDir(), "client.exe")
+	dllPath := filepath.Join(t.TempDir(), "wintun.dll")
+	if err := os.WriteFile(clientPath, []byte("test"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dllPath, []byte("test"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	desktop.mu.Lock()
+	desktop.config.ClientPath = clientPath
+	desktop.config.WintunDLL = dllPath
+	desktop.config.TunName = "VirtualLAN"
+	desktop.mu.Unlock()
+	called := false
+	desktop.repairRunner = func(_ context.Context, gotClient, gotDLL, gotName string) (WintunRepairResult, error) {
+		called = true
+		if gotClient != clientPath || gotDLL != dllPath || gotName != "VirtualLAN" {
+			t.Fatalf("unexpected repair runtime client=%q dll=%q name=%q", gotClient, gotDLL, gotName)
+		}
+		return WintunRepairResult{
+			AdapterName: "VirtualLAN", AdapterGUID: "{6F0D7D03-CDBF-4F50-B5DF-DFC39E4D2FA3}",
+			InterfaceIndex: 69, DriverVersion: "0.14", RemovedIPv4: 1, StableIdentity: true,
+		}, nil
+	}
+	mux := http.NewServeMux()
+	desktop.registerAPI(mux)
+	response := localJSONRequest(t, mux, http.MethodPost, "/api/network/repair", map[string]any{})
+	if response.Code != http.StatusOK || !called || !strings.Contains(response.Body.String(), `"stable_identity":true`) {
+		t.Fatalf("repair status=%d called=%v body=%s", response.Code, called, response.Body.String())
+	}
+	_, network := desktop.stateSnapshot()
+	if network.Status != "stopped" || network.LastError != "" || !strings.Contains(strings.Join(network.Logs, "\n"), "Wintun 修复检查通过") {
+		t.Fatalf("unexpected repaired network state: %#v", network)
+	}
+}
+
 func TestDesktopUIUsesLobbyNavigationAndGuidedSetup(t *testing.T) {
 	html, err := webAssets.ReadFile("web/index.html")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, required := range []string{"data-page=\"home\"", "data-page=\"room\"", "data-page=\"friends\"", "data-page=\"chat\"", "data-page=\"files\"", "data-page=\"settings\"", "data-setup-step=\"4\"", "homeJoinForm", "roomReadyMessage", "settingsRuntimeText"} {
+	for _, required := range []string{"data-page=\"home\"", "data-page=\"room\"", "data-page=\"friends\"", "data-page=\"chat\"", "data-page=\"files\"", "data-page=\"settings\"", "data-setup-step=\"4\"", "homeJoinForm", "roomReadyMessage", "settingsRuntimeText", "settingsRepairButton"} {
 		if !bytes.Contains(html, []byte(required)) {
 			t.Fatalf("desktop UI missing %q", required)
 		}

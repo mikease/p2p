@@ -1,8 +1,8 @@
-import { SetCloseBehavior, Status } from '../../wailsjs/go/main/App'
-import { Bootstrap, CheckCoordinator, Logout, Preflight, RemoveDevice, ResetPassword, Setup } from '../../wailsjs/go/main/SettingsService'
+import { Exit, SetCloseBehavior, Status } from '../../wailsjs/go/main/App'
+import { Bootstrap, CheckCoordinator, CheckUpdate, Firewall, InstallUpdate, Logout, Preflight, RemoveDevice, RepairFirewall, ResetPassword, Setup, Update } from '../../wailsjs/go/main/SettingsService'
 import { Accept as AcceptFriend, Remove as RemoveFriend, RemoveRequest, Request as RequestFriend, Search as SearchFriends } from '../../wailsjs/go/main/PeerService'
 import { Create, Invite, Join, Leave, MarkRead, Messages, RemoveMember, SendMessage } from '../../wailsjs/go/main/RoomService'
-import { Connect, Disconnect } from '../../wailsjs/go/main/TunnelService'
+import { Connect, Disconnect, Repair } from '../../wailsjs/go/main/TunnelService'
 import { Signal as SignalVoice } from '../../wailsjs/go/main/VoiceService'
 import {
   Accept as AcceptFile,
@@ -14,7 +14,7 @@ import {
   Reject as RejectFile,
   Resume as ResumeFile,
 } from '../../wailsjs/go/main/FileTransferService'
-import type { BootstrapState, ChatHistory, CoordinatorCheck, FileTransfer, PreflightState } from '../types'
+import type { BootstrapState, ChatHistory, CoordinatorCheck, FileTransfer, FirewallReport, PreflightState, UpdateStatus, WintunRepairResult } from '../types'
 
 const decode = <T>(payload: string): T => JSON.parse(payload) as T
 const encode = (payload: unknown): string => JSON.stringify(payload)
@@ -29,6 +29,12 @@ const realBackend = {
   resetPassword: async (username: string, newPassword: string) => decode(await ResetPassword(encode({ username, new_password: newPassword }))),
   logout: async () => decode(await Logout()),
   removeDevice: async (deviceId: string) => decode(await RemoveDevice(encode({ device_id: deviceId }))),
+  firewall: async () => decode<FirewallReport>(await Firewall()),
+  repairFirewall: async () => decode<FirewallReport>(await RepairFirewall()),
+  update: async () => decode<UpdateStatus>(await Update()),
+  checkUpdate: async () => decode<UpdateStatus>(await CheckUpdate()),
+  installUpdate: async () => decode<any>(await InstallUpdate()),
+  exit: () => Exit(),
   createRoom: async (name: string) => decode<any>(await Create(encode({ name }))),
   joinRoom: async (inviteCode: string) => decode<any>(await Join(encode({ invite_code: inviteCode }))),
   requestFriend: async (username: string) => decode<any>(await RequestFriend(encode({ username }))),
@@ -41,6 +47,7 @@ const realBackend = {
   leaveRoom: async (roomId: string) => decode<any>(await Leave(encode({ room_id: roomId }))),
   connect: async (roomId: string) => decode<any>(await Connect(encode({ room_id: roomId }))),
   disconnect: async () => decode<any>(await Disconnect()),
+  repairTunnel: async () => decode<WintunRepairResult>(await Repair()),
   signalVoice: async (payload: unknown) => decode<any>(await SignalVoice(encode(payload))),
   messages: async (roomId: string, since = 0) => decode<ChatHistory>(await Messages(roomId, since)),
   sendMessage: async (roomId: string, text: string, clientId: string = crypto.randomUUID()) => decode<any>(await SendMessage(encode({ room_id: roomId, text, client_id: clientId }))),
@@ -96,7 +103,15 @@ const previewState: BootstrapState = {
   },
   network: {
     status: 'connected', room_id: 'mesh-global', room_name: '全局虚拟网络', virtual_ip: '10.231.0.1',
-    direct_peers: 1, direct_endpoints: { 'node-1': '203.0.113.20:4567' }, relay_available: true, udp_relay_ready: true, wss_relay_ready: true, minecraft_lan_ready: true, network_policy: 'social',
+      direct_peers: 1, direct_endpoints: { 'node-1': '203.0.113.20:4567' }, relay_available: true, udp_relay_ready: true, quic_relay_ready: true, wss_relay_ready: true, selected_relay: 'cn-east-quic', minecraft_lan_ready: true, network_policy: 'social', game_profiles: [
+        { id: 'minecraft-java', name: 'Minecraft Java', description: '组播发现与动态 TCP 游戏端口', ready: true, routes: ['224.0.2.60/32'], ports: [{ protocol: 'udp', from: 4445, to: 4445, purpose: 'LAN 组播发现' }] },
+        { id: 'minecraft-bedrock', name: 'Minecraft Bedrock', description: '广播发现与默认游戏端口', ready: true, routes: ['255.255.255.255/32'], ports: [{ protocol: 'udp', from: 19132, to: 19133, purpose: '游戏与 LAN 发现' }] },
+      ],
+      relay_paths: [
+        { id: 'cn-east-quic', region: '华东', transport: 'quic', address: 'relay.example.test:3480', available: true, rtt_ms: 28, jitter_ms: 3, loss: 0, score: 39, selected: true },
+        { id: 'cn-east-udp', region: '华东', transport: 'udp', address: 'relay.example.test:3479', available: true, rtt_ms: 42, jitter_ms: 5, loss: 0.01, score: 57, selected: false },
+        { id: 'cn-east-wss', region: '华东', transport: 'wss', address: 'wss://relay.example.test/v1/relay', available: true, rtt_ms: 55, jitter_ms: 8, loss: 0, score: 106, selected: false },
+      ],
     peers: [
       { node_id: 'node-1', name: 'CloudStriker', virtual_ip: '10.231.0.2', path: 'p2p', online: true },
       { node_id: 'node-2', name: 'NeonShadow', virtual_ip: '10.231.0.3', path: 'udp_relay', online: true },
@@ -105,6 +120,8 @@ const previewState: BootstrapState = {
     ],
     logs: ['网络核心已启动', 'P2P 直连已建立：CloudStriker', 'Relay 服务器已确认可达'],
   },
+  firewall: { supported: true, firewall_enabled: true, rule_present: true, needs_repair: false, rule_name: 'Virtual LAN Encrypted Network', program: 'C:\\Program Files\\Virtual LAN\\client.exe' },
+  update: { enabled: true, current_version: '1.2.0', available: false, downloaded: false, checked_at: new Date().toISOString() },
 }
 
 function createPreviewState() {
@@ -139,7 +156,7 @@ const previewBackend = {
       ready: previewStartupMode !== 'slow' || previewStatusChecks >= 30,
       error: previewStartupMode === 'error' ? '测试：本地联机核心启动失败' : undefined,
       close_behavior: 'background',
-      version: '1.1.2',
+      version: '1.2.0',
     }
   },
   bootstrap: async () => createPreviewState(),
@@ -154,7 +171,12 @@ const previewBackend = {
   createRoom: async () => previewState.snapshot!.rooms[0], joinRoom: async () => previewState.snapshot!.rooms[0],
   requestFriend: async () => ({}), acceptFriend: async () => ({}), removeFriend: async () => ({}), removeFriendRequest: async () => ({}),
   searchFriends: async () => ({ users: previewState.snapshot!.friends }),
-  inviteFriend: async () => ({}), removeMember: async () => ({}), leaveRoom: async () => ({}), connect: async () => ({}), disconnect: async () => ({}), signalVoice: async () => ({}),
+  inviteFriend: async () => ({}), removeMember: async () => ({}), leaveRoom: async () => ({}), connect: async () => ({}), disconnect: async () => ({}),
+  repairTunnel: async () => ({ adapter_name: 'VirtualLAN', adapter_guid: '{6F0D7D03-CDBF-4F50-B5DF-DFC39E4D2FA3}', interface_index: 69, driver_version: '0.14', removed_ipv4: 1, stable_identity: true, restarted: true }),
+  firewall: async () => structuredClone(previewState.firewall!),
+  repairFirewall: async () => ({ ...structuredClone(previewState.firewall!), rule_present: true, needs_repair: false }),
+  update: async () => structuredClone(previewState.update!), checkUpdate: async () => structuredClone(previewState.update!), installUpdate: async () => ({ launched: true }), exit: async () => undefined,
+  signalVoice: async () => ({}),
   messages: async () => structuredClone(previewMessages), sendMessage: async () => ({}), markRead: async () => ({}),
   listFiles: async () => ({ transfers: structuredClone(previewTransfers) }),
   pickFile: async () => ({ file_name: 'preview.zip', size: 1024, selection_id: 'preview' }), proposeFile: async () => ({}), fileAction: async () => ({}), removeDevice: async () => ({}),

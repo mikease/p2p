@@ -4,7 +4,7 @@ import { EventsOn, Quit, WindowMinimise, WindowToggleMaximise } from '../wailsjs
 import AppIcon from './components/AppIcon.vue'
 import { useVoice } from './composables/useVoice'
 import { backend, visualPreview } from './services/backend'
-import type { BackendEvent, BootstrapState, ChatMessage, CoordinatorCheck, FileTransfer, Page, PreflightState, RoomMemberView, RoomView, UserView } from './types'
+import type { BackendEvent, BootstrapState, ChatMessage, CoordinatorCheck, FileTransfer, NetworkState, Page, PreflightState, RoomMemberView, RoomView, UserView } from './types'
 
 const nav: { page: Page; label: string; icon: string }[] = [
   { page: 'home', label: '首页', icon: 'home' },
@@ -64,6 +64,7 @@ const voiceRecipients = ref<string[]>([])
 const settingsTab = ref<'account' | 'network' | 'logs'>('account')
 const closeBehavior = ref<'background' | 'exit'>('background')
 const appVersion = ref('')
+const repairSummary = ref('')
 
 let refreshTimer = 0
 let toastTimer = 0
@@ -89,7 +90,36 @@ const pageTransitionKey = computed(() => `${activePage.value}:${activePage.value
 const onlineFriends = computed(() => (snapshot.value?.friends || []).filter(friend => friend.online))
 const onlineNetworkPeers = computed(() => (network.value?.peers || []).filter(peer => peer.online && peer.path !== 'offline'))
 const networkPolicyLabel = computed(() => network.value?.network_policy === 'account' ? '仅本账号设备' : network.value?.network_policy === 'all' ? '服务器全部设备' : '好友与共同房间')
-const relaySummary = computed(() => network.value?.udp_relay_ready && network.value?.wss_relay_ready ? 'UDP / WSS 可用' : network.value?.udp_relay_ready ? 'UDP 可用' : network.value?.wss_relay_ready ? 'WSS 可用' : '未确认')
+const relaySummary = computed(() => {
+  const ready = [network.value?.udp_relay_ready && 'UDP', network.value?.quic_relay_ready && 'QUIC', network.value?.wss_relay_ready && 'WSS'].filter(Boolean)
+  return ready.length ? `${ready.join(' / ')} 可用` : '未确认'
+})
+const selectedRelayPath = computed(() => (network.value?.relay_paths || []).find(path => path.selected))
+const iceConnectedCount = computed(() => (network.value?.ice_paths || []).filter(path => ['connected', 'completed'].includes(path.state)).length)
+const portMappingLabel = computed(() => {
+  const mapping = network.value?.port_mapping
+  if (!mapping?.enabled) return '已关闭'
+  if (mapping.external) return `${(mapping.method || '映射').toUpperCase()} · ${mapping.external}`
+  if (mapping.error) return `探测失败 · ${mapping.error}`
+  return mapping.supported ? `${(mapping.protocols || []).join(' / ')} · 等待映射` : '路由器未提供映射服务'
+})
+const updateLabel = computed(() => {
+  const update = state.value?.update
+  if (!update?.enabled) return update?.error || '当前构建未启用自动更新'
+  if (update.error) return `检查失败 · ${update.error}`
+  if (update.available && update.downloaded) return `v${update.available_version} 已验证并下载`
+  if (update.available) return `发现 v${update.available_version}`
+  return update.checked_at ? `当前已是最新版 · v${update.current_version}` : `当前版本 v${update.current_version}`
+})
+function relayQuality(path: NonNullable<NetworkState['relay_paths']>[number]) {
+  if (!path.available) return '不可达'
+  const loss = `${Math.max(0, path.loss * 100).toFixed(1)}%`
+  return `${path.rtt_ms} ms · 抖动 ${path.jitter_ms} ms · 丢包 ${loss}`
+}
+function gamePortLabel(port: { protocol: string; from: number; to: number; purpose: string }) {
+  const number = port.from === port.to ? `${port.from}` : `${port.from}-${port.to}`
+  return `${port.protocol.toUpperCase()} ${number} · ${port.purpose}`
+}
 const networkConnected = computed(() => network.value?.status === 'connected')
 // The adapter belongs to one account-level mesh. Rooms only decide who may
 // chat, call, and exchange files; selecting a room never restarts Wintun.
@@ -124,6 +154,7 @@ const currentNetworkLabel = computed(() => {
   if (network.value?.status === 'transport_only') return 'P2P 打洞成功 · 虚拟网卡失败'
   if (network.value?.status === 'starting') return '正在建立连接'
   if (network.value?.status === 'stopping') return '正在断开连接'
+  if (network.value?.status === 'repairing') return '正在修复虚拟网卡'
   if (network.value?.status === 'error') return '连接异常'
   return '等待联机'
 })
@@ -408,6 +439,54 @@ async function toggleTunnel() {
   } catch (error) { notify(errorText(error), true) } finally { busy.value = false }
 }
 
+async function repairVirtualAdapter() {
+  if (!window.confirm('修复会暂时断开当前网络，检查 Wintun 驱动和数据环，清理 VirtualLAN 的旧 IP/路由后自动重新连接。\n\n不会删除其他软件的虚拟网卡，是否继续？')) return
+  busy.value = true
+  repairSummary.value = '正在停止网络并检查虚拟网卡…'
+  try {
+    if (voice.active.value) await voice.hangup()
+    const result = await backend.repairTunnel()
+    repairSummary.value = `修复完成 · Wintun ${result.driver_version} · 接口 ${result.interface_index}${result.removed_ipv4 ? ` · 已清理 ${result.removed_ipv4} 个旧 IP` : ''}`
+    await refresh(false)
+    notify(result.restarted ? '虚拟网卡修复完成，正在恢复网络' : '虚拟网卡修复完成')
+  } catch (error) {
+    repairSummary.value = errorText(error)
+    notify(repairSummary.value, true)
+    await refresh(false)
+  } finally { busy.value = false }
+}
+
+async function repairFirewallRules() {
+  if (!window.confirm('将只重建 Virtual LAN 自有的 client.exe UDP 入站规则，不会关闭防火墙或删除其他软件规则。是否继续？')) return
+  busy.value = true
+  try {
+    const report = await backend.repairFirewall()
+    await refresh(false)
+    notify(report.rule_present ? 'Windows 防火墙规则已修复' : '防火墙修复后仍未通过检查', !report.rule_present)
+  } catch (error) {
+    notify(errorText(error), true)
+  } finally { busy.value = false }
+}
+
+async function handleUpdate() {
+  busy.value = true
+  try {
+    const current = state.value?.update
+    if (current?.available && current.downloaded) {
+      await backend.installUpdate()
+      notify('已启动签名安装包，应用即将退出')
+      window.setTimeout(() => backend.exit(), 300)
+      return
+    }
+    const update = await backend.checkUpdate()
+    await refresh(false)
+    notify(update.available ? `v${update.available_version} 已完成签名验证和下载` : '当前已是最新版')
+  } catch (error) {
+    notify(errorText(error), true)
+    await refresh(false)
+  } finally { busy.value = false }
+}
+
 async function loadMessages() {
   if (!selectedRoom.value) { messages.value = []; return }
   const roomID = selectedRoom.value.id
@@ -662,7 +741,7 @@ function memberPath(member: RoomMemberView) {
   if (!selectedRoomConnected.value) return { label: '等待连接', tone: 'idle', ip: '连接后显示' }
   const deviceIDs = new Set((selectedRoom.value?.members || []).filter(item => item.user.id === member.user.id).map(item => item.device_id))
   const candidates = (network.value?.peers || []).filter(item => deviceIDs.has(item.node_id))
-  const peer = candidates.find(item => item.path === 'p2p') || candidates.find(item => item.path === 'udp_relay') || candidates.find(item => item.path === 'wss_relay') || candidates[0]
+  const peer = candidates.find(item => item.path === 'p2p') || candidates.find(item => item.path === 'udp_relay') || candidates.find(item => item.path === 'quic_relay') || candidates.find(item => item.path === 'wss_relay') || candidates[0]
   if (!peer) return { label: '正在建立路径', tone: 'idle', ip: '分配中' }
   return { label: peerPathLabel(peer.path), tone: peer.path, ip: peer.virtual_ip || '—' }
 }
@@ -685,6 +764,7 @@ function memberEndpoint(member: RoomMemberView) {
   }
   const peer = (network.value?.peers || []).find(item => deviceIDs.has(item.node_id))
   if (peer?.path === 'udp_relay') return '经 UDP 加密中继转发'
+  if (peer?.path === 'quic_relay') return '经 QUIC 加密中继转发'
   if (peer?.path === 'wss_relay') return '经 WSS 443 加密中继转发'
   if (peer?.path === 'offline') return '设备离线'
   return member.user.online ? '正在协商连接端点' : '设备离线'
@@ -695,12 +775,12 @@ function memberDeviceCount(member: RoomMemberView) {
 }
 
 function peerPathLabel(path: string) {
-  return path === 'p2p' ? 'P2P 直连' : path === 'udp_relay' ? 'UDP 中继' : path === 'wss_relay' ? 'WSS 中继' : '离线'
+  return path === 'p2p' ? 'P2P 直连' : path === 'udp_relay' ? 'UDP 中继' : path === 'quic_relay' ? 'QUIC 中继' : path === 'wss_relay' ? 'WSS 中继' : '离线'
 }
 
 function peerEndpoint(nodeID: string, path: string) {
   if (network.value?.direct_endpoints?.[nodeID]) return network.value.direct_endpoints[nodeID]
-  return path === 'udp_relay' ? '经 UDP 中继服务器转发' : path === 'wss_relay' ? '经 WSS 443 中继服务器转发' : path === 'offline' ? '设备当前离线' : '正在协商连接端点'
+  return path === 'udp_relay' ? '经 UDP 中继服务器转发' : path === 'quic_relay' ? '经 QUIC 中继服务器转发' : path === 'wss_relay' ? '经 WSS 443 中继服务器转发' : path === 'offline' ? '设备当前离线' : '正在协商连接端点'
 }
 
 function transferPerson(item: FileTransfer) {
@@ -714,7 +794,7 @@ function transferStatus(item: FileTransfer) {
 }
 
 function formatPath(path?: string) {
-  return path === 'p2p' || path === 'direct' ? 'P2P 直连' : path === 'udp_relay' ? 'UDP 中继' : path === 'wss_relay' || path === 'relay' ? 'WSS 中继' : path === 'offline' ? '对方离线' : '等待路径'
+  return path === 'p2p' || path === 'direct' ? 'P2P 直连' : path === 'udp_relay' ? 'UDP 中继' : path === 'quic_relay' ? 'QUIC 中继' : path === 'wss_relay' || path === 'relay' ? 'WSS 中继' : path === 'offline' ? '对方离线' : '等待路径'
 }
 
 function initials(name = '') { return [...name.trim()].slice(0, 1).join('').toUpperCase() || 'V' }
@@ -900,9 +980,11 @@ onBeforeUnmount(() => {
 
         <section v-else class="page settings-page">
           <header class="page-header"><div><span class="page-icon"><AppIcon name="settings" :size="24" /></span><div><h1>设置与诊断</h1><p>账号、网络配置与排障信息集中在这里。</p></div></div><span class="connection-chip" :class="network?.status"><i></i>{{ currentNetworkLabel }}</span></header>
+          <article class="panel repair-card update-card"><span class="repair-icon"><AppIcon name="download" :size="22" /></span><div><h2>安全更新</h2><p>{{ updateLabel }}</p><small>更新清单先验证 Ed25519 签名，安装包再校验 SHA-256 和 Windows Authenticode 签名；验证失败不会运行。</small></div><button class="button primary" :disabled="busy || !state?.update?.enabled" @click="handleUpdate">{{ state?.update?.available && state?.update?.downloaded ? '安装更新' : '检查更新' }}</button></article>
           <div class="tabs"><button :class="{ active: settingsTab === 'account' }" @click="settingsTab = 'account'">账号设置</button><button :class="{ active: settingsTab === 'network' }" @click="settingsTab = 'network'">网络配置</button><button :class="{ active: settingsTab === 'logs' }" @click="settingsTab = 'logs'">诊断日志</button></div>
+          <article v-if="settingsTab === 'network'" class="panel game-profile-card"><header><div><h2>游戏网络配置</h2><p>只转发下列游戏声明的广播/组播发现包；普通未知广播会被丢弃，游戏单播仍走虚拟 IP。</p></div><span>{{ network?.game_profiles?.filter(profile => profile.ready).length || 0 }}/{{ network?.game_profiles?.length || 0 }} 就绪</span></header><div><article v-for="profile in network?.game_profiles || []" :key="profile.id" :class="{ ready: profile.ready }"><i></i><span><strong>{{ profile.name }}</strong><small>{{ profile.description }}</small><em v-for="port in profile.ports || []" :key="`${port.protocol}-${port.from}-${port.to}`">{{ gamePortLabel(port) }}</em></span><b>{{ profile.ready ? '已启用' : '等待网卡' }}</b></article></div></article>
           <div v-if="settingsTab === 'account'" class="settings-grid"><article class="panel account-card"><header><b>{{ initials(snapshot?.me.display_name) }}</b><span><h2>{{ snapshot?.me.display_name }}</h2><p>@{{ snapshot?.me.username }}</p></span><i></i></header><dl><div><dt>协调服务器</dt><dd>{{ state?.config.coordinator_url }}</dd></div><div><dt>虚拟网卡</dt><dd>{{ state?.config.tun_name }}</dd></div></dl><section class="account-devices"><h3>已绑定设备</h3><div v-for="device in state?.devices || []" :key="device.id"><span><strong>{{ device.current ? '当前设备' : device.id }}</strong><small>{{ device.id }}</small></span><button v-if="!device.current" class="text-link" :disabled="busy" @click="removeAccountDevice(device.id)">移除</button></div></section><button class="button secondary" @click="reconfigure">重新配置或切换账号</button></article><article class="panel setup-checks"><h2>系统检查</h2><article><i :class="{ ok: preflight?.runtime_ready }"></i><span><strong>Go 联机核心与 Wintun</strong><small>{{ preflight?.message }}</small></span></article><article><i :class="{ ok: preflight?.administrator }"></i><span><strong>管理员权限</strong><small>{{ preflight?.administrator ? '应用已获得虚拟网卡管理权限' : '请重新启动并同意 Windows 权限确认' }}</small></span></article><article><i :class="{ ok: selectedRoomConnected }"></i><span><strong>虚拟网络</strong><small>{{ networkLabel }}</small></span></article><button class="text-link" @click="refreshPreflight">重新检测</button></article><article class="panel close-behavior-card"><h2>关闭窗口时</h2><p>最小化按钮只会最小化。右上角关闭按钮与 Alt+F4 按下面的选择执行；托盘菜单“退出”始终会关闭虚拟网卡和程序。</p><label :class="{ active: closeBehavior === 'background' }"><input type="radio" name="close-behavior" value="background" :checked="closeBehavior === 'background'" @change="updateCloseBehavior('background')"><span><strong>后台运行</strong><small>隐藏到系统托盘，保留当前联机和虚拟网卡</small></span></label><label :class="{ active: closeBehavior === 'exit' }"><input type="radio" name="close-behavior" value="exit" :checked="closeBehavior === 'exit'" @change="updateCloseBehavior('exit')"><span><strong>直接关闭</strong><small>程序退出时同步断开联机核心和虚拟网卡</small></span></label></article></div>
-          <div v-else-if="settingsTab === 'network'" class="settings-grid"><article class="panel config-card"><h2>自动网络配置</h2><label>协调服务器 URL<input :value="state?.config.coordinator_url" readonly></label><div class="config-pair"><label>STUN 地址<input :value="state?.config.stun" readonly></label><label>中继地址<input :value="state?.config.relay" readonly></label></div><p>旧版默认地址会在启动时自动升级；只有自建部署才需要手工修改。</p></article><article class="panel network-overview"><h2>当前连接</h2><div v-if="networkErrorHint && ['error', 'transport_only'].includes(network?.status || '')" class="network-warning"><AppIcon name="alert" :size="17" /><span><strong>虚拟网卡未就绪</strong><small>{{ networkErrorHint }}</small></span></div><dl><div><dt>虚拟网卡状态</dt><dd :class="network?.status">{{ currentNetworkLabel }}</dd></div><div><dt>虚拟 IP</dt><dd>{{ network?.status === 'connected' ? network.virtual_ip || '正在分配' : '未启用' }}</dd></div><div><dt>P2P 直连数量</dt><dd>{{ network?.direct_peers || 0 }}</dd></div><div><dt>P2P 打洞地址</dt><dd>{{ currentDirectEndpointLabel }}</dd></div><div><dt>中继回退</dt><dd>{{ network?.relay_available ? '服务器已确认' : '未确认可达' }}</dd></div></dl></article></div>
+          <div v-else-if="settingsTab === 'network'" class="settings-grid"><article class="panel config-card"><h2>自动网络配置</h2><label>协调服务器 URL<input :value="state?.config.coordinator_url" readonly></label><div class="config-pair"><label>STUN 地址<input :value="state?.config.stun" readonly></label><label>中继地址<input :value="state?.config.relay" readonly></label></div><p>旧版默认地址会在启动时自动升级；只有自建部署才需要手工修改。</p></article><article class="panel network-overview"><h2>当前连接</h2><div v-if="networkErrorHint && ['error', 'transport_only'].includes(network?.status || '')" class="network-warning"><AppIcon name="alert" :size="17" /><span><strong>虚拟网卡未就绪</strong><small>{{ networkErrorHint }}</small></span></div><dl><div><dt>虚拟网卡状态</dt><dd :class="network?.status">{{ currentNetworkLabel }}</dd></div><div><dt>虚拟 IP</dt><dd>{{ network?.status === 'connected' ? network.virtual_ip || '正在分配' : '未启用' }}</dd></div><div><dt>P2P 直连数量</dt><dd>{{ network?.direct_peers || 0 }}</dd></div><div><dt>标准 ICE</dt><dd>{{ iceConnectedCount ? `${iceConnectedCount} 条已连接` : '正在检查候选路径' }}</dd></div><div><dt>P2P 打洞地址</dt><dd>{{ currentDirectEndpointLabel }}</dd></div><div><dt>路由器端口映射</dt><dd>{{ portMappingLabel }}</dd></div><div><dt>Windows 防火墙</dt><dd>{{ state?.firewall?.rule_present ? '专用 UDP 规则正常' : state?.firewall?.error || '需要修复' }}</dd></div><div><dt>中继回退</dt><dd>{{ selectedRelayPath ? `${selectedRelayPath.region || '默认地区'} · ${selectedRelayPath.transport.toUpperCase()}` : network?.relay_available ? '服务器已确认' : '未确认可达' }}</dd></div></dl></article><article v-if="network?.relay_paths?.length" class="panel relay-score-card"><header><div><h2>实时中继线路评分</h2><p>综合延迟、抖动、丢包、传输方式和优先级自动选择；小幅波动不会频繁切线。</p></div><span>{{ selectedRelayPath ? `当前 ${selectedRelayPath.id}` : '等待健康线路' }}</span></header><div class="relay-score-list"><article v-for="path in network.relay_paths" :key="path.id" :class="{ selected: path.selected, unavailable: !path.available }"><i>{{ path.transport.toUpperCase() }}</i><span><strong>{{ path.region || '默认地区' }} · {{ path.id }}</strong><small>{{ path.address }}</small></span><em><strong>{{ path.score >= 0 ? path.score.toFixed(1) : '—' }}</strong><small>{{ relayQuality(path) }}</small></em></article></div></article><article class="panel repair-card"><span class="repair-icon"><AppIcon name="settings" :size="22" /></span><div><h2>修复 Windows 防火墙</h2><p>只为当前 client.exe 重建 UDP 入站和 NAT 穿透规则；不会关闭防火墙、开放固定端口或删除其他程序规则。</p><small>{{ state?.firewall?.rule_present ? '规则已启用并绑定当前程序路径。' : state?.firewall?.error || '检测到规则缺失或路径已变化。' }}</small></div><button class="button primary" :disabled="busy || !preflight?.administrator || state?.firewall?.rule_present" @click="repairFirewallRules">{{ state?.firewall?.rule_present ? '无需修复' : '一键修复' }}</button></article><article class="panel repair-card"><span class="repair-icon"><AppIcon name="settings" :size="22" /></span><div><h2>修复虚拟网卡</h2><p>停止本程序网络，检查固定网卡身份、官方 Wintun 驱动和数据环，清理 VirtualLAN 的旧 IP 与 Minecraft 路由，然后自动恢复连接。</p><small>{{ repairSummary || '只处理 VirtualLAN，不会删除 UU、VPN 或其他软件的虚拟网卡。' }}</small></div><button class="button primary" :disabled="busy || !preflight?.administrator" @click="repairVirtualAdapter">{{ busy && network?.status === 'repairing' ? '正在修复…' : '开始修复' }}</button></article></div>
           <div v-else class="logs-layout"><article class="panel diagnostics-summary"><h2>诊断摘要</h2><div><span>运行状态<strong>{{ network?.status }}</strong></span><span>虚拟 IP<strong>{{ network?.status === 'connected' ? network.virtual_ip || '正在分配' : '未启用' }}</strong></span><span>直连路径<strong>{{ network?.direct_peers || 0 }}</strong></span><span>打洞地址<strong>{{ currentDirectEndpointLabel }}</strong></span><span>中继状态<strong>{{ network?.relay_available ? '服务器已确认' : '未确认可达' }}</strong></span></div></article><article class="panel log-console"><header><h2>网络日志</h2><span>只用于排查连接问题</span></header><pre>{{ network?.logs?.join('\n') || '等待连接…' }}</pre></article></div>
         </section>
         </div>

@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -15,6 +17,143 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+const virtualLANFirewallRule = "Virtual LAN Encrypted Network"
+
+var runFirewallPowerShell = runEncodedPowerShell
+var runUpdateSignaturePowerShell = runUpdateSignatureCheck
+var startUpdateInstaller = func(path string) error { return exec.Command(path).Start() }
+
+func platformFirewall(ctx context.Context, program string, repair bool) (FirewallReport, error) {
+	absolute, err := filepath.Abs(program)
+	if err != nil {
+		return FirewallReport{}, err
+	}
+	info, err := os.Stat(absolute)
+	if err != nil || info.IsDir() || !strings.EqualFold(filepath.Base(absolute), "client.exe") {
+		return FirewallReport{}, errors.New("firewall target must be the existing client.exe")
+	}
+	script := firewallCheckScript
+	if repair {
+		script = firewallRepairScript + "\n" + firewallCheckScript
+	}
+	output, err := runFirewallPowerShell(ctx, script, absolute)
+	if err != nil {
+		return FirewallReport{}, err
+	}
+	var report FirewallReport
+	if err := json.Unmarshal(output, &report); err != nil {
+		return FirewallReport{}, fmt.Errorf("decode firewall report: %w", err)
+	}
+	report.Program = absolute
+	report.RuleName = virtualLANFirewallRule
+	report.NeedsRepair = report.FirewallEnabled && !report.RulePresent
+	return report, nil
+}
+
+const firewallRepairScript = `$ErrorActionPreference = 'Stop'
+$name = 'Virtual LAN Encrypted Network'
+$program = [IO.Path]::GetFullPath($env:VIRTUAL_LAN_FIREWALL_PROGRAM)
+Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+New-NetFirewallRule -DisplayName $name -Group 'Virtual LAN' -Direction Inbound -Action Allow -Enabled True -Profile Any -Program $program -Protocol UDP -EdgeTraversalPolicy Allow | Out-Null`
+
+const firewallCheckScript = `$ErrorActionPreference = 'Stop'
+$name = 'Virtual LAN Encrypted Network'
+$program = [IO.Path]::GetFullPath($env:VIRTUAL_LAN_FIREWALL_PROGRAM)
+$enabled = @((Get-NetFirewallProfile -ErrorAction Stop) | Where-Object Enabled).Count -gt 0
+$present = $false
+foreach ($rule in @(Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue)) {
+  $app = $rule | Get-NetFirewallApplicationFilter
+  $port = $rule | Get-NetFirewallPortFilter
+  $ruleProgram = ''
+  if ($app -and $app.Program -and $app.Program -ne 'Any') {
+    try { $ruleProgram = [IO.Path]::GetFullPath($app.Program) } catch { $ruleProgram = '' }
+  }
+  if ($rule.Enabled -eq 'True' -and $rule.Direction -eq 'Inbound' -and $rule.Action -eq 'Allow' -and
+      $ruleProgram -eq $program -and $port -and $port.Protocol -eq 'UDP') { $present = $true }
+}
+[pscustomobject]@{supported=$true; firewall_enabled=$enabled; rule_present=$present; needs_repair=($enabled -and -not $present)} | ConvertTo-Json -Compress`
+
+func runEncodedPowerShell(ctx context.Context, script, program string) ([]byte, error) {
+	encoded := base64.StdEncoding.EncodeToString([]byte(stringsToUTF16LE(script)))
+	command := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded)
+	command.Env = append(os.Environ(), "VIRTUAL_LAN_FIREWALL_PROGRAM="+program)
+	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	output, err := command.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return nil, fmt.Errorf("Windows firewall command failed: %s", strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return nil, err
+	}
+	return output, nil
+}
+
+func stringsToUTF16LE(value string) string {
+	encoded, _ := syscall.UTF16FromString(value)
+	if len(encoded) > 0 {
+		encoded = encoded[:len(encoded)-1]
+	}
+	bytes := make([]byte, len(encoded)*2)
+	for index, unit := range encoded {
+		bytes[index*2] = byte(unit)
+		bytes[index*2+1] = byte(unit >> 8)
+	}
+	return string(bytes)
+}
+
+func verifyUpdateInstaller(ctx context.Context, installerPath string) error {
+	absolute, err := filepath.Abs(installerPath)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(absolute)
+	if err != nil || info.IsDir() || !strings.EqualFold(filepath.Ext(absolute), ".exe") {
+		return errors.New("update installer is not an existing executable")
+	}
+	output, err := runUpdateSignaturePowerShell(ctx, absolute)
+	if err != nil {
+		return err
+	}
+	var result struct {
+		Status  string `json:"status"`
+		Subject string `json:"subject"`
+	}
+	if err := json.Unmarshal(output, &result); err != nil {
+		return fmt.Errorf("decode Authenticode report: %w", err)
+	}
+	if !strings.EqualFold(result.Status, "Valid") || strings.TrimSpace(result.Subject) == "" {
+		return fmt.Errorf("Authenticode status is %s", result.Status)
+	}
+	return nil
+}
+
+func runUpdateSignatureCheck(ctx context.Context, installerPath string) ([]byte, error) {
+	script := `$ErrorActionPreference = 'Stop'
+$signature = Get-AuthenticodeSignature -LiteralPath $env:VIRTUAL_LAN_UPDATE_PATH
+[pscustomobject]@{status=$signature.Status.ToString(); subject=if ($signature.SignerCertificate) {$signature.SignerCertificate.Subject} else {''}} | ConvertTo-Json -Compress`
+	encoded := base64.StdEncoding.EncodeToString([]byte(stringsToUTF16LE(script)))
+	command := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded)
+	command.Env = append(os.Environ(), "VIRTUAL_LAN_UPDATE_PATH="+installerPath)
+	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	output, err := command.Output()
+	if err != nil {
+		return nil, fmt.Errorf("inspect installer signature: %w", err)
+	}
+	return output, nil
+}
+
+func launchUpdateInstaller(installerPath string) error {
+	absolute, err := filepath.Abs(installerPath)
+	if err != nil {
+		return err
+	}
+	if err := verifyUpdateInstaller(context.Background(), absolute); err != nil {
+		return err
+	}
+	return startUpdateInstaller(absolute)
+}
 
 func elevateIfNeeded() (bool, error) {
 	shell32 := syscall.NewLazyDLL("shell32.dll")

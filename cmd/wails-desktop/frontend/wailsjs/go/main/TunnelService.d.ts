@@ -4,3 +4,5 @@
 export function Connect(arg1:string):Promise<string>;
 
 export function Disconnect():Promise<string>;
+
+export function Repair():Promise<string>;

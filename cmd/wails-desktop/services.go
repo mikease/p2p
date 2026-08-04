@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"net/url"
+	"time"
 )
 
 type SettingsService struct{ gateway *Gateway }
@@ -28,6 +29,21 @@ func (s *SettingsService) Logout() (string, error) {
 }
 func (s *SettingsService) RemoveDevice(payload string) (string, error) {
 	return s.gateway.Call(http.MethodPost, "/api/devices/remove", payload)
+}
+func (s *SettingsService) Firewall() (string, error) {
+	return s.gateway.Call(http.MethodGet, "/api/firewall", "")
+}
+func (s *SettingsService) RepairFirewall() (string, error) {
+	return s.gateway.Call(http.MethodPost, "/api/firewall/repair", "{}")
+}
+func (s *SettingsService) Update() (string, error) {
+	return s.gateway.Call(http.MethodGet, "/api/update", "")
+}
+func (s *SettingsService) CheckUpdate() (string, error) {
+	return s.gateway.CallWithTimeout(http.MethodPost, "/api/update/check", "{}", 6*time.Minute)
+}
+func (s *SettingsService) InstallUpdate() (string, error) {
+	return s.gateway.CallWithTimeout(http.MethodPost, "/api/update/install", "{}", 30*time.Second)
 }
 
 type RoomService struct{ gateway *Gateway }
@@ -90,6 +106,9 @@ func (s *TunnelService) Connect(payload string) (string, error) {
 }
 func (s *TunnelService) Disconnect() (string, error) {
 	return s.gateway.Call(http.MethodPost, "/api/network/disconnect", "{}")
+}
+func (s *TunnelService) Repair() (string, error) {
+	return s.gateway.CallWithTimeout(http.MethodPost, "/api/network/repair", "{}", 35*time.Second)
 }
 
 type FileTransferService struct{ gateway *Gateway }

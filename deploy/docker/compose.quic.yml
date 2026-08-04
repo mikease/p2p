@@ -1,0 +1,19 @@
+services:
+  relay:
+    command:
+      - /app/relay-server
+      - -listen=:3479
+      - -http-listen=:8081
+      - -quic-listen=:3480
+      - -quic-cert=/run/certs/quic.crt
+      - -quic-key=/run/certs/quic.key
+      - -region=${VIRTUAL_LAN_RELAY_REGION:-default}
+      - -ticket-ttl=${VIRTUAL_LAN_TICKET_TTL:-10m}
+      - -ticket-introspection-url=http://coordinator:8080/v1/tickets/introspect
+      - -bandwidth-rate=${VIRTUAL_LAN_RELAY_RATE:-33554432}
+      - -bandwidth-burst=${VIRTUAL_LAN_RELAY_BURST:-4194304}
+    ports:
+      - "${VIRTUAL_LAN_RELAY_QUIC_PORT:-3480}:3480/udp"
+    volumes:
+      - "${VIRTUAL_LAN_QUIC_CERT_PATH:?set VIRTUAL_LAN_QUIC_CERT_PATH}:/run/certs/quic.crt:ro"
+      - "${VIRTUAL_LAN_QUIC_KEY_PATH:?set VIRTUAL_LAN_QUIC_KEY_PATH}:/run/certs/quic.key:ro"

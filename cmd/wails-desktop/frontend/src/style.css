@@ -792,6 +792,26 @@ select { cursor: pointer; }
 .config-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .config-card p { color: var(--muted); font-size: 9px; line-height: 1.55; }
 .network-overview dl { padding: 0; }
+.relay-score-card { grid-column: 1 / -1; }
+.relay-score-card > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
+.relay-score-card > header p { margin: 5px 0 0; color: var(--muted); font-size: 9px; }
+.relay-score-card > header > span { color: var(--primary); font-size: 9px; white-space: nowrap; }
+.relay-score-list { display: grid; gap: 7px; }
+.relay-score-list article { display: grid; grid-template-columns: 54px minmax(0, 1fr) minmax(150px, auto); align-items: center; gap: 11px; padding: 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-2); }
+.relay-score-list article.selected { border-color: color-mix(in srgb, var(--success) 48%, var(--line)); background: color-mix(in srgb, var(--success) 8%, var(--surface-2)); }
+.relay-score-list article.unavailable { opacity: .6; }
+.relay-score-list > article > i { padding: 5px 7px; border-radius: 6px; color: var(--primary); background: var(--primary-soft); font-size: 8px; font-style: normal; text-align: center; }
+.relay-score-list span, .relay-score-list em { min-width: 0; display: grid; gap: 3px; font-style: normal; }
+.relay-score-list span strong, .relay-score-list em strong { font-size: 10px; }
+.relay-score-list span small, .relay-score-list em small { color: var(--muted); font-size: 8px; overflow-wrap: anywhere; }
+.relay-score-list em { text-align: right; }
+.repair-card { grid-column: 1 / -1; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 15px; }
+.repair-icon { width: 44px; height: 44px; display: grid; place-items: center; border-radius: 11px; color: var(--primary); background: var(--primary-soft); }
+.repair-card > div { min-width: 0; }
+.repair-card h2 { margin-bottom: 7px; }
+.repair-card p { margin: 0 0 6px; color: var(--muted); font-size: 10px; line-height: 1.6; }
+.repair-card small { display: block; color: var(--success); font-size: 9px; line-height: 1.5; overflow-wrap: anywhere; }
+.repair-card .button { min-width: 96px; }
 .logs-layout { display: grid; gap: 13px; }
 .diagnostics-summary > div { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
 .diagnostics-summary span { min-height: 63px; padding: 11px; display: flex; flex-direction: column; justify-content: space-between; border-radius: 9px; color: var(--muted); background: var(--surface-2); font-size: 8px; }
@@ -1454,6 +1474,8 @@ textarea {
   .chat-hub-nav > div { width: 100%; }
   .chat-hub-nav button { flex: 1; padding-inline: 7px; }
   .link-toolbar > div { grid-template-columns: minmax(0, 1fr); }
+  .repair-card { grid-template-columns: auto minmax(0, 1fr); }
+  .repair-card .button { grid-column: 1 / -1; justify-self: stretch; }
 }
 
 /* Chat is a two-level space: room lobby first, conversation second. */
@@ -1539,6 +1561,21 @@ textarea {
 .voice-recipient-grid button > i { width: 22px; height: 22px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 50%; color: #fff; font-style: normal; }
 .voice-recipient-grid button.selected > i { border-color: var(--primary); background: var(--primary); }
 .voice-dialer > footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 22px; border-top: 1px solid var(--line-soft); background: var(--surface-2); color: var(--muted); font-size: 9px; }
+
+.game-profile-card { margin-bottom: 14px; padding: 15px 17px; }
+.game-profile-card > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
+.game-profile-card > header h2 { margin: 0 0 3px; font-size: 13px; }
+.game-profile-card > header p { margin: 0; color: var(--muted); font-size: 9px; }
+.game-profile-card > header > span { color: var(--primary); font-size: 9px; white-space: nowrap; }
+.game-profile-card > div { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 7px; }
+.game-profile-card > div > article { display: flex; align-items: flex-start; gap: 8px; min-width: 0; padding: 10px; border: 1px solid var(--line-soft); border-radius: 7px; background: var(--surface-2); }
+.game-profile-card article > i { width: 7px; height: 7px; margin-top: 4px; border-radius: 50%; background: var(--muted); }
+.game-profile-card article.ready > i { background: var(--success); box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 12%, transparent); }
+.game-profile-card article > span { min-width: 0; display: flex; flex: 1; flex-direction: column; gap: 2px; }
+.game-profile-card article small { color: var(--muted); font-size: 8px; }
+.game-profile-card article em { color: var(--primary); font-size: 8px; font-style: normal; }
+.game-profile-card article > b { color: var(--muted); font-size: 8px; white-space: nowrap; }
+.game-profile-card article.ready > b { color: var(--success); }
 
 @media (max-width: 860px) {
   .chat-conversation-only { grid-template-columns: minmax(0, 1fr); }

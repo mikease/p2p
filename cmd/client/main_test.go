@@ -15,10 +15,12 @@ import (
 	"time"
 
 	"virtual-lan/client/device"
+	"virtual-lan/client/gameprofile"
 	"virtual-lan/client/routing"
 	"virtual-lan/control/protocol"
 	"virtual-lan/transport/packet"
 	"virtual-lan/transport/pathmanager"
+	"virtual-lan/transport/relaypath"
 	"virtual-lan/transport/stun"
 	"virtual-lan/tunnel/secure"
 )
@@ -63,10 +65,26 @@ func TestHeartbeatQueuesVirtualAdapterWork(t *testing.T) {
 	}
 }
 
+func TestStatusPeerSnapshotStripsICECredentials(t *testing.T) {
+	peers := []protocol.Peer{{
+		NodeID: "bob", Candidates: []protocol.Candidate{{Type: "host", Addr: "192.0.2.1:1234"}},
+		ICE:       &protocol.ICESession{Generation: "g", Ufrag: "u", Password: "secret", Candidates: []string{"candidate"}},
+		ICEOffers: map[string]protocol.ICESession{"alice": {Generation: "g", Ufrag: "u", Password: "secret"}},
+	}}
+	got := statusPeerSnapshot(peers)
+	if len(got) != 1 || got[0].ICE != nil || got[0].ICEOffers != nil {
+		t.Fatalf("ICE credentials remained in status: %#v", got)
+	}
+	got[0].Candidates[0].Addr = "changed"
+	if peers[0].Candidates[0].Addr == "changed" {
+		t.Fatal("status snapshot aliases peer candidates")
+	}
+}
+
 func TestWireGuardMTUFitsRelayedDatagramBudget(t *testing.T) {
 	a := &app{
 		room: "game-1", nodeID: "0123456789abcdef",
-		token: "local-development-only", relay: &net.UDPAddr{},
+		token: "local-development-only", relays: map[string]*relayRuntime{"udp-1": {}},
 	}
 	mtu, err := a.wireGuardMTU()
 	if err != nil {
@@ -115,8 +133,9 @@ func TestWireGuardCarrierUsesRelayFallback(t *testing.T) {
 	relay := listenTestUDP(t)
 	a := &app{
 		room: "room", nodeID: "alice", token: "secret", conn: sender,
-		relay: relay.LocalAddr().(*net.UDPAddr), paths: pathmanager.New(time.Minute),
+		paths: pathmanager.New(time.Minute),
 	}
+	configureTestUDPRelay(a, relay.LocalAddr().(*net.UDPAddr))
 	want := []byte{5, 6, 7, 8}
 	if err := a.sendWireGuard("bob", want); err != nil {
 		t.Fatal(err)
@@ -205,8 +224,9 @@ func TestExpiredDirectPathFallsBackToRelay(t *testing.T) {
 	relay := listenTestUDP(t)
 	a := &app{
 		room: "room", nodeID: "alice", token: "secret", conn: sender,
-		relay: relay.LocalAddr().(*net.UDPAddr), paths: pathmanager.New(-time.Second),
+		paths: pathmanager.New(-time.Second),
 	}
+	configureTestUDPRelay(a, relay.LocalAddr().(*net.UDPAddr))
 	a.paths.Observe("bob", staleDirect.LocalAddr().(*net.UDPAddr), 0)
 	if err := a.sendWireGuard("bob", []byte{9, 8, 7}); err != nil {
 		t.Fatal(err)
@@ -227,7 +247,7 @@ func TestClassifyTUNPacketDiscardsNonIPv4WithoutClosingWireGuard(t *testing.T) {
 		{0x60, 0, 0, 0}, // IPv6 traffic emitted by Windows on the adapter.
 		{0x45},          // Truncated IPv4 packet.
 	} {
-		targets, fanout, discard, err := classifyTUNPacket(table, packet)
+		targets, fanout, discard, err := classifyTUNPacket(table, nil, packet)
 		if err != nil || !discard || fanout || len(targets) != 0 {
 			t.Fatalf("targets=%v fanout=%v discard=%v err=%v", targets, fanout, discard, err)
 		}
@@ -239,15 +259,27 @@ func TestClassifyTUNPacketFansOutMinecraftLANAnnouncement(t *testing.T) {
 	if err := table.Update("10.231.0.1", "10.231.0.0/24", []protocol.Peer{{NodeID: "bob", VirtualIP: "10.231.0.2"}}); err != nil {
 		t.Fatal(err)
 	}
-	announcement := make([]byte, 20)
+	announcement := make([]byte, 28)
 	announcement[0] = 0x45
-	announcement[2], announcement[3] = 0, 20
+	announcement[2], announcement[3] = 0, 28
+	announcement[9] = 17
 	copy(announcement[12:16], []byte{10, 231, 0, 1})
 	copy(announcement[16:20], []byte{224, 0, 2, 60})
+	announcement[22], announcement[23] = 0x11, 0x5d
+	announcement[24], announcement[25] = 0, 8
+	profiles, err := gameprofile.Parse("minecraft-java")
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	targets, fanout, discard, err := classifyTUNPacket(table, announcement)
+	targets, fanout, discard, err := classifyTUNPacket(table, profiles, announcement)
 	if err != nil || discard || !fanout || len(targets) != 1 || targets[0] != "bob" {
 		t.Fatalf("targets=%v fanout=%v discard=%v err=%v", targets, fanout, discard, err)
+	}
+	announcement[23]++
+	targets, fanout, discard, err = classifyTUNPacket(table, profiles, announcement)
+	if err != nil || !discard || fanout || len(targets) != 0 {
+		t.Fatalf("unauthorized discovery targets=%v fanout=%v discard=%v err=%v", targets, fanout, discard, err)
 	}
 }
 
@@ -330,38 +362,40 @@ func TestParseSTUNServersDeduplicatesCommaSemicolonAndWhitespace(t *testing.T) {
 }
 
 func TestRelayAvailabilityRequiresRecentAcknowledgement(t *testing.T) {
-	a := &app{relay: &net.UDPAddr{IP: net.ParseIP("192.0.2.50"), Port: 3479}}
+	endpoint := relaypath.Endpoint{ID: "udp-1", Transport: relaypath.TransportUDP, Address: "192.0.2.50:3479"}
+	a := &app{relays: map[string]*relayRuntime{endpoint.ID: {endpoint: endpoint, udp: &net.UDPAddr{IP: net.ParseIP("192.0.2.50"), Port: 3479}}}, relayPaths: relaypath.New([]relaypath.Endpoint{endpoint}, 12*time.Second)}
 	if a.relayAvailable() {
 		t.Fatal("configured relay was reported available before acknowledgement")
 	}
-	a.observeRelayAck("udp")
+	a.relayPaths.Probe(endpoint.ID, time.Now().Add(-20*time.Millisecond))
+	a.observeRelayAck(endpoint.ID)
 	if !a.relayAvailable() {
 		t.Fatal("recent relay acknowledgement was not reported available")
 	}
-	a.relayMu.Lock()
-	a.relayLastAck = time.Now().Add(-13 * time.Second)
-	a.relayMu.Unlock()
+	a.relayPaths.Ack(endpoint.ID, time.Now().Add(-13*time.Second))
 	if a.relayAvailable() {
 		t.Fatal("expired relay acknowledgement remained available")
 	}
 }
 
 func TestParseRelayServersSupportsUDPAndWebSocketFallback(t *testing.T) {
-	udpAddress, webSocketURL, err := parseRelayServers("192.0.2.50:3479, wss://relay.example.test/v1/relay")
+	endpoints, runtimes, err := parseRelayEndpoints("192.0.2.50:3479, wss://relay.example.test/v1/relay")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if udpAddress == nil || udpAddress.String() != "192.0.2.50:3479" || webSocketURL != "wss://relay.example.test/v1/relay" {
-		t.Fatalf("unexpected relay endpoints: udp=%v websocket=%q", udpAddress, webSocketURL)
+	if len(endpoints) != 2 || runtimes[endpoints[0].ID].udp.String() != "192.0.2.50:3479" || endpoints[1].Address != "wss://relay.example.test/v1/relay" {
+		t.Fatalf("unexpected relay endpoints: endpoints=%#v runtimes=%#v", endpoints, runtimes)
 	}
 }
 
 func TestRelayAvailabilityAcceptsRecentWebSocketAcknowledgement(t *testing.T) {
-	a := &app{relayWSURL: "wss://relay.example.test/v1/relay"}
+	endpoint := relaypath.Endpoint{ID: "wss-1", Transport: relaypath.TransportWSS, Address: "wss://relay.example.test/v1/relay"}
+	a := &app{relays: map[string]*relayRuntime{endpoint.ID: {endpoint: endpoint}}, relayPaths: relaypath.New([]relaypath.Endpoint{endpoint}, 12*time.Second)}
 	if a.relayAvailable() {
 		t.Fatal("configured WebSocket relay was reported available before acknowledgement")
 	}
-	a.observeRelayAck("wss")
+	a.relayPaths.Probe(endpoint.ID, time.Now().Add(-20*time.Millisecond))
+	a.observeRelayAck(endpoint.ID)
 	if !a.relayAvailable() {
 		t.Fatal("recent WebSocket relay acknowledgement was not reported available")
 	}
@@ -371,19 +405,21 @@ func TestPeerTransportPathReportsExactTransport(t *testing.T) {
 	online := protocol.Peer{NodeID: "peer", UpdatedAt: time.Now()}
 	offline := protocol.Peer{NodeID: "peer"}
 	for _, test := range []struct {
-		name             string
-		peer             protocol.Peer
-		direct, udp, wss bool
-		want             string
+		name      string
+		peer      protocol.Peer
+		direct    bool
+		relayPath string
+		want      string
 	}{
-		{name: "p2p", peer: online, direct: true, udp: true, wss: true, want: protocol.PeerPathP2P},
-		{name: "udp relay", peer: online, udp: true, wss: true, want: protocol.PeerPathUDPRelay},
-		{name: "wss relay", peer: online, wss: true, want: protocol.PeerPathWSSRelay},
+		{name: "p2p", peer: online, direct: true, relayPath: protocol.PeerPathWSSRelay, want: protocol.PeerPathP2P},
+		{name: "udp relay", peer: online, relayPath: protocol.PeerPathUDPRelay, want: protocol.PeerPathUDPRelay},
+		{name: "quic relay", peer: online, relayPath: protocol.PeerPathQUICRelay, want: protocol.PeerPathQUICRelay},
+		{name: "wss relay", peer: online, relayPath: protocol.PeerPathWSSRelay, want: protocol.PeerPathWSSRelay},
 		{name: "no path", peer: online, want: protocol.PeerPathOffline},
-		{name: "offline beats relay", peer: offline, udp: true, wss: true, want: protocol.PeerPathOffline},
+		{name: "offline beats relay", peer: offline, relayPath: protocol.PeerPathUDPRelay, want: protocol.PeerPathOffline},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := peerTransportPath(test.peer, test.direct, test.udp, test.wss); got != test.want {
+			if got := peerTransportPath(test.peer, test.direct, test.relayPath); got != test.want {
 				t.Fatalf("path=%q; want %q", got, test.want)
 			}
 		})
@@ -398,6 +434,12 @@ func listenTestUDP(t *testing.T) *net.UDPConn {
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 	return conn
+}
+
+func configureTestUDPRelay(a *app, address *net.UDPAddr) {
+	endpoint := relaypath.Endpoint{ID: "udp-1", Transport: relaypath.TransportUDP, Address: address.String()}
+	a.relays = map[string]*relayRuntime{endpoint.ID: {endpoint: endpoint, udp: address}}
+	a.relayPaths = relaypath.New([]relaypath.Endpoint{endpoint}, 12*time.Second)
 }
 
 func readTestPacket(t *testing.T, conn *net.UDPConn) packet.Packet {

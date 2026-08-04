@@ -5,12 +5,22 @@ export function Bootstrap():Promise<string>;
 
 export function CheckCoordinator(arg1:string):Promise<string>;
 
+export function CheckUpdate():Promise<string>;
+
+export function Firewall():Promise<string>;
+
+export function InstallUpdate():Promise<string>;
+
 export function Logout():Promise<string>;
 
 export function Preflight():Promise<string>;
 
 export function RemoveDevice(arg1:string):Promise<string>;
 
+export function RepairFirewall():Promise<string>;
+
 export function ResetPassword(arg1:string):Promise<string>;
 
 export function Setup(arg1:string):Promise<string>;
+
+export function Update():Promise<string>;

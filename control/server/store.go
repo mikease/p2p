@@ -104,10 +104,16 @@ func (s *Store) Heartbeat(req protocol.HeartbeatRequest) (protocol.HeartbeatResp
 	room[req.NodeID] = protocol.Peer{
 		NodeID: req.NodeID, Name: req.Name, PublicKey: req.PublicKey,
 		VirtualIP: virtualIP.String(), Candidates: req.Candidates, UpdatedAt: now,
+		ICEOffers: cloneICEOffers(req.ICEOffers),
 	}
 	peers := make([]protocol.Peer, 0, len(room)-1)
 	for id, peer := range room {
 		if id != req.NodeID {
+			if offer, ok := peer.ICEOffers[req.NodeID]; ok {
+				copyOffer := cloneICESession(offer)
+				peer.ICE = &copyOffer
+			}
+			peer.ICEOffers = nil
 			peers = append(peers, peer)
 		}
 	}
@@ -115,6 +121,22 @@ func (s *Store) Heartbeat(req protocol.HeartbeatRequest) (protocol.HeartbeatResp
 	return protocol.HeartbeatResponse{
 		VirtualIP: virtualIP.String(), Network: s.prefix.String(), Peers: peers,
 	}, nil
+}
+
+func cloneICEOffers(values map[string]protocol.ICESession) map[string]protocol.ICESession {
+	if len(values) == 0 {
+		return nil
+	}
+	result := make(map[string]protocol.ICESession, len(values))
+	for target, offer := range values {
+		result[target] = cloneICESession(offer)
+	}
+	return result
+}
+
+func cloneICESession(value protocol.ICESession) protocol.ICESession {
+	value.Candidates = append([]string(nil), value.Candidates...)
+	return value
 }
 
 func (s *Store) virtualIP(room, nodeID string, now time.Time) (netip.Addr, error) {
