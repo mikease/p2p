@@ -42,7 +42,7 @@
             <div><i id="setupAdminDot"></i><span><strong>管理员权限</strong><small id="setupAdminText">正在检测…</small></span></div>
             <div><i class="ready"></i><span><strong>防火墙提示</strong><small>Windows 弹出联网提示时请选择“允许访问”</small></span></div>
           </div>
-          <details class="advanced-setup"><summary>高级网络设置</summary><div class="field-row"><label>STUN 地址（逗号分隔）<input name="stun" value="38.76.183.75:3478,stun.l.google.com:19302,global.stun.twilio.com:3478"></label><label>中继地址（UDP、QUIC、WSS 逗号分隔）<input name="relay" value="38.76.183.75:3479,wss://shuan.space/v1/relay"></label></div><label>虚拟网卡名称<input name="tun_name" value="VirtualLAN"></label></details>
+          <details class="advanced-setup"><summary>高级网络设置</summary><div class="field-row"><label>STUN 地址（逗号分隔）<input name="stun" value="node.shuan.space:3478,stun.l.google.com:19302,global.stun.twilio.com:3478"></label><label>中继地址（UDP、QUIC、WSS 逗号分隔）<input name="relay" value="udp://node.shuan.space:3479?id=server-103-udp&amp;region=primary,quic://node.shuan.space:3480?id=server-103-quic&amp;region=primary,wss://shuan.space/v1/relay?id=server-103-wss&amp;region=primary"></label></div><label>虚拟网卡名称<input name="tun_name" value="VirtualLAN"></label></details>
           <div class="setup-actions"><button class="ghost-button" type="button" data-setup-back>返回</button><div><button id="setupRecheckButton" class="ghost-button" type="button">重新检测</button><button class="primary-button" type="button" data-setup-next>下一步</button></div></div>
         </div>
         <div class="setup-step hidden" data-setup-step="4">

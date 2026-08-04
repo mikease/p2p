@@ -42,7 +42,7 @@ const checkingServer = ref(false)
 const setupAccountStatus = ref<'idle' | 'checking' | 'verified' | 'failed'>('idle')
 const setupAccountMessage = ref('ç­‰å¾…éªŒè¯è´¦å·')
 const setupVerified = ref(false)
-const setup = reactive({ coordinator_url: 'https://shuan.space', deployment_token: '', username: '', stun: '38.76.183.75:3478,stun.l.google.com:19302,global.stun.twilio.com:3478', relay: '38.76.183.75:3479,wss://shuan.space/v1/relay', tun_name: 'VirtualLAN' })
+const setup = reactive({ coordinator_url: 'https://shuan.space', deployment_token: '', username: '', stun: 'node.shuan.space:3478,stun.l.google.com:19302,global.stun.twilio.com:3478', relay: 'udp://node.shuan.space:3479?id=server-103-udp&region=primary,quic://node.shuan.space:3480?id=server-103-quic&region=primary,wss://shuan.space/v1/relay?id=server-103-wss&region=primary', tun_name: 'VirtualLAN' })
 let setupHydrated = false
 
 const showCreate = ref(false)
@@ -265,757 +265,15 @@ async function initialise() {
     if (!ready) throw new Error('è”æœºæ ¸å¿ƒå¯åŠ¨è¶…æ—¶ï¼Œè¯·é‡æ–°å¯åŠ¨ç¨‹åºæˆ–æ£€æŸ¥å®‰å…¨è½¯ä»¶æ‹¦æˆª')
     await refresh(true)
     if (!state.value) throw new Error(serviceError.value || 'æ— æ³•è¯»å–è”æœºå¤§å…çŠ¶æ€')
-    preflight.value = await backend.preflight()
-    if (activePage.value === 'chat') { await loadMessages(); await loadFiles() }
-  } catch (error) {
-    if (request === startupSequence) serviceError.value = errorText(error)
-  } finally {
-    const remaining = visualPreview ? 0 : 850 - (performance.now() - startedAt)
-    if (remaining > 0) await wait(remaining)
-    if (request === startupSequence) loading.value = false
-  }
-}
-
-async function updateCloseBehavior(behavior: 'background' | 'exit') {
-  const previous = closeBehavior.value
-  closeBehavior.value = behavior
-  try {
-    await backend.setCloseBehavior(behavior)
-    notify(behavior === 'background' ? 'å…³é—­çª—å£åå°†åœ¨ç³»ç»Ÿæ‰˜ç›˜ç»§ç»­è¿è¡Œ' : 'å…³é—­çª—å£åå°†æ–­å¼€ç½‘ç»œå¹¶é€€å‡ºç¨‹åº')
-  } catch (error) {
-    closeBehavior.value = previous
-    notify(errorText(error), true)
-  }
-}
-
-function closeWindow() { Quit() }
-
-async function connectRoomAutomatically(roomID: string) {
-  if (state.value?.network.status === 'stopped' || !state.value?.network.status) await backend.connect(roomID)
-}
-
-function openFileTransfer(userID = '') {
-  fileRecipient.value = userID
-  showFileTransfer.value = true
-  void loadFiles()
-}
-
-function openVoiceDialer(userID = '') {
-  voiceRecipients.value = userID ? [userID] : []
-  showVoiceDialer.value = true
-}
-
-function toggleVoiceRecipient(userID: string) {
-  voiceRecipients.value = voiceRecipients.value.includes(userID) ? voiceRecipients.value.filter(id => id !== userID) : [...voiceRecipients.value, userID]
-}
-
-async function callSelectedMembers() {
-  if (!selectedVoiceUsers.value.length) return
-  showVoiceDialer.value = false
-  await voice.startGroupCall(selectedVoiceUsers.value)
-}
-
-async function createRoom() {
-  if (!roomName.value.trim()) return
-  busy.value = true
-  try {
-    const room = await backend.createRoom(roomName.value.trim())
-    selectedRoomId.value = room.id
-    showCreate.value = false
-    roomName.value = ''
-    activePage.value = 'chat'
-    chatView.value = 'rooms'
-    await refresh()
-    await connectRoomAutomatically(room.id)
-    await refresh()
-    notify('æˆ¿é—´åˆ›å»ºæˆåŠŸï¼Œå…¨å±€è™šæ‹Ÿç½‘ç»œä¿æŒè¿æ¥')
-  } catch (error) { notify(errorText(error), true) } finally { busy.value = false }
-}
-
-async function joinRoom() {
-  if (!inviteCode.value.trim()) return
-  busy.value = true
-  try {
-    const room = await backend.joinRoom(inviteCode.value.trim().toUpperCase())
-    selectedRoomId.value = room.id
-    showJoin.value = false
-    inviteCode.value = ''
-    activePage.value = 'chat'
-    chatView.value = 'rooms'
-    await refresh()
-    await connectRoomAutomatically(room.id)
-    await refresh()
-    notify('å·²åŠ å…¥æˆ¿é—´ï¼Œå…¨å±€è™šæ‹Ÿç½‘ç»œä¿æŒè¿æ¥')
-  } catch (error) { notify(errorText(error), true) } finally { busy.value = false }
-}
-
-async function searchFriends() {
-  if (!friendQuery.value.trim()) { friendResults.value = []; return }
-  try {
-    const result = await backend.searchFriends(friendQuery.value.trim())
-    const unavailable = new Set([
-      ...(snapshot.value?.friends || []).map(user => user.id),
-      ...(snapshot.value?.incoming || []).map(request => request.user.id),
-      ...(snapshot.value?.outgoing || []).map(request => request.user.id),
-    ])
-    friendResults.value = (result.users || []).filter((user: UserView) => user.id !== snapshot.value?.me.id && !unavailable.has(user.id))
-  } catch (error) { notify(errorText(error), true) }
-}
-
-async function requestFriend(username: string) {
-  busy.value = true
-  try {
-    await backend.requestFriend(username)
-    friendResults.value = friendResults.value.filter(user => user.username !== username)
-    await refresh()
-    notify('å¥½å‹ç”³è¯·å·²å‘é€')
-  } catch (error) { notify(errorText(error), true) } finally { busy.value = false }
-}
-
-async function acceptFriend(id: string) {
-  try { await backend.acceptFriend(id); await refresh(); notify('å·²æ·»åŠ å¥½å‹') }
-  catch (error) { notify(errorText(error), true) }
-}
-
-async function removeFriend(friend: UserView) {
-  if (!window.confirm(`ç¡®å®šåˆ é™¤å¥½å‹â€œ${friend.display_name}â€å—ï¼Ÿ\n\nä½ ä»¬å…±åŒåŠ å…¥çš„æˆ¿é—´ä¸ä¼šè¢«è‡ªåŠ¨é€€å‡ºã€‚`)) return
-  try { await backend.removeFriend(friend.id); await refresh(); notify('å¥½å‹å·²åˆ é™¤') }
-  catch (error) { notify(errorText(error), true) }
-}
-
-async function removeFriendRequest(id: string, incoming: boolean) {
-  const action = incoming ? 'æ‹’ç»' : 'å–æ¶ˆ'
-  if (!window.confirm(`ç¡®å®š${action}è¿™æ¡å¥½å‹ç”³è¯·å—ï¼Ÿ`)) return
-  try { await backend.removeFriendRequest(id); await refresh(); notify(incoming ? 'å·²æ‹’ç»å¥½å‹ç”³è¯·' : 'å·²å–æ¶ˆå¥½å‹ç”³è¯·') }
-  catch (error) { notify(errorText(error), true) }
-}
-
-async function inviteFriend(userId: string) {
-  if (!selectedRoom.value) return
-  try {
-    await backend.inviteFriend(selectedRoom.value.id, userId)
-    showInvite.value = false
-    await refresh()
-    notify('å¥½å‹å·²åŠ å…¥æˆ¿é—´')
-  } catch (error) { notify(errorText(error), true) }
-}
-
-async function removeMember(userId: string) {
-  if (!selectedRoom.value || !window.confirm('ç¡®å®šå°†è¿™ä½æˆå‘˜ç§»å‡ºæˆ¿é—´ï¼Ÿå…¶å½“å‰è”æœºæƒé™ä¼šç«‹å³å¤±æ•ˆã€‚')) return
-  try { await backend.removeMember(selectedRoom.value.id, userId); await refresh(); notify('æˆå‘˜å·²ç§»å‡ºæˆ¿é—´') }
-  catch (error) { notify(errorText(error), true) }
-}
-
-async function leaveRoom() {
-  if (!selectedRoom.value) return
-  const deleting = isOwner.value
-  const prompt = deleting
-    ? `ç¡®å®šåˆ é™¤æˆ¿é—´â€œ${selectedRoom.value.name}â€å—ï¼Ÿ\n\næ‰€æœ‰æˆå‘˜ä¼šå¤±å»æˆ¿é—´è®¿é—®æƒé™ï¼Œå†å²æ¶ˆæ¯ä¹Ÿæ— æ³•å†ä»æœåŠ¡å™¨è¯»å–ã€‚`
-    : `ç¡®å®šé€€å‡ºæˆ¿é—´â€œ${selectedRoom.value.name}â€å—ï¼Ÿ\n\né€€å‡ºåéœ€è¦æ–°çš„é‚€è¯·ç æ‰èƒ½å†æ¬¡åŠ å…¥ã€‚`
-  if (!window.confirm(prompt)) return
-  busy.value = true
-  try {
-    const roomID = selectedRoom.value.id
-    if (voice.active.value) await voice.hangup()
-    await backend.leaveRoom(roomID)
-    selectedRoomId.value = ''
-    localStorage.removeItem('selectedRoomId')
-    messages.value = []
-    await refresh(false)
-    notify(deleting ? 'æˆ¿é—´å·²åˆ é™¤' : 'å·²é€€å‡ºæˆ¿é—´')
-  } catch (error) { notify(errorText(error), true) } finally { busy.value = false }
-}
-
-async function toggleTunnel() {
-  busy.value = true
-  try {
-    if (network.value?.status && network.value.status !== 'stopped') {
-      if (voice.active.value) await voice.hangup()
-      await backend.disconnect()
-    } else {
-      await backend.connect(selectedRoom.value?.id || '')
-    }
-    await refresh(false)
-  } catch (error) { notify(errorText(error), true) } finally { busy.value = false }
-}
-
-async function repairVirtualAdapter() {
-  if (!window.confirm('ä¿®å¤ä¼šæš‚æ—¶æ–­å¼€å½“å‰ç½‘ç»œï¼Œæ£€æŸ¥ Wintun é©±åŠ¨å’Œæ•°æ®ç¯ï¼Œæ¸…ç† VirtualLAN çš„æ—§ IP/è·¯ç”±åè‡ªåŠ¨é‡æ–°è¿æ¥ã€‚\n\nä¸ä¼šåˆ é™¤å…¶ä»–è½¯ä»¶çš„è™šæ‹Ÿç½‘å¡ï¼Œæ˜¯å¦ç»§ç»­ï¼Ÿ')) return
-  busy.value = true
-  repairSummary.value = 'æ­£åœ¨åœæ­¢ç½‘ç»œå¹¶æ£€æŸ¥è™šæ‹Ÿç½‘å¡â€¦'
-  try {
-    if (voice.active.value) await voice.hangup()
-    const result = await backend.repairTunnel()
-    repairSummary.value = `ä¿®å¤å®Œæˆ Â· Wintun ${result.driver_version} Â· æ¥å£ ${result.interface_index}${result.removed_ipv4 ? ` Â· å·²æ¸…ç† ${result.removed_ipv4} ä¸ªæ—§ IP` : ''}`
-    await refresh(false)
-    notify(result.restarted ? 'è™šæ‹Ÿç½‘å¡ä¿®å¤å®Œæˆï¼Œæ­£åœ¨æ¢å¤ç½‘ç»œ' : 'è™šæ‹Ÿç½‘å¡ä¿®å¤å®Œæˆ')
-  } catch (error) {
-    repairSummary.value = errorText(error)
-    notify(repairSummary.value, true)
-    await refresh(false)
-  } finally { busy.value = false }
-}
-
-async function repairFirewallRules() {
-  if (!window.confirm('å°†åªé‡å»º Virtual LAN è‡ªæœ‰çš„ client.exe UDP å…¥ç«™è§„åˆ™ï¼Œä¸ä¼šå…³é—­é˜²ç«å¢™æˆ–åˆ é™¤å…¶ä»–è½¯ä»¶è§„åˆ™ã€‚æ˜¯å¦ç»§ç»­ï¼Ÿ')) return
-  busy.value = true
-  try {
-    const report = await backend.repairFirewall()
-    await refresh(false)
-    notify(report.rule_present ? 'Windows é˜²ç«å¢™è§„åˆ™å·²ä¿®å¤' : 'é˜²ç«å¢™ä¿®å¤åä»æœªé€šè¿‡æ£€æŸ¥', !report.rule_present)
-  } catch (error) {
-    notify(errorText(error), true)
-  } finally { busy.value = false }
-}
-
-async function handleUpdate() {
-  busy.value = true
-  try {
-    const current = state.value?.update
-    if (current?.available && current.downloaded) {
-      await backend.installUpdate()
-      notify('å·²å¯åŠ¨ç­¾åå®‰è£…åŒ…ï¼Œåº”ç”¨å³å°†é€€å‡º')
-      window.setTimeout(() => backend.exit(), 300)
-      return
-    }
-    const update = await backend.checkUpdate()
-    await refresh(false)
-    notify(update.available ? `v${update.available_version} å·²å®Œæˆç­¾åéªŒè¯å’Œä¸‹è½½` : 'å½“å‰å·²æ˜¯æœ€æ–°ç‰ˆ')
-  } catch (error) {
-    notify(errorText(error), true)
-    await refresh(false)
-  } finally { busy.value = false }
-}
-
-async function loadMessages() {
-  if (!selectedRoom.value) { messages.value = []; return }
-  const roomID = selectedRoom.value.id
-  const request = ++messageSequence
-  try {
-    const history = await backend.messages(roomID)
-    if (request !== messageSequence || selectedRoom.value?.id !== roomID) return
-    const remote = history.messages || []
-    const local = messages.value.filter(message => message.room_id === roomID && (message.pending || message.failed) && !remote.some(item => item.client_id === message.client_id))
-    messages.value = [...remote, ...local]
-    if (history.latest_sequence) await backend.markRead(roomID, history.latest_sequence)
-  } catch (error) { serviceError.value = errorText(error) }
-}
-
-async function sendChat() {
-  const text = chatText.value.trim()
-  if (!selectedRoom.value || !text) return
-  chatText.value = ''
-  await sendChatText(text, crypto.randomUUID())
-}
-
-async function sendChatText(text: string, clientID: string) {
-  if (!selectedRoom.value || !snapshot.value?.me) return
-  const roomID = selectedRoom.value.id
-  const optimistic: ChatMessage = {
-    id: `pending-${clientID}`, room_id: roomID, sender: snapshot.value.me, client_id: clientID,
-    text, sequence: (messages.value[messages.value.length - 1]?.sequence || 0) + 1, created_at: new Date().toISOString(), pending: true,
-  }
-  const existing = messages.value.findIndex(message => message.client_id === clientID)
-  if (existing >= 0) messages.value.splice(existing, 1, optimistic)
-  else messages.value.push(optimistic)
-  try {
-    await backend.sendMessage(roomID, text, clientID)
-    if (selectedRoom.value?.id === roomID) await loadMessages()
-  } catch (error) {
-    const failed = messages.value.find(message => message.client_id === clientID)
-    if (failed) { failed.pending = false; failed.failed = true }
-    notify(`æ¶ˆæ¯å‘é€å¤±è´¥ï¼š${errorText(error)}`, true)
-  }
-}
-
-async function retryMessage(message: ChatMessage) {
-  if (!message.failed) return
-  await sendChatText(message.text, message.client_id)
-}
-
-async function loadFiles() {
-  if (!selectedRoom.value) { transfers.value = []; return }
-  const roomID = selectedRoom.value.id
-  const request = ++fileSequence
-  try {
-    const result = await backend.listFiles(roomID)
-    if (request !== fileSequence || selectedRoom.value?.id !== roomID) return
-    transfers.value = result.transfers || []
-  }
-  catch (error) { serviceError.value = errorText(error) }
-}
-
-async function sendFile() {
-  if (!selectedRoom.value || !fileRecipient.value || !selectedRoomConnected.value) return
-  const roomID = selectedRoom.value.id
-  const recipientID = fileRecipient.value
-  try {
-    const picked = await backend.pickFile()
-    if (picked.cancelled) return
-    if (!window.confirm(`å‘é€â€œ${picked.file_name}â€ï¼ˆ${formatBytes(picked.size)}ï¼‰ï¼Ÿ\n\nå¯¹æ–¹åœ¨çº¿æ—¶ä¼šè‡ªåŠ¨æ¥æ”¶åˆ°â€œä¸‹è½½\\Virtual LANâ€ã€‚`)) return
-    await backend.proposeFile(roomID, recipientID, picked.selection_id)
-    await loadFiles()
-    notify('æ–‡ä»¶å·²å¼€å§‹å‘é€')
-  } catch (error) { notify(errorText(error), true) }
-}
-
-async function fileAction(action: string, id: string) {
-  try { await backend.fileAction(action, id); await loadFiles() }
-  catch (error) { notify(errorText(error), true) }
-}
-
-async function completeSetup() {
-  busy.value = true
-  serviceError.value = ''
-  try {
-    if (!setupVerified.value) {
-      setupStep.value = 3
-      throw new Error('è¯·å…ˆéªŒè¯è´¦å·å’Œè”æœºç¯å¢ƒ')
-    }
-    setupVerified.value = false
-    setupPassword.value = ''
-    setupPasswordConfirm.value = ''
-    await refresh(false)
-    if (state.value?.setup_required) throw new Error(serviceError.value || 'è´¦å·ä¼šè¯å°šæœªç”Ÿæ•ˆï¼Œè¯·é‡æ–°éªŒè¯')
-    notify(setupMode.value === 'register' ? 'è´¦å·åˆ›å»ºæˆåŠŸï¼Œæ¬¢è¿è¿›å…¥è”æœºå¤§å…' : 'ç™»å½•æˆåŠŸï¼Œæ¬¢è¿å›æ¥')
-  } catch (error) {
-    if (state.value?.setup_required) setupVerified.value = true
-    serviceError.value = friendlySetupError(error)
-    notify(serviceError.value, true)
-  } finally { busy.value = false }
-}
-
-async function advanceSetup() {
-  if (setupStep.value === 2 && !setupAccountValid.value) {
-    notify(!setupUsernameValid.value ? 'ç”¨æˆ·ååªèƒ½åŒ…å« 3â€“24 ä½è‹±æ–‡å­—æ¯ã€æ•°å­—æˆ–ä¸‹åˆ’çº¿' : !setupPasswordValid.value ? 'å¯†ç å¿…é¡»ä¸º 8â€“64 ä¸ªå­—ç¬¦ä¸”ä¸èƒ½åŒ…å«æ¢è¡Œ' : 'ä¸¤æ¬¡è¾“å…¥çš„å¯†ç ä¸ä¸€è‡´', true)
-    return
-  }
-  if (setupStep.value === 2) {
-    if (setupRecovery.value) {
-      checkingServer.value = true
-      serviceError.value = ''
-      try {
-        setup.username = setup.username.trim().toLowerCase()
-        await backend.resetPassword(setup.username, setupPassword.value)
-        setupRecovery.value = false
-        setupMode.value = 'login'
-        setupPasswordConfirm.value = ''
-        preflight.value = null
-        setupAccountStatus.value = 'idle'
-        setupAccountMessage.value = 'æ–°å¯†ç å·²ä¿å­˜ï¼Œç­‰å¾…ç™»å½•éªŒè¯'
-        setupVerified.value = false
-        setupStep.value = 3
-        notify('å¯†ç å·²é‡ç½®ï¼Œæ—§ç™»å½•å’Œè”æœºç¥¨æ®å·²å¤±æ•ˆ')
-      } catch (error) {
-        serviceError.value = friendlySetupError(error)
-        notify(serviceError.value, true)
-      } finally { checkingServer.value = false }
-      return
-    }
-    preflight.value = null
-    setupAccountStatus.value = 'idle'
-    setupAccountMessage.value = 'ç­‰å¾…éªŒè¯è´¦å·'
-    setupVerified.value = false
-    setupStep.value = 3
-    return
-  }
-  if (setupStep.value !== 1 && setupStep.value !== 3) { setupStep.value++; return }
-  checkingServer.value = true
-  serviceError.value = ''
-  try {
-    serverCheck.value = await backend.checkCoordinator(setup.coordinator_url.trim())
-    if (!serverCheck.value.reachable) {
-      serviceError.value = serverCheck.value.message
-      notify(serverCheck.value.message, true)
-      return
-    }
-    if (setupStep.value === 3) {
-      preflight.value = await backend.preflight()
-      if (!preflight.value.runtime_ready) throw new Error(preflight.value.message || 'è”æœºæ ¸å¿ƒæˆ– Wintun å°šæœªå°±ç»ª')
-      if (!preflight.value.administrator) throw new Error('éœ€è¦ç®¡ç†å‘˜æƒé™æ‰èƒ½åˆ›å»ºè™šæ‹Ÿç½‘å¡ï¼Œè¯·ä»¥ç®¡ç†å‘˜èº«ä»½é‡æ–°å¯åŠ¨ç¨‹åº')
-      setupAccountStatus.value = 'checking'
-      setupAccountMessage.value = setupMode.value === 'register' ? 'æ­£åœ¨åˆ›å»ºå¹¶éªŒè¯è´¦å·â€¦' : 'æ­£åœ¨éªŒè¯ç”¨æˆ·åå’Œå¯†ç â€¦'
-      setup.username = setup.username.trim().toLowerCase()
-      await backend.setup({ ...setup, display_name: setup.username, mode: setupMode.value, password: setupPassword.value })
-      setupAccountStatus.value = 'verified'
-      setupAccountMessage.value = setupMode.value === 'register' ? 'è´¦å·åˆ›å»ºå¹¶éªŒè¯æˆåŠŸ' : 'ç”¨æˆ·åå’Œå¯†ç éªŒè¯æˆåŠŸ'
-      setupVerified.value = true
-      notify('è´¦å·å’Œè”æœºç¯å¢ƒå‡å·²éªŒè¯')
-    }
-    setupStep.value++
-  } catch (error) {
-    serviceError.value = friendlySetupError(error)
-    if (setupAccountStatus.value === 'checking') {
-      setupAccountStatus.value = 'failed'
-      setupAccountMessage.value = serviceError.value
-    }
-    notify(serviceError.value, true)
-  } finally { checkingServer.value = false }
-}
-
-function previousSetupStep() {
-  if (setupStep.value <= 1 || setupStep.value >= 4) return
-  if (setupStep.value === 2 && setupRecovery.value) {
-    setupRecovery.value = false
-    setupPassword.value = ''
-    setupPasswordConfirm.value = ''
-    serviceError.value = ''
-    return
-  }
-  setupStep.value--
-  if (setupStep.value <= 2) {
-    preflight.value = null
-    setupAccountStatus.value = 'idle'
-    setupAccountMessage.value = 'ç­‰å¾…éªŒè¯è´¦å·'
-    setupVerified.value = false
-    serviceError.value = ''
-  }
-}
-
-async function reconfigure() {
-  if (!window.confirm('é‡æ–°é…ç½®ä¼šé€€å‡ºå½“å‰è´¦å·å¹¶æ–­å¼€è™šæ‹Ÿç½‘ç»œï¼Œæ˜¯å¦ç»§ç»­ï¼Ÿ')) return
-  try {
-    if (voice.active.value) await voice.hangup()
-    await backend.logout()
-    setupStep.value = 1
-    setupRecovery.value = false
-    setupPassword.value = ''
-    setupPasswordConfirm.value = ''
-    setupAccountStatus.value = 'idle'
-    setupAccountMessage.value = 'ç­‰å¾…éªŒè¯è´¦å·'
-    setupVerified.value = false
-    setupHydrated = false
-    await refresh(false)
-  } catch (error) { notify(errorText(error), true) }
-}
-
-async function removeAccountDevice(deviceID: string) {
-  if (!window.confirm('ç§»é™¤è¿™å°è®¾å¤‡ï¼Ÿè¯¥è®¾å¤‡çš„ç™»å½•ä¼šè¯å’Œå…¨å±€ç½‘ç»œç¥¨æ®å°†ç«‹å³å¤±æ•ˆã€‚')) return
-  busy.value = true
-  try {
-    await backend.removeDevice(deviceID)
-    await refresh(false)
-    notify('è®¾å¤‡å·²ç§»é™¤')
-  } catch (error) { notify(errorText(error), true) } finally { busy.value = false }
-}
-
-async function refreshPreflight() {
-  try { preflight.value = await backend.preflight(); notify('ç³»ç»Ÿæ£€æŸ¥å·²æ›´æ–°') }
-  catch (error) { notify(errorText(error), true) }
-}
-
-function toggleTheme() {
-  dark.value = !dark.value
-  localStorage.setItem('theme', dark.value ? 'dark' : 'light')
-}
-
-function bindRemoteAudio(element: unknown) {
-  voice.remoteAudio.value = element instanceof HTMLAudioElement ? element : null
-  if (voice.remoteAudio.value) voice.remoteAudio.value.muted = voice.state.speakerMuted
-}
-
-function copyInvite() {
-  if (selectedRoom.value) void navigator.clipboard.writeText(selectedRoom.value.invite_code).then(() => notify('é‚€è¯·ç å·²å¤åˆ¶')).catch(error => notify(`å¤åˆ¶å¤±è´¥ï¼š${errorText(error)}`, true))
-}
-
-function closeOverlays() {
-  if (showFileTransfer.value) showFileTransfer.value = false
-  else if (showVoiceDialer.value) showVoiceDialer.value = false
-  else if (showInvite.value) showInvite.value = false
-  else if (showJoin.value) showJoin.value = false
-  else if (showCreate.value) showCreate.value = false
-}
-
-function handleGlobalKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape') closeOverlays()
-}
-
-function memberPath(member: RoomMemberView) {
-  if (member.user.id === snapshot.value?.me.id) {
-    if (selectedRoomConnected.value) return { label: 'æœ¬æœºå·²è¿æ¥', tone: 'direct', ip: network.value?.virtual_ip || 'æ­£åœ¨åˆ†é…' }
-    if (selectedRoomTransportOnly.value) return { label: 'è™šæ‹Ÿç½‘å¡å¼‚å¸¸', tone: 'transport_only', ip: 'è™šæ‹Ÿ IP ä¸å¯ç”¨' }
-    return { label: 'æœ¬æœº', tone: 'idle', ip: 'ç­‰å¾…è¿æ¥' }
-  }
-  if (!member.user.online) return { label: 'ç¦»çº¿', tone: 'idle', ip: 'â€”' }
-  if (selectedRoomTransportOnly.value) return { label: 'P2P å·²æ‰“æ´', tone: 'transport_only', ip: 'è™šæ‹Ÿç½‘å¡æœªå¯åŠ¨' }
-  if (!selectedRoomConnected.value) return { label: 'ç­‰å¾…è¿æ¥', tone: 'idle', ip: 'è¿æ¥åæ˜¾ç¤º' }
-  const deviceIDs = new Set((selectedRoom.value?.members || []).filter(item => item.user.id === member.user.id).map(item => item.device_id))
-  const candidates = (network.value?.peers || []).filter(item => deviceIDs.has(item.node_id))
-  const peer = candidates.find(item => item.path === 'p2p') || candidates.find(item => item.path === 'udp_relay') || candidates.find(item => item.path === 'quic_relay') || candidates.find(item => item.path === 'wss_relay') || candidates[0]
-  if (!peer) return { label: 'æ­£åœ¨å»ºç«‹è·¯å¾„', tone: 'idle', ip: 'åˆ†é…ä¸­' }
-  return { label: peerPathLabel(peer.path), tone: peer.path, ip: peer.virtual_ip || 'â€”' }
-}
-
-function startPasswordRecovery() {
-  setupRecovery.value = true
-  setupPassword.value = ''
-  setupPasswordConfirm.value = ''
-  serviceError.value = ''
-  setupAccountStatus.value = 'idle'
-  setupAccountMessage.value = 'ç­‰å¾…é‡ç½®å¯†ç '
-}
-
-function memberEndpoint(member: RoomMemberView) {
-  if (member.user.id === snapshot.value?.me.id) return selectedRoomConnected.value ? `æœ¬æœºè™šæ‹Ÿç½‘å¡ Â· ${network.value?.virtual_ip || 'æ­£åœ¨åˆ†é…'}` : 'æœ¬æœºç½‘ç»œå°šæœªè¿æ¥'
-  const deviceIDs = new Set((selectedRoom.value?.members || []).filter(item => item.user.id === member.user.id).map(item => item.device_id))
-  for (const deviceID of deviceIDs) {
-    const endpoint = network.value?.direct_endpoints?.[deviceID]
-    if (endpoint) return endpoint
-  }
-  const peer = (network.value?.peers || []).find(item => deviceIDs.has(item.node_id))
-  if (peer?.path === 'udp_relay') return 'ç» UDP åŠ å¯†ä¸­ç»§è½¬å‘'
-  if (peer?.path === 'quic_relay') return 'ç» QUIC åŠ å¯†ä¸­ç»§è½¬å‘'
-  if (peer?.path === 'wss_relay') return 'ç» WSS 443 åŠ å¯†ä¸­ç»§è½¬å‘'
-  if (peer?.path === 'offline') return 'è®¾å¤‡ç¦»çº¿'
-  return member.user.online ? 'æ­£åœ¨åå•†è¿æ¥ç«¯ç‚¹' : 'è®¾å¤‡ç¦»çº¿'
-}
-
-function memberDeviceCount(member: RoomMemberView) {
-  return new Set((selectedRoom.value?.members || []).filter(item => item.user.id === member.user.id).map(item => item.device_id)).size
-}
-
-function peerPathLabel(path: string) {
-  return path === 'p2p' ? 'P2P ç›´è¿' : path === 'udp_relay' ? 'UDP ä¸­ç»§' : path === 'quic_relay' ? 'QUIC ä¸­ç»§' : path === 'wss_relay' ? 'WSS ä¸­ç»§' : 'ç¦»çº¿'
-}
-
-function peerEndpoint(nodeID: string, path: string) {
-  if (network.value?.direct_endpoints?.[nodeID]) return network.value.direct_endpoints[nodeID]
-  return path === 'udp_relay' ? 'ç» UDP ä¸­ç»§æœåŠ¡å™¨è½¬å‘' : path === 'quic_relay' ? 'ç» QUIC ä¸­ç»§æœåŠ¡å™¨è½¬å‘' : path === 'wss_relay' ? 'ç» WSS 443 ä¸­ç»§æœåŠ¡å™¨è½¬å‘' : path === 'offline' ? 'è®¾å¤‡å½“å‰ç¦»çº¿' : 'æ­£åœ¨åå•†è¿æ¥ç«¯ç‚¹'
-}
-
-function transferPerson(item: FileTransfer) {
-  const otherID = item.sender_id === snapshot.value?.me.id ? item.recipient_id : item.sender_id
-  return selectedRoom.value?.members.find(member => member.user.id === otherID)?.user.display_name || 'æˆ¿é—´æˆå‘˜'
-}
-
-function transferStatus(item: FileTransfer) {
-  const status = item.local?.status || item.status
-  return ({ proposed: 'ç­‰å¾…å¯¹æ–¹è‡ªåŠ¨æ¥æ”¶', accepted: 'å‡†å¤‡ä¼ è¾“', transferring: 'æ­£åœ¨ä¼ è¾“', paused: 'å·²æš‚åœ', failed: 'ä¼ è¾“å¤±è´¥', completed: 'å·²å®Œæˆ', cancelled: 'å·²å–æ¶ˆ', rejected: 'å·²æ‹’ç»' } as Record<string, string>)[status] || status
-}
-
-function formatPath(path?: string) {
-  return path === 'p2p' || path === 'direct' ? 'P2P ç›´è¿' : path === 'udp_relay' ? 'UDP ä¸­ç»§' : path === 'quic_relay' ? 'QUIC ä¸­ç»§' : path === 'wss_relay' || path === 'relay' ? 'WSS ä¸­ç»§' : path === 'offline' ? 'å¯¹æ–¹ç¦»çº¿' : 'ç­‰å¾…è·¯å¾„'
-}
-
-function initials(name = '') { return [...name.trim()].slice(0, 1).join('').toUpperCase() || 'V' }
-function formatTime(value: string) { return new Date(value).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) }
-function formatBytes(value = 0) { if (!value) return '0 B'; const units = ['B', 'KB', 'MB', 'GB']; const index = Math.min(Math.floor(Math.log(value) / Math.log(1024)), 3); return `${(value / 1024 ** index).toFixed(index ? 1 : 0)} ${units[index]}` }
-function fileProgress(item: FileTransfer) { return item.size ? Math.min(100, Math.round(((item.local?.transferred_bytes || 0) / item.size) * 100)) : 0 }
-function errorText(error: unknown) { return error instanceof Error ? error.message.replace(/^Error:\s*/, '') : String(error).replace(/^Error:\s*/, '') }
-function friendlySetupError(error: unknown) {
-  const message = errorText(error)
-  if (/actively refused|connectex|æ— æ³•è¿æ¥åè°ƒæœåŠ¡å™¨/i.test(message)) return 'æš‚æ—¶æ— æ³•è¿æ¥è”æœºæœåŠ¡ï¼Œè¯·æ£€æŸ¥ç½‘ç»œåé‡è¯•ã€‚'
-  if (/401 Unauthorized|unauthorized/i.test(message)) return 'è´¦å·æˆ–å¯†ç ä¸æ­£ç¡®ï¼Œè¯·è¿”å›è´¦å·æ­¥éª¤é‡æ–°è¾“å…¥ã€‚'
-  if (/username is already taken/i.test(message)) return 'è¿™ä¸ªç”¨æˆ·åå·²ç»æ³¨å†Œï¼Œè¯·åˆ‡æ¢åˆ°â€œç™»å½•è´¦å·â€ã€‚'
-  if (/device is already registered/i.test(message)) return 'è¿™å°è®¾å¤‡å·²ç»ç»‘å®šè¿‡è´¦å·ï¼Œè¯·åˆ‡æ¢åˆ°â€œç™»å½•è´¦å·â€å¹¶ä½¿ç”¨åŸç”¨æˆ·åã€‚'
-  if (/rate limit|429/i.test(message)) return 'æ“ä½œè¿‡äºé¢‘ç¹ï¼Œè¯·ç¨ç­‰ç‰‡åˆ»å†è¯•ã€‚'
-  return message
-}
-
-watch(fileRecipients, recipients => {
-  if (!recipients.some(member => member.user.id === fileRecipient.value)) fileRecipient.value = recipients[0]?.user.id || ''
-}, { immediate: true })
-watch(() => setup.coordinator_url, () => { serverCheck.value = null; serviceError.value = ''; setupVerified.value = false })
-watch(setupMode, () => {
-  setupRecovery.value = false
-  setupPasswordConfirm.value = ''
-  setupAccountStatus.value = 'idle'
-  setupAccountMessage.value = 'ç­‰å¾…éªŒè¯è´¦å·'
-  setupVerified.value = false
-  serviceError.value = ''
-})
-watch([() => setup.username, setupPassword], () => {
-  if (setupStep.value <= 2) {
-    setupAccountStatus.value = 'idle'
-    setupAccountMessage.value = 'ç­‰å¾…éªŒè¯è´¦å·'
-    setupVerified.value = false
-    serviceError.value = ''
-  }
-})
-watch(dark, value => document.documentElement.dataset.theme = value ? 'dark' : 'light', { immediate: true })
-
-onMounted(async () => {
-  window.addEventListener('keydown', handleGlobalKeydown)
-  await initialise()
-  refreshTimer = window.setInterval(() => {
-    if (!state.value) return
-    void refresh()
-    if (activePage.value === 'chat') { void loadMessages(); void loadFiles() }
-  }, 2200)
-  if (!visualPreview) unlisten = EventsOn('backend:event', (raw: string | BackendEvent) => {
-    try {
-      const event = typeof raw === 'string' ? JSON.parse(raw) as BackendEvent : raw
-      if (event.type === 'voice_signal' && event.voice) void voice.handleSignal(event.voice)
-    } catch { /* refresh below still reconciles durable state */ }
-    void refresh()
-    if (activePage.value === 'chat') { void loadMessages(); void loadFiles() }
-  })
-})
-
-onBeforeUnmount(() => {
-  startupSequence++
-  window.removeEventListener('keydown', handleGlobalKeydown)
-  window.clearInterval(refreshTimer)
-  window.clearTimeout(toastTimer)
-  unlisten?.()
-  voice.dispose()
-})
-</script>
-
-<template>
-  <div class="app-shell">
-    <header class="titlebar">
-      <div class="titlebar-drag"><span class="brand-glyph"><AppIcon name="activity" :size="17" /></span><strong>Virtual LAN</strong><small>å®‰å…¨è”æœºå¤§å…</small></div>
-      <div class="window-actions">
-        <button title="åˆ‡æ¢ä¸»é¢˜" @click="toggleTheme"><AppIcon :name="dark ? 'moon' : 'sun'" :size="17" /></button>
-        <button title="æœ€å°åŒ–" @click="WindowMinimise"><span class="minimise-line"></span></button>
-        <button title="æœ€å¤§åŒ–" @click="WindowToggleMaximise"><span class="maximise-box"></span></button>
-        <button class="close" :title="closeBehavior === 'background' ? 'éšè—åˆ°ç³»ç»Ÿæ‰˜ç›˜' : 'æ–­å¼€ç½‘ç»œå¹¶é€€å‡ºç¨‹åº'" @click="closeWindow">Ã—</button>
-      </div>
-    </header>
-
-    <div v-if="loading" class="loading-screen"><span class="loader"></span><strong>æ­£åœ¨å¯åŠ¨è”æœºæ ¸å¿ƒ</strong><small>å‡†å¤‡æˆ¿é—´ã€å¥½å‹ä¸å®‰å…¨ç½‘ç»œâ€¦</small></div>
-
-    <main v-else-if="!state" class="startup-error-screen"><section class="panel"><span><AppIcon name="alert" :size="28" /></span><h1>è”æœºæ ¸å¿ƒæœªèƒ½å¯åŠ¨</h1><p>{{ serviceError || 'æœ¬åœ°æœåŠ¡æš‚æ—¶æ²¡æœ‰å“åº”' }}</p><button class="button primary" @click="initialise">é‡æ–°æ£€æµ‹</button></section></main>
-
-    <main v-else-if="state.setup_required" class="setup-screen">
-      <div class="setup-progress"><span>ç¬¬ {{ setupStep }} æ­¥ / å…± 4 æ­¥</span><strong>{{ ['æ¬¢è¿ä½¿ç”¨', setupRecovery ? 'é‡ç½®å¯†ç ' : setupMode === 'register' ? 'æ³¨å†Œè´¦å·' : 'ç™»å½•è´¦å·', 'è´¦å·ä¸ç¯å¢ƒéªŒè¯', 'è¿›å…¥å¤§å…'][setupStep - 1] }}</strong><div><i v-for="step in 4" :key="step" :class="{ active: step <= setupStep }"></i></div></div>
-      <section class="setup-card">
-        <Transition name="setup-step" mode="out-in">
-        <div v-if="setupStep === 1" key="welcome" class="setup-content">
-          <span class="setup-icon"><AppIcon name="wifi" :size="28" /></span><h1>æ¬¢è¿ä½¿ç”¨ Virtual LAN</h1><p>åˆ›å»ºè´¦å·åï¼Œå³å¯å’Œå¥½å‹ç»„å»ºå®‰å…¨çš„è™šæ‹Ÿå±€åŸŸç½‘ã€‚</p>
-          <div class="welcome-features"><article><AppIcon name="users" :size="21" /><span><strong>å¥½å‹ä¸æˆ¿é—´</strong><small>åˆ›å»ºæˆ¿é—´ã€é‚€è¯·å¥½å‹ï¼Œä¸€é”®å¼€å§‹è”æœº</small></span></article><article><AppIcon name="lock" :size="21" /><span><strong>å®‰å…¨è¿æ¥</strong><small>èŠå¤©ã€æ–‡ä»¶ä¸è”æœºæµé‡å‡ç»è¿‡åŠ å¯†ä¿æŠ¤</small></span></article></div>
-          <p v-if="serverCheck" class="server-check" :class="{ ok: serverCheck.reachable }">{{ serverCheck.message }}</p>
-        </div>
-        <div v-else-if="setupStep === 2" key="account" class="setup-content identity-step">
-          <span class="setup-icon"><AppIcon :name="setupRecovery ? 'shield' : 'users'" :size="28" /></span><h1>{{ setupRecovery ? 'é‡ç½®è´¦å·å¯†ç ' : setupMode === 'register' ? 'åˆ›å»ºç©å®¶è´¦å·' : 'ç™»å½•ç©å®¶è´¦å·' }}</h1><p>{{ setupRecovery ? 'ä½¿ç”¨è¿™å°ç”µè„‘ä¿å­˜çš„ç»‘å®šèº«ä»½éªŒè¯è´¦å·å¹¶è®¾ç½®æ–°å¯†ç ã€‚' : setupMode === 'register' ? 'è´¦å·åç§°åŒæ—¶æ˜¯å¥½å‹çœ‹åˆ°çš„æ˜µç§°ã€‚' : 'ä½¿ç”¨å·²æ³¨å†Œçš„ç”¨æˆ·åå’Œå¯†ç ç»§ç»­ã€‚' }}</p>
-          <div v-if="!setupRecovery" class="auth-mode" role="tablist" aria-label="è´¦å·æ“ä½œ"><button :class="{ active: setupMode === 'register' }" role="tab" :aria-selected="setupMode === 'register'" @click="setupMode = 'register'">æ³¨å†Œè´¦å·</button><button :class="{ active: setupMode === 'login' }" role="tab" :aria-selected="setupMode === 'login'" @click="setupMode = 'login'">ç™»å½•è´¦å·</button></div>
-          <div v-else class="recovery-note"><AppIcon name="shield" :size="17" /><span><strong>ä»…é™å·²ç»‘å®šç”µè„‘</strong><small>é‡ç½®åä¼šè®©å…¨éƒ¨æ—§ç™»å½•å’Œå…¨å±€ç½‘ç»œç¥¨æ®å¤±æ•ˆã€‚è‹¥é‡è£…ç³»ç»Ÿæˆ–åˆ é™¤äº†æœ¬æœºèº«ä»½æ•°æ®ï¼Œéœ€è¦ç®¡ç†å‘˜ååŠ©æ¢å¤ã€‚</small></span></div>
-          <label>ç”¨æˆ·å<input v-model="setup.username" maxlength="24" pattern="[A-Za-z0-9_]{3,24}" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="è¾“å…¥è´¦å·åç§°"></label><small class="field-help" :class="{ invalid: setup.username.length > 0 && !setupUsernameValid }">3â€“24 ä½è‹±æ–‡å­—æ¯ã€æ•°å­—æˆ–ä¸‹åˆ’çº¿ï¼Œä¿å­˜åç»Ÿä¸€è½¬ä¸ºå°å†™</small>
-          <label>{{ setupRecovery ? 'æ–°å¯†ç ' : 'å¯†ç ' }}<input v-model="setupPassword" type="password" maxlength="64" :autocomplete="setupMode === 'register' || setupRecovery ? 'new-password' : 'current-password'" placeholder="è¾“å…¥ 8â€“64 ä½å¯†ç "></label><small class="field-help" :class="{ invalid: setupPassword.length > 0 && !setupPasswordValid }">å¯†ç é•¿åº¦ä¸º 8â€“64 ä¸ªå­—ç¬¦ï¼Œè¯·å¦¥å–„ä¿ç®¡</small>
-          <template v-if="setupMode === 'register' || setupRecovery"><label>ç¡®è®¤å¯†ç <input v-model="setupPasswordConfirm" type="password" maxlength="64" autocomplete="new-password" placeholder="å†æ¬¡è¾“å…¥å¯†ç " @keyup.enter="advanceSetup"></label><small class="field-help" :class="{ invalid: setupPasswordConfirm.length > 0 && setupPasswordConfirm !== setupPassword }">{{ setupPasswordConfirm && setupPasswordConfirm !== setupPassword ? 'ä¸¤æ¬¡è¾“å…¥çš„å¯†ç ä¸ä¸€è‡´' : 'å†æ¬¡è¾“å…¥å¯†ç ä»¥é¿å…è¾“é”™' }}</small></template>
-          <button v-if="setupMode === 'login' && !setupRecovery" class="password-recovery-link" type="button" @click="startPasswordRecovery">å¿˜è®°å¯†ç ï¼Ÿ</button>
-          <p v-if="serviceError" class="setup-error">{{ serviceError }}</p>
-        </div>
-        <div v-else-if="setupStep === 3" key="verification" class="setup-content">
-          <span class="setup-icon"><AppIcon name="shield" :size="28" /></span><h1>éªŒè¯è´¦å·ä¸è”æœºç¯å¢ƒ</h1><p>åŒæ—¶éªŒè¯è´¦å·å¯†ç ã€è”æœºæœåŠ¡ã€è™šæ‹Ÿç½‘å¡ç»„ä»¶å’Œç®¡ç†å‘˜æƒé™ã€‚</p>
-          <div class="setup-checks"><article><i :class="{ ok: serverCheck?.reachable }"></i><span><strong>åè°ƒæœåŠ¡</strong><small>{{ serverCheck?.reachable ? 'åè°ƒæœåŠ¡å™¨è¿æ¥æ­£å¸¸' : 'ç­‰å¾…æ£€æµ‹æœåŠ¡è¿æ¥' }}</small></span></article><article><i :class="{ ok: preflight?.runtime_ready }"></i><span><strong>Go è”æœºæ ¸å¿ƒä¸ Wintun</strong><small>{{ preflight?.message || 'ç‚¹å‡»ä¸‹æ–¹æŒ‰é’®å¼€å§‹æ£€æµ‹' }}</small></span></article><article><i :class="{ ok: preflight?.administrator }"></i><span><strong>ç®¡ç†å‘˜æƒé™</strong><small>{{ preflight?.administrator ? 'æƒé™å·²å°±ç»ªï¼Œåº”ç”¨å¯ç›´æ¥ç®¡ç†è™šæ‹Ÿç½‘å¡' : preflight ? 'è¯·é‡æ–°å¯åŠ¨å¹¶åŒæ„ Windows æƒé™ç¡®è®¤' : 'ç­‰å¾…æ£€æµ‹' }}</small></span></article><article><i :class="{ ok: setupAccountStatus === 'verified', failed: setupAccountStatus === 'failed', checking: setupAccountStatus === 'checking' }"></i><span><strong>ç©å®¶è´¦å·</strong><small>{{ setupAccountMessage }}</small></span></article></div>
-          <div class="automatic-config-note"><AppIcon name="check" :size="18" /><span><strong>è”æœºå‚æ•°å°†è‡ªåŠ¨é…ç½®</strong><small>æ— éœ€å¡«å†™æœåŠ¡å™¨ã€STUNã€ä¸­ç»§æˆ–è™šæ‹Ÿç½‘å¡å‚æ•°ã€‚</small></span></div>
-        </div>
-        <div v-else key="complete" class="setup-content">
-          <span class="setup-icon"><AppIcon name="check" :size="28" /></span><h1>å‡†å¤‡è¿›å…¥è”æœºå¤§å…</h1><p>è´¦å·å’Œè”æœºç¯å¢ƒå‡å·²éªŒè¯ï¼Œä»¥åæ‰“å¼€è½¯ä»¶å¯ä»¥ç›´æ¥è¿›å…¥ã€‚</p>
-          <div class="setup-review"><span>ç©å®¶è´¦å·<strong>@{{ setup.username.toLowerCase() }}</strong></span><span>è´¦å·æ“ä½œ<strong>{{ setupMode === 'register' ? 'æ–°è´¦å·å·²åˆ›å»º' : 'å·²æœ‰è´¦å·å·²ç™»å½•' }}</strong></span><span>è´¦å·éªŒè¯<strong class="ready-text">éªŒè¯é€šè¿‡</strong></span><span>è”æœºç¯å¢ƒ<strong class="ready-text">æ£€æµ‹é€šè¿‡</strong></span></div>
-          <p v-if="serviceError" class="setup-error">{{ serviceError }}</p>
-        </div>
-        </Transition>
-        <footer class="setup-actions"><button v-if="setupStep > 1 && setupStep < 4" class="button secondary" @click="previousSetupStep">{{ setupStep === 2 && setupRecovery ? 'è¿”å›ç™»å½•' : 'è¿”å›' }}</button><button v-if="setupStep < 4" class="button primary" :disabled="checkingServer || (setupStep === 2 && !setupAccountValid)" @click="advanceSetup">{{ checkingServer ? (setupStep === 2 && setupRecovery ? 'æ­£åœ¨é‡ç½®â€¦' : setupStep === 3 ? 'æ­£åœ¨éªŒè¯â€¦' : 'æ­£åœ¨æ£€æµ‹â€¦') : setupStep === 1 ? 'å¼€å§‹ä½¿ç”¨' : setupStep === 2 && setupRecovery ? 'é‡ç½®å¯†ç å¹¶ç»§ç»­' : setupStep === 3 ? 'éªŒè¯è´¦å·ä¸è”æœºç¯å¢ƒ' : 'ç»§ç»­' }} <span>â†’</span></button><button v-else class="button primary" :disabled="busy || !setupVerified" @click="completeSetup">{{ busy ? 'æ­£åœ¨è¿›å…¥â€¦' : 'è¿›å…¥è”æœºå¤§å…' }} <span>â†’</span></button></footer>
-      </section>
-      <div class="setup-security"><span><AppIcon name="lock" :size="14" /> ç«¯åˆ°ç«¯åŠ å¯†</span><span><AppIcon name="activity" :size="14" /> ä½å»¶è¿Ÿæ¶æ„</span></div>
-    </main>
-
-    <div v-else class="workspace">
-      <aside class="sidebar">
-        <div class="profile-card"><b>{{ initials(snapshot?.me.display_name) }}</b><span><strong>{{ snapshot?.me.display_name }}</strong><small><i></i> åœ¨çº¿</small></span></div>
-        <nav aria-label="ä¸»å¯¼èˆª"><button v-for="item in nav" :key="item.page" :title="item.label" :aria-current="activePage === item.page ? 'page' : undefined" :class="{ active: activePage === item.page }" @click="choosePage(item.page)"><AppIcon :name="item.icon" :size="21" /><span>{{ item.label }}</span><em v-if="item.page === 'friends' && snapshot?.incoming.length">{{ snapshot.incoming.length }}</em><em v-else-if="item.page === 'chat' && communicationBadge">{{ communicationBadge }}</em></button></nav>
-        <div class="sidebar-spacer"></div>
-        <button class="new-room-button" @click="showCreate = true"><AppIcon name="plus" :size="20" /> åˆ›å»ºæˆ¿é—´</button>
-        <div class="sidebar-status" :class="{ error: !!state?.error, connected: !state?.error }"><i></i><span>{{ state?.error ? 'æœåŠ¡è¿æ¥å¼‚å¸¸' : 'åè°ƒæœåŠ¡å·²è¿æ¥' }}</span></div>
-      </aside>
-
-      <main class="main-content">
-        <div v-if="serviceError" class="error-banner" role="alert"><AppIcon name="alert" :size="16" /><span>{{ serviceError }}</span></div>
-
-        <Transition name="page" mode="out-in">
-        <div :key="pageTransitionKey" class="page-stage">
-        <section v-if="activePage === 'home'" class="page home-page">
-          <header class="home-header"><div><h1 class="greeting-title">{{ greeting }}</h1></div><span class="connection-chip" :class="selectedNetworkStatus"><i></i>{{ networkLabel }}</span></header>
-          <div class="home-grid">
-            <div class="home-main-grid">
-              <button class="create-action" @click="showCreate = true"><span class="action-icon"><AppIcon name="plus" :size="26" /></span><div><h2>åˆ›å»ºæˆ¿é—´</h2><p>å»ºç«‹æ–°çš„è™šæ‹Ÿå±€åŸŸç½‘ï¼Œé‚€è¯·å¥½å‹ä¸€èµ·è”æœºã€‚</p></div><b>ç«‹å³å¼€å§‹ â†’</b></button>
-              <article class="join-action"><span class="action-icon"><AppIcon name="room" :size="25" /></span><h2>åŠ å…¥æˆ¿é—´</h2><form @submit.prevent="joinRoom"><input v-model="inviteCode" maxlength="8" autocapitalize="characters" spellcheck="false" placeholder="è¾“å…¥ 8 ä½é‚€è¯·ç "><button class="button outline join-submit" :disabled="inviteCode.trim().length !== 8">ç¡®è®¤åŠ å…¥</button></form></article>
-              <article class="current-room-card"><span class="room-visual"><AppIcon name="activity" :size="34" /></span><template v-if="selectedRoom"><div class="room-summary"><span class="card-heading"><small>å½“å‰æˆ¿é—´</small><h2>{{ selectedRoom.name }}</h2></span><p>{{ selectedMembers.filter(member => member.user.online).length }}/{{ selectedMembers.length }} äººåœ¨çº¿ Â· {{ networkLabel }}</p></div><div class="room-actions"><button class="button primary" @click="openChatRoom(selectedRoom.id)">è¿›å…¥æˆ¿é—´</button><button class="button secondary" :disabled="busy" @click="toggleTunnel">{{ network?.status !== 'stopped' ? 'æ–­å¼€å…¨å±€ç½‘ç»œ' : 'è¿æ¥å…¨å±€ç½‘ç»œ' }}</button></div></template><div v-else class="room-summary empty"><h2>è¿˜æ²¡æœ‰èŠå¤©æˆ¿é—´</h2><p>{{ networkLabel }}ï¼›ä½ ä»å¯åœ¨â€œé“¾æ¥â€é¡µæŸ¥çœ‹æ‰€æœ‰åœ¨çº¿è®¾å¤‡ã€‚</p></div></article>
-            </div>
-            <aside class="home-side">
-              <article class="side-card panel"><header><h3>åœ¨çº¿å¥½å‹</h3><span>{{ onlineFriends.length }} äººåœ¨çº¿</span></header><div v-if="onlineFriends.length" class="online-list"><button v-for="friend in onlineFriends.slice(0, 4)" :key="friend.id" @click="choosePage('friends')"><b>{{ initials(friend.display_name) }}</b><span><strong>{{ friend.display_name }}</strong><small>åœ¨çº¿ Â· å¯ä»¥é‚€è¯·è”æœº</small></span><i></i></button></div><div v-else class="small-empty">æš‚æ—¶æ²¡æœ‰åœ¨çº¿å¥½å‹</div><button class="text-link" @click="choosePage('friends')">æŸ¥çœ‹å…¨éƒ¨å¥½å‹</button></article>
-              <article class="side-card panel"><header><h3>æœ€è¿‘è®¿é—®çš„æˆ¿é—´</h3><span>{{ rooms.length }} ä¸ª</span></header><div v-if="rooms.length" class="recent-list"><button v-for="room in rooms.slice(0, 3)" :key="room.id" @click="openChatRoom(room.id)"><span><strong>{{ room.name }}</strong><small>{{ memberCount(room) }} ä½æˆå‘˜</small></span><em v-if="room.unread_count">{{ room.unread_count }} æ¡æœªè¯»</em></button></div><div v-else class="small-empty">è¿˜æ²¡æœ‰è®¿é—®è¿‡æˆ¿é—´</div></article>
-              <article class="service-summary panel" :class="{ failed: !!state?.error }"><span><AppIcon :name="state?.error ? 'alert' : 'check'" :size="20" /></span><div><strong>æœåŠ¡çŠ¶æ€æ‘˜è¦</strong><small>{{ state?.error || 'æ‰€æœ‰æ ¸å¿ƒæœåŠ¡è¿è¡Œæ­£å¸¸' }}</small></div></article>
-            </aside>
-          </div>
-        </section>
-
-        <section v-else-if="activePage === 'friends'" class="page friends-page">
-          <header class="page-header"><div><span class="page-icon"><AppIcon name="users" :size="24" /></span><div><h1>å¥½å‹åˆ—è¡¨</h1><p>æŸ¥æ‰¾å¥½å‹ï¼ŒæŸ¥çœ‹åœ¨çº¿çŠ¶æ€å¹¶é‚€è¯·åŠ å…¥å½“å‰æˆ¿é—´ã€‚</p></div></div><form class="friend-search" @submit.prevent="searchFriends"><AppIcon name="search" :size="18" /><input v-model="friendQuery" placeholder="æŒ‰ç”¨æˆ·åæœç´¢å¥½å‹"><button>æœç´¢</button></form></header>
-          <div class="tabs"><button :class="{ active: friendTab === 'all' }" @click="friendTab = 'all'">å…¨éƒ¨å¥½å‹</button><button :class="{ active: friendTab === 'pending' }" @click="friendTab = 'pending'">å¥½å‹ç”³è¯· <em v-if="(snapshot?.incoming.length || 0) + (snapshot?.outgoing.length || 0)">{{ (snapshot?.incoming.length || 0) + (snapshot?.outgoing.length || 0) }}</em></button></div>
-          <div v-if="friendResults.length" class="search-results panel"><header><h3>æœç´¢ç»“æœ</h3><button class="text-link" @click="friendResults = []">æ¸…é™¤</button></header><div><article v-for="user in friendResults" :key="user.id"><b>{{ initials(user.display_name) }}</b><span><strong>{{ user.display_name }}</strong><small>@{{ user.username }}</small></span><button class="button outline" @click="requestFriend(user.username)">æ·»åŠ å¥½å‹</button></article></div></div>
-          <template v-if="friendTab === 'pending'">
-            <div v-if="snapshot?.incoming.length || snapshot?.outgoing.length" class="request-groups"><h3 v-if="snapshot?.incoming.length">æ”¶åˆ°çš„ç”³è¯· â€” {{ snapshot.incoming.length }}</h3><div v-if="snapshot?.incoming.length" class="friend-grid"><article v-for="request in snapshot.incoming" :key="request.id"><b>{{ initials(request.user.display_name) }}</b><span><strong>{{ request.user.display_name }}</strong><small>@{{ request.user.username }} Â· è¯·æ±‚æ·»åŠ ä½ ä¸ºå¥½å‹</small></span><div class="friend-actions"><button class="button primary" @click="acceptFriend(request.id)">æ¥å—</button><button class="button secondary danger" @click="removeFriendRequest(request.id, true)">æ‹’ç»</button></div></article></div><h3 v-if="snapshot?.outgoing.length">å·²å‘é€ â€” {{ snapshot.outgoing.length }}</h3><div v-if="snapshot?.outgoing.length" class="friend-grid"><article v-for="request in snapshot.outgoing" :key="request.id"><b>{{ initials(request.user.display_name) }}</b><span><strong>{{ request.user.display_name }}</strong><small>@{{ request.user.username }} Â· ç­‰å¾…å¯¹æ–¹æ¥å—</small></span><button class="button secondary danger" @click="removeFriendRequest(request.id, false)">å–æ¶ˆç”³è¯·</button></article></div></div>
-            <div v-else class="full-empty compact"><span><AppIcon name="check" :size="34" /></span><h1>æ²¡æœ‰å¥½å‹ç”³è¯·</h1><p>æ”¶åˆ°å’Œå‘å‡ºçš„ç”³è¯·ä¼šæ˜¾ç¤ºåœ¨è¿™é‡Œã€‚</p></div>
-          </template>
-          <template v-else>
-            <div v-if="snapshot?.friends.length" class="friends-groups"><h3>åœ¨çº¿ â€” {{ onlineFriends.length }}</h3><div class="friend-grid"><article v-for="friend in onlineFriends" :key="friend.id"><b>{{ initials(friend.display_name) }}</b><span><strong>{{ friend.display_name }}</strong><small><i></i> åœ¨çº¿</small></span><div class="friend-actions"><button v-if="isOwner && inviteCandidates.some(item => item.id === friend.id)" class="button outline" @click="inviteFriend(friend.id)">é‚€è¯·</button><button class="icon-danger" title="åˆ é™¤å¥½å‹" aria-label="åˆ é™¤å¥½å‹" @click="removeFriend(friend)"><AppIcon name="trash" :size="15" /></button></div></article></div><h3>ç¦»çº¿ â€” {{ (snapshot?.friends.length || 0) - onlineFriends.length }}</h3><div class="friend-grid offline"><article v-for="friend in snapshot?.friends.filter(item => !item.online)" :key="friend.id"><b>{{ initials(friend.display_name) }}</b><span><strong>{{ friend.display_name }}</strong><small>@{{ friend.username }}</small></span><button class="icon-danger" title="åˆ é™¤å¥½å‹" aria-label="åˆ é™¤å¥½å‹" @click="removeFriend(friend)"><AppIcon name="trash" :size="15" /></button></article></div></div>
-            <div v-else class="full-empty compact"><span><AppIcon name="users" :size="36" /></span><h1>è¿˜æ²¡æœ‰å¥½å‹</h1><p>åœ¨å³ä¸Šè§’è¾“å…¥ç”¨æˆ·åï¼Œæ‰¾åˆ°æœ‹å‹ä¸€èµ·è”æœºã€‚</p></div>
-          </template>
-        </section>
-
-        <section v-else-if="activePage === 'chat'" class="page chat-page">
-          <template v-if="chatView === 'rooms'">
-            <header class="page-header chat-lobby-header"><div><span class="page-icon"><AppIcon name="chat" :size="24" /></span><div><h1>èŠå¤©</h1><p>é€‰æ‹©ä¸€ä¸ªæˆ¿é—´è¿›å…¥ç¾¤èŠï¼Œæ–‡ä»¶å’Œè¯­éŸ³éƒ½ä»ä¼šè¯å†…å‘èµ·ã€‚</p></div></div><div><button class="button secondary" @click="showJoin = true">åŠ å…¥æˆ¿é—´</button><button class="button primary" @click="showCreate = true">åˆ›å»ºæˆ¿é—´</button></div></header>
-            <div v-if="rooms.length" class="chat-room-grid"><button v-for="room in rooms" :key="room.id" class="chat-room-tile" @click="openChatRoom(room.id)"><span class="room-tile-icon"><AppIcon name="activity" :size="28" /></span><span class="room-tile-copy"><strong>{{ room.name }}</strong><small>{{ memberCount(room) }} ä½æˆå‘˜ Â· {{ room.members.filter(member => member.user.online).length }} äººåœ¨çº¿</small></span><em v-if="room.unread_count">{{ room.unread_count }}</em><i>è¿›å…¥ä¼šè¯ â†’</i></button></div>
-            <div v-else class="full-empty"><span><AppIcon name="chat" :size="38" /></span><h1>è¿˜æ²¡æœ‰èŠå¤©æˆ¿é—´</h1><p>åˆ›å»ºæˆ¿é—´ï¼Œæˆ–è€…ä½¿ç”¨æœ‹å‹å‘æ¥çš„é‚€è¯·ç åŠ å…¥ã€‚</p></div>
-          </template>
-          <template v-else-if="selectedRoom">
-            <div class="conversation-toolbar"><button class="back-to-rooms" @click="chatView = 'rooms'"><AppIcon name="chevronLeft" :size="17" /> å…¨éƒ¨æˆ¿é—´</button><div><button @click="openFileTransfer()"><AppIcon name="folder" :size="17" /> ä¼ è¾“æ–‡ä»¶ <em v-if="pendingFiles">{{ pendingFiles }}</em></button><button @click="openVoiceDialer()"><AppIcon name="phone" :size="17" /> è¯­éŸ³é€šè¯</button><button v-if="isOwner" @click="showInvite = true"><AppIcon name="users" :size="17" /> é‚€è¯·æˆå‘˜</button></div></div>
-            <div class="chat-shell chat-conversation-only">
-              <section class="conversation"><header><div class="conversation-title"><b><AppIcon name="activity" :size="18" /></b><span><h2>{{ selectedRoom.name }}</h2><p>{{ selectedMembers.length }} ä½ç¾¤æˆå‘˜ Â· <AppIcon name="lock" :size="12" /> æ¶ˆæ¯ç«¯åˆ°ç«¯åŠ å¯†</p></span></div><span class="connection-chip" :class="selectedNetworkStatus"><i></i>{{ networkLabel }}</span></header><div class="messages" aria-live="polite"><div v-if="!messages.length" class="small-empty">è¿˜æ²¡æœ‰ç¾¤æ¶ˆæ¯ï¼Œå’Œå¤§å®¶æ‰“ä¸ªæ‹›å‘¼å§ã€‚</div><article v-for="message in messages" :key="message.id" :class="{ mine: message.sender.id === snapshot?.me.id, pending: message.pending, failed: message.failed }"><b>{{ initials(message.sender.display_name) }}</b><div><span><strong>{{ message.sender.display_name }}</strong><small>{{ message.pending ? 'å‘é€ä¸­â€¦' : message.failed ? 'å‘é€å¤±è´¥' : formatTime(message.created_at) }}</small><button v-if="message.failed" class="retry-message" @click="retryMessage(message)">é‡è¯•</button></span><p>{{ message.decryption_failed ? 'æ­¤æ¶ˆæ¯æ— æ³•åœ¨æœ¬æœºè§£å¯†' : message.text }}</p></div></article></div><form class="message-composer" @submit.prevent="sendChat"><div class="composer-tools"><button type="button" title="å‘é€æ–‡ä»¶" @click="openFileTransfer()"><AppIcon name="folder" :size="18" /></button><button type="button" title="è¯­éŸ³é€šè¯" @click="openVoiceDialer()"><AppIcon name="phone" :size="18" /></button><span>Enter å‘é€ï¼ŒShift+Enter æ¢è¡Œ</span></div><div class="composer-input"><textarea v-model="chatText" maxlength="2000" placeholder="è¾“å…¥æ¶ˆæ¯â€¦" aria-label="èŠå¤©æ¶ˆæ¯" @keydown.enter.exact.prevent="sendChat"></textarea><button class="send-button" aria-label="å‘é€æ¶ˆæ¯" :disabled="!chatText.trim()">å‘é€</button></div></form></section>
-              <aside class="chat-members"><header>ç¾¤æˆå‘˜ Â· {{ selectedMembers.length }}</header><div><article v-for="member in selectedMembers" :key="member.user.id"><b>{{ initials(member.user.display_name) }}</b><span><strong>{{ member.user.display_name }}</strong><small>{{ memberPath(member).label }} Â· {{ memberPath(member).ip }}</small></span><div v-if="member.user.id !== snapshot?.me.id && member.user.online" class="chat-member-actions"><button title="å‘é€æ–‡ä»¶" @click="openFileTransfer(member.user.id)"><AppIcon name="folder" :size="14" /></button><button title="è¯­éŸ³å‘¼å«" @click="openVoiceDialer(member.user.id)"><AppIcon name="phone" :size="14" /></button></div><i :class="{ online: member.user.online }"></i></article></div><section class="group-info"><small>ç¾¤é‚€è¯·ç </small><button @click="copyInvite"><strong>{{ selectedRoom.invite_code }}</strong><AppIcon name="copy" :size="14" /></button><span>æ–‡ä»¶è‡ªåŠ¨ä¿å­˜åˆ°â€œä¸‹è½½\Virtual LANâ€</span></section></aside>
-            </div>
-          </template>
-        </section>
-
-        <section v-else-if="activePage === 'links'" class="page links-page">
-          <header class="page-header"><div><span class="page-icon"><AppIcon name="link" :size="24" /></span><div><h1>å…¨å±€è®¾å¤‡é“¾æ¥</h1><p>ç™»å½•åè‡ªåŠ¨åŠ å…¥åŒä¸€ä¸ªè™šæ‹Ÿå±€åŸŸç½‘ï¼›èŠå¤©æˆ¿é—´ä¸ä¼šæ”¹å˜æˆ–é‡å¯è¿™äº›é“¾æ¥ã€‚</p></div></div><span class="connection-chip" :class="selectedNetworkStatus"><i></i>{{ currentNetworkLabel }}</span></header>
-          <div class="link-toolbar panel"><label>ç½‘ç»œèŒƒå›´<strong>{{ networkPolicyLabel }}</strong></label><div><span><small>æœ¬æœºè™šæ‹Ÿ IP</small><strong>{{ networkConnected ? network?.virtual_ip || 'æ­£åœ¨åˆ†é…' : 'æœªè¿æ¥' }}</strong></span><span><small>P2P ç›´è¿</small><strong>{{ network?.direct_peers || 0 }} æ¡</strong></span><span><small>ä¸­ç»§çŠ¶æ€</small><strong>{{ relaySummary }}</strong></span><span><small>Minecraft å±€åŸŸç½‘</small><strong>{{ network?.minecraft_lan_ready ? 'æˆ¿é—´å‘ç°å·²å¯ç”¨' : networkConnected ? 'æœªå¯ç”¨ Â· æŸ¥çœ‹è¯Šæ–­' : 'ç­‰å¾…è™šæ‹Ÿç½‘å¡' }}</strong></span></div><button class="button primary" :class="{ danger: network?.status !== 'stopped' }" :disabled="busy" @click="toggleTunnel">{{ network?.status !== 'stopped' ? 'æ–­å¼€ç½‘ç»œ' : 'é‡æ–°è¿æ¥' }}</button></div>
-          <section class="link-members panel"><header><div><h2>æˆæƒè®¾å¤‡</h2><p>{{ onlineNetworkPeers.length }} å°åœ¨çº¿ Â· {{ network?.peers?.length || 0 }} å°è¿œç¨‹è®¾å¤‡</p></div></header><div class="link-member-grid"><article><div class="link-person"><b>{{ initials(snapshot?.me.display_name) }}</b><span><strong>{{ snapshot?.me.display_name }} <em>æœ¬æœº</em></strong><small>@{{ snapshot?.me.username }}</small></span></div><dl><div><dt>è¿æ¥æ–¹å¼</dt><dd><i class="p2p"></i>{{ networkConnected ? 'æœ¬æœºè™šæ‹Ÿç½‘å¡' : 'å°šæœªè¿æ¥' }}</dd></div><div><dt>è™šæ‹Ÿ IP</dt><dd>{{ networkConnected ? network?.virtual_ip || 'æ­£åœ¨åˆ†é…' : 'â€”' }}</dd></div><div><dt>è®¿é—®ç­–ç•¥</dt><dd>{{ networkPolicyLabel }}</dd></div></dl></article><article v-for="peer in network?.peers || []" :key="peer.node_id" :class="{ offline: !peer.online }"><div class="link-person"><b>{{ initials(peer.name) }}</b><span><strong>{{ peer.name }}</strong><small>è®¾å¤‡ {{ peer.node_id.slice(0, 12) }}</small></span></div><dl><div><dt>è¿æ¥æ–¹å¼</dt><dd><i :class="peer.path"></i>{{ peerPathLabel(peer.path) }}</dd></div><div><dt>è™šæ‹Ÿ IP</dt><dd>{{ peer.virtual_ip || 'å°šæœªåˆ†é…' }}</dd></div><div><dt>è¿æ¥ç«¯ç‚¹</dt><dd>{{ peerEndpoint(peer.node_id, peer.path) }}</dd></div></dl></article></div><div v-if="networkConnected && !network?.peers?.length" class="small-empty">æš‚æ—¶æ²¡æœ‰å…¶ä»–æˆæƒè®¾å¤‡ï¼›æ·»åŠ å¥½å‹æˆ–åŠ å…¥å…±åŒæˆ¿é—´åä¼šè‡ªåŠ¨è·å¾—è®¿é—®æƒé™ã€‚</div></section>
-        </section>
-
-        <section v-else class="page settings-page">
-          <header class="page-header"><div><span class="page-icon"><AppIcon name="settings" :size="24" /></span><div><h1>è®¾ç½®ä¸è¯Šæ–­</h1><p>è´¦å·ã€ç½‘ç»œé…ç½®ä¸æ’éšœä¿¡æ¯é›†ä¸­åœ¨è¿™é‡Œã€‚</p></div></div><span class="connection-chip" :class="network?.status"><i></i>{{ currentNetworkLabel }}</span></header>
-          <article class="panel repair-card update-card"><span class="repair-icon"><AppIcon name="download" :size="22" /></span><div><h2>å®‰å…¨æ›´æ–°</h2><p>{{ updateLabel }}</p><small>æ›´æ–°æ¸…å•å…ˆéªŒè¯ Ed25519 ç­¾åï¼Œå®‰è£…åŒ…å†æ ¡éªŒ SHA-256 å’Œ Windows Authenticode ç­¾åï¼›éªŒè¯å¤±è´¥ä¸ä¼šè¿è¡Œã€‚</small></div><button class="button primary" :disabled="busy || !state?.update?.enabled" @click="handleUpdate">{{ state?.update?.available && state?.update?.downloaded ? 'å®‰è£…æ›´æ–°' : 'æ£€æŸ¥æ›´æ–°' }}</button></article>
-          <div class="tabs"><button :class="{ active: settingsTab === 'account' }" @click="settingsTab = 'account'">è´¦å·è®¾ç½®</button><button :class="{ active: settingsTab === 'network' }" @click="settingsTab = 'network'">ç½‘ç»œé…ç½®</button><button :class="{ active: settingsTab === 'logs' }" @click="settingsTab = 'logs'">è¯Šæ–­æ—¥å¿—</button></div>
-          <article v-if="settingsTab === 'network'" class="panel game-profile-card"><header><div><h2>æ¸¸æˆç½‘ç»œé…ç½®</h2><p>åªè½¬å‘ä¸‹åˆ—æ¸¸æˆå£°æ˜çš„å¹¿æ’­/ç»„æ’­å‘ç°åŒ…ï¼›æ™®é€šæœªçŸ¥å¹¿æ’­ä¼šè¢«ä¸¢å¼ƒï¼Œæ¸¸æˆå•æ’­ä»èµ°è™šæ‹Ÿ IPã€‚</p></div><span>{{ network?.game_profiles?.filter(profile => profile.ready).length || 0 }}/{{ network?.game_profiles?.length || 0 }} å°±ç»ª</span></header><div><article v-for="profile in network?.game_profiles || []" :key="profile.id" :class="{ ready: profile.ready }"><i></i><span><strong>{{ profile.name }}</strong><small>{{ profile.description }}</small><em v-for="port in profile.ports || []" :key="`${port.protocol}-${port.from}-${port.to}`">{{ gamePortLabel(port) }}</em></span><b>{{ profile.ready ? 'å·²å¯ç”¨' : 'ç­‰å¾…ç½‘å¡' }}</b></article></div></article>
-          <div v-if="settingsTab === 'account'" class="settings-grid"><article class="panel account-card"><header><b>{{ initials(snapshot?.me.display_name) }}</b><span><h2>{{ snapshot?.me.display_name }}</h2><p>@{{ snapshot?.me.username }}</p></span><i></i></header><dl><div><dt>åè°ƒæœåŠ¡å™¨</dt><dd>{{ state?.config.coordinator_url }}</dd></div><div><dt>è™šæ‹Ÿç½‘å¡</dt><dd>{{ state?.config.tun_name }}</dd></div></dl><section class="account-devices"><h3>å·²ç»‘å®šè®¾å¤‡</h3><div v-for="device in state?.devices || []" :key="device.id"><span><strong>{{ device.current ? 'å½“å‰è®¾å¤‡' : device.id }}</strong><small>{{ device.id }}</small></span><button v-if="!device.current" class="text-link" :disabled="busy" @click="removeAccountDevice(device.id)">ç§»é™¤</button></div></section><button class="button secondary" @click="reconfigure">é‡æ–°é…ç½®æˆ–åˆ‡æ¢è´¦å·</button></article><article class="panel setup-checks"><h2>ç³»ç»Ÿæ£€æŸ¥</h2><article><i :class="{ ok: preflight?.runtime_ready }"></i><span><strong>Go è”æœºæ ¸å¿ƒä¸ Wintun</strong><small>{{ preflight?.message }}</small></span></article><article><i :class="{ ok: preflight?.administrator }"></i><span><strong>ç®¡ç†å‘˜æƒé™</strong><small>{{ preflight?.administrator ? 'åº”ç”¨å·²è·å¾—è™šæ‹Ÿç½‘å¡ç®¡ç†æƒé™' : 'è¯·é‡æ–°å¯åŠ¨å¹¶åŒæ„ Windows æƒé™ç¡®è®¤' }}</small></span></article><article><i :class="{ ok: selectedRoomConnected }"></i><span><strong>è™šæ‹Ÿç½‘ç»œ</strong><small>{{ networkLabel }}</small></span></article><button class="text-link" @click="refreshPreflight">é‡æ–°æ£€æµ‹</button></article><article class="panel close-behavior-card"><h2>å…³é—­çª—å£æ—¶</h2><p>æœ€å°åŒ–æŒ‰é’®åªä¼šæœ€å°åŒ–ã€‚å³ä¸Šè§’å…³é—­æŒ‰é’®ä¸ Alt+F4 æŒ‰ä¸‹é¢çš„é€‰æ‹©æ‰§è¡Œï¼›æ‰˜ç›˜èœå•â€œé€€å‡ºâ€å§‹ç»ˆä¼šå…³é—­è™šæ‹Ÿç½‘å¡å’Œç¨‹åºã€‚</p><label :class="{ active: closeBehavior === 'background' }"><input type="radio" name="close-behavior" value="background" :checked="closeBehavior === 'background'" @change="updateCloseBehavior('background')"><span><strong>åå°è¿è¡Œ</strong><small>éšè—åˆ°ç³»ç»Ÿæ‰˜ç›˜ï¼Œä¿ç•™å½“å‰è”æœºå’Œè™šæ‹Ÿç½‘å¡</small></span></label><label :class="{ active: closeBehavior === 'exit' }"><input type="radio" name="close-behavior" value="exit" :checked="closeBehavior === 'exit'" @change="updateCloseBehavior('exit')"><span><strong>ç›´æ¥å…³é—­</strong><small>ç¨‹åºé€€å‡ºæ—¶åŒæ­¥æ–­å¼€è”æœºæ ¸å¿ƒå’Œè™šæ‹Ÿç½‘å¡</small></span></label></article></div>
-          <div v-else-if="settingsTab === 'network'" class="settings-grid"><article class="panel config-card"><h2>è‡ªåŠ¨ç½‘ç»œé…ç½®</h2><label>åè°ƒæœåŠ¡å™¨ URL<input :value="state?.config.coordinator_url" readonly></label><div class="config-pair"><label>STUN åœ°å€<input :value="state?.config.stun" readonly></label><label>ä¸­ç»§åœ°å€<input :value="state?.config.relay" readonly></label></div><p>æ—§ç‰ˆé»˜è®¤åœ°å€ä¼šåœ¨å¯åŠ¨æ—¶è‡ªåŠ¨å‡çº§ï¼›åªæœ‰è‡ªå»ºéƒ¨ç½²æ‰éœ€è¦æ‰‹å·¥ä¿®æ”¹ã€‚</p></article><article class="panel network-overview"><h2>å½“å‰è¿æ¥</h2><div v-if="networkErrorHint && ['error', 'transport_only'].includes(network?.status || '')" class="network-warning"><AppIcon name="alert" :size="17" /><span><strong>è™šæ‹Ÿç½‘å¡æœªå°±ç»ª</strong><small>{{ networkErrorHint }}</small></span></div><dl><div><dt>è™šæ‹Ÿç½‘å¡çŠ¶æ€</dt><dd :class="network?.status">{{ currentNetworkLabel }}</dd></div><div><dt>è™šæ‹Ÿ IP</dt><dd>{{ network?.status === 'connected' ? network.virtual_ip || 'æ­£åœ¨åˆ†é…' : 'æœªå¯ç”¨' }}</dd></div><div><dt>P2P ç›´è¿æ•°é‡</dt><dd>{{ network?.direct_peers || 0 }}</dd></div><div><dt>æ ‡å‡† ICE</dt><dd>{{ iceConnectedCount ? `${iceConnectedCount} æ¡å·²è¿æ¥` : 'æ­£åœ¨æ£€æŸ¥å€™é€‰è·¯å¾„' }}</dd></div><div><dt>P2P æ‰“æ´åœ°å€</dt><dd>{{ currentDirectEndpointLabel }}</dd></div><div><dt>è·¯ç”±å™¨ç«¯å£æ˜ å°„</dt><dd>{{ portMappingLabel }}</dd></div><div><dt>Windows é˜²ç«å¢™</dt><dd>{{ state?.firewall?.rule_present ? 'ä¸“ç”¨ UDP è§„åˆ™æ­£å¸¸' : state?.firewall?.error || 'éœ€è¦ä¿®å¤' }}</dd></div><div><dt>ä¸­ç»§å›é€€</dt><dd>{{ selectedRelayPath ? `${selectedRelayPath.region || 'é»˜è®¤åœ°åŒº'} Â· ${selectedRelayPath.transport.toUpperCase()}` : network?.relay_available ? 'æœåŠ¡å™¨å·²ç¡®è®¤' : 'æœªç¡®è®¤å¯è¾¾' }}</dd></div></dl></article><article v-if="network?.relay_paths?.length" class="panel relay-score-card"><header><div><h2>å®æ—¶ä¸­ç»§çº¿è·¯è¯„åˆ†</h2><p>ç»¼åˆå»¶è¿Ÿã€æŠ–åŠ¨ã€ä¸¢åŒ…ã€ä¼ è¾“æ–¹å¼å’Œä¼˜å…ˆçº§è‡ªåŠ¨é€‰æ‹©ï¼›å°å¹…æ³¢åŠ¨ä¸ä¼šé¢‘ç¹åˆ‡çº¿ã€‚</p></div><span>{{ selectedRelayPath ? `å½“å‰ ${selectedRelayPath.id}` : 'ç­‰å¾…å¥åº·çº¿è·¯' }}</span></header><div class="relay-score-list"><article v-for="path in network.relay_paths" :key="path.id" :class="{ selected: path.selected, unavailable: !path.available }"><i>{{ path.transport.toUpperCase() }}</i><span><strong>{{ path.region || 'é»˜è®¤åœ°åŒº' }} Â· {{ path.id }}</strong><small>{{ path.address }}</small></span><em><strong>{{ path.score >= 0 ? path.score.toFixed(1) : 'â€”' }}</strong><small>{{ relayQuality(path) }}</small></em></article></div></article><article class="panel repair-card"><span class="repair-icon"><AppIcon name="settings" :size="22" /></span><div><h2>ä¿®å¤ Windows é˜²ç«å¢™</h2><p>åªä¸ºå½“å‰ client.exe é‡å»º UDP å…¥ç«™å’Œ NAT ç©¿é€è§„åˆ™ï¼›ä¸ä¼šå…³é—­é˜²ç«å¢™ã€å¼€æ”¾å›ºå®šç«¯å£æˆ–åˆ é™¤å…¶ä»–ç¨‹åºè§„åˆ™ã€‚</p><small>{{ state?.firewall?.rule_present ? 'è§„åˆ™å·²å¯ç”¨å¹¶ç»‘å®šå½“å‰ç¨‹åºè·¯å¾„ã€‚' : state?.firewall?.error || 'æ£€æµ‹åˆ°è§„åˆ™ç¼ºå¤±æˆ–è·¯å¾„å·²å˜åŒ–ã€‚' }}</small></div><button class="button primary" :disabled="busy || !preflight?.administrator || state?.firewall?.rule_present" @click="repairFirewallRules">{{ state?.firewall?.rule_present ? 'æ— éœ€ä¿®å¤' : 'ä¸€é”®ä¿®å¤' }}</button></article><article class="panel repair-card"><span class="repair-icon"><AppIcon name="settings" :size="22" /></span><div><h2>ä¿®å¤è™šæ‹Ÿç½‘å¡</h2><p>åœæ­¢æœ¬ç¨‹åºç½‘ç»œï¼Œæ£€æŸ¥å›ºå®šç½‘å¡èº«ä»½ã€å®˜æ–¹ Wintun é©±åŠ¨å’Œæ•°æ®ç¯ï¼Œæ¸…ç† VirtualLAN çš„æ—§ IP ä¸ Minecraft è·¯ç”±ï¼Œç„¶åè‡ªåŠ¨æ¢å¤è¿æ¥ã€‚</p><small>{{ repairSummary || 'åªå¤„ç† VirtualLANï¼Œä¸ä¼šåˆ é™¤ UUã€VPN æˆ–å…¶ä»–è½¯ä»¶çš„è™šæ‹Ÿç½‘å¡ã€‚' }}</small></div><button class="button primary" :disabled="busy || !preflight?.administrator" @click="repairVirtualAdapter">{{ busy && network?.status === 'repairing' ? 'æ­£åœ¨ä¿®å¤â€¦' : 'å¼€å§‹ä¿®å¤' }}</button></article></div>
-          <div v-else class="logs-layout"><article class="panel diagnostics-summary"><h2>è¯Šæ–­æ‘˜è¦</h2><div><span>è¿è¡ŒçŠ¶æ€<strong>{{ network?.status }}</strong></span><span>è™šæ‹Ÿ IP<strong>{{ network?.status === 'connected' ? network.virtual_ip || 'æ­£åœ¨åˆ†é…' : 'æœªå¯ç”¨' }}</strong></span><span>ç›´è¿è·¯å¾„<strong>{{ network?.direct_peers || 0 }}</strong></span><span>æ‰“æ´åœ°å€<strong>{{ currentDirectEndpointLabel }}</strong></span><span>ä¸­ç»§çŠ¶æ€<strong>{{ network?.relay_available ? 'æœåŠ¡å™¨å·²ç¡®è®¤' : 'æœªç¡®è®¤å¯è¾¾' }}</strong></span></div></article><article class="panel log-console"><header><h2>ç½‘ç»œæ—¥å¿—</h2><span>åªç”¨äºæ’æŸ¥è¿æ¥é—®é¢˜</span></header><pre>{{ network?.logs?.join('\n') || 'ç­‰å¾…è¿æ¥â€¦' }}</pre></article></div>
-        </section>
-        </div>
-        </Transition>
-      </main>
-
-      <footer class="statusbar"><span>Virtual LAN{{ appVersion ? ` v${appVersion}` : '' }} Â· {{ state?.error ? 'æœåŠ¡å¼‚å¸¸' : 'æ ¸å¿ƒæœåŠ¡æ­£å¸¸' }}</span><div><span>{{ selectedRoomConnected ? 'è™šæ‹Ÿç½‘ç»œå·²è¿æ¥' : selectedRoomTransportOnly ? 'P2P æ‰“æ´å·²å»ºç«‹ï¼Œè™šæ‹Ÿç½‘å¡æœªå¯åŠ¨' : 'è™šæ‹Ÿç½‘ç»œæœªè¿æ¥' }}</span><b>{{ selectedRoomConnected ? network?.virtual_ip || 'â€”' : selectedRoomTransportOnly ? directEndpointLabel : 'â€”' }}</b></div></footer>
-    </div>
-
-    <Transition name="modal">
-    <div v-if="showFileTransfer" class="modal-backdrop" @click.self="showFileTransfer = false">
-      <section class="modal feature-modal file-transfer-modal" role="dialog" aria-modal="true" aria-label="æ–‡ä»¶ä¼ è¾“"><button type="button" class="modal-close" aria-label="å…³é—­" @click="showFileTransfer = false">Ã—</button><header><span class="modal-icon"><AppIcon name="folder" :size="24" /></span><div><h2>ä¼ è¾“æ–‡ä»¶</h2><p>é€‰æ‹©æˆ¿é—´æˆå‘˜ï¼Œæ–‡ä»¶ä¼šè‡ªåŠ¨ä¿å­˜åˆ°å¯¹æ–¹çš„â€œä¸‹è½½\Virtual LANâ€ã€‚</p></div></header><div class="feature-modal-body"><aside class="recipient-picker"><h3>å‘é€ç»™</h3><button v-for="member in fileRecipients" :key="member.user.id" :class="{ selected: fileRecipient === member.user.id }" @click="fileRecipient = member.user.id"><b>{{ initials(member.user.display_name) }}</b><span><strong>{{ member.user.display_name }}</strong><small>{{ memberPath(member).label }} Â· {{ memberPath(member).ip }}</small></span><i></i></button><div v-if="!fileRecipients.length" class="small-empty">å½“å‰æ²¡æœ‰åœ¨çº¿æˆå‘˜</div><button class="button primary choose-file-button" :disabled="!selectedRoomConnected || !fileRecipient" @click="sendFile"><AppIcon name="upload" :size="17" /> é€‰æ‹©æ–‡ä»¶å¹¶å‘é€</button></aside><section class="compact-transfers"><h3>ä¼ è¾“ä»»åŠ¡ <em>{{ activeTransfers.length }}</em></h3><div v-if="activeTransfers.length" class="transfer-list"><article v-for="item in activeTransfers" :key="item.id"><span class="file-type"><AppIcon :name="item.recipient_id === snapshot?.me.id ? 'download' : 'upload'" :size="20" /></span><div class="transfer-main"><header><span><strong>{{ item.file_name }}</strong><small>{{ formatBytes(item.size) }} Â· {{ transferStatus(item) }}</small></span><em>{{ item.local?.speed_bytes_per_second ? `${formatBytes(item.local.speed_bytes_per_second)}/s` : formatPath(item.transport_path) }}</em></header><div class="progress"><i :style="{ width: `${fileProgress(item)}%` }"></i></div></div><div class="transfer-actions"><button v-if="item.local?.status === 'transferring'" @click="fileAction('pause', item.id)">æš‚åœ</button><button v-if="['paused', 'failed'].includes(item.local?.status || '')" @click="fileAction('resume', item.id)">ç»§ç»­</button><button class="remove" @click="fileAction('cancel', item.id)">å–æ¶ˆ</button></div></article></div><div v-else class="small-empty">æš‚æ—¶æ²¡æœ‰ä¼ è¾“ä»»åŠ¡</div><details v-if="transferHistory.length"><summary>å†å²è®°å½•ï¼ˆ{{ transferHistory.length }}ï¼‰</summary><div class="history-list"><article v-for="item in transferHistory.slice(0, 8)" :key="item.id"><span :class="item.local?.status || item.status"><AppIcon :name="(item.local?.status || item.status) === 'completed' ? 'check' : 'alert'" :size="16" /></span><div><strong>{{ item.file_name }}</strong><small>{{ formatBytes(item.size) }} Â· {{ transferStatus(item) }}</small></div></article></div></details></section></div></section>
-    </div>
-    </Transition>
-
-    <Transition name="modal">
-    <div v-if="showVoiceDialer" class="modal-backdrop" @click.self="showVoiceDialer = false">
-      <section class="modal feature-modal voice-dialer" role="dialog" aria-modal="true" aria-label="å‘èµ·è¯­éŸ³é€šè¯"><button type="button" class="modal-close" aria-label="å…³é—­" @click="showVoiceDialer = false">Ã—</button><header><span class="modal-icon"><AppIcon name="phone" :size="24" /></span><div><h2>è¯­éŸ³é€šè¯</h2><p>é€‰æ‹©ä¸€ä½æˆå‘˜å•ç‹¬å‘¼å«ï¼Œæˆ–é€‰æ‹©å¤šäººå‘èµ·ç¾¤ç»„è¯­éŸ³ã€‚</p></div></header><div class="voice-recipient-grid"><button v-for="member in fileRecipients" :key="member.user.id" :class="{ selected: voiceRecipients.includes(member.user.id) }" @click="toggleVoiceRecipient(member.user.id)"><b>{{ initials(member.user.display_name) }}</b><span><strong>{{ member.user.display_name }}</strong><small>{{ memberPath(member).label }}</small></span><i><AppIcon v-if="voiceRecipients.includes(member.user.id)" name="check" :size="13" /></i></button></div><div v-if="!fileRecipients.length" class="small-empty">å½“å‰æ²¡æœ‰å¯ä»¥å‘¼å«çš„åœ¨çº¿æˆå‘˜</div><footer><span>å·²é€‰æ‹© {{ voiceRecipients.length }} äºº</span><button class="button primary" :disabled="!selectedRoomConnected || !voiceRecipients.length" @click="callSelectedMembers"><AppIcon name="phone" :size="17" /> {{ voiceRecipients.length > 1 ? 'å‘èµ·ç¾¤ç»„è¯­éŸ³' : 'å‘¼å«æˆå‘˜' }}</button></footer></section>
-    </div>
-    </Transition>
-
-    <Transition name="modal">
-    <div v-if="voice.active.value" class="voice-overlay">
-      <section class="voice-dialog" role="dialog" aria-modal="true" aria-label="è¯­éŸ³é€šè¯"><header><div><AppIcon name="mic" :size="22" /><h2>è¯­éŸ³é€šè¯</h2></div><span><i></i>{{ voice.statusLabel.value }}</span></header><div class="voice-person"><b :class="{ speaking: voice.state.speaking }">{{ initials(voice.state.peerName) }}</b><h3>{{ voice.state.peerName }}</h3><p>{{ voice.connected.value ? voice.state.duration : voice.statusLabel.value }}</p></div><div class="device-row"><label>éº¦å…‹é£<select v-model="voice.state.microphoneID" @change="voice.changeMicrophone"><option value="">ç³»ç»Ÿé»˜è®¤éº¦å…‹é£</option><option v-for="device in voice.microphones.value" :key="device.deviceId" :value="device.deviceId">{{ device.label || 'éº¦å…‹é£è®¾å¤‡' }}</option></select></label><label>æ‰¬å£°å™¨<select v-model="voice.state.speakerID" @change="voice.applySpeaker"><option value="">ç³»ç»Ÿé»˜è®¤æ‰¬å£°å™¨</option><option v-for="device in voice.speakers.value" :key="device.deviceId" :value="device.deviceId">{{ device.label || 'æ‰¬å£°å™¨è®¾å¤‡' }}</option></select></label></div><div class="voice-actions"><button v-if="voice.incoming.value" class="accept-call" title="æ¥å¬" aria-label="æ¥å¬" @click="voice.acceptCall"><AppIcon name="phone" :size="23" /></button><button v-if="voice.incoming.value" class="hangup" title="æ‹’ç»" aria-label="æ‹’ç»" @click="voice.rejectCall"><AppIcon name="phoneOff" :size="23" /></button><template v-else><button :class="{ active: voice.state.muted }" :title="voice.state.muted ? 'å–æ¶ˆé™éŸ³' : 'é™éŸ³'" :aria-label="voice.state.muted ? 'å–æ¶ˆé™éŸ³' : 'é™éŸ³'" @click="voice.toggleMute"><AppIcon :name="voice.state.muted ? 'micOff' : 'mic'" :size="22" /></button><button class="hangup" title="æŒ‚æ–­" aria-label="æŒ‚æ–­" @click="voice.hangup"><AppIcon name="phoneOff" :size="24" /></button><button :class="{ active: voice.state.speakerMuted }" :title="voice.state.speakerMuted ? 'æ¢å¤æ‰¬å£°å™¨' : 'é™éŸ³æ‰¬å£°å™¨'" :aria-label="voice.state.speakerMuted ? 'æ¢å¤æ‰¬å£°å™¨' : 'é™éŸ³æ‰¬å£°å™¨'" @click="voice.toggleSpeaker"><AppIcon name="volume" :size="22" /></button></template></div><footer><span><AppIcon name="shield" :size="15" /> éº¦å…‹é£ä»…åœ¨æœ¬æ¬¡é€šè¯ä¸­ä½¿ç”¨</span><strong>{{ voice.state.quality }}</strong></footer><audio :ref="bindRemoteAudio" autoplay></audio></section>
-    </div>
-    </Transition>
-
-    <div v-if="showCreate" class="modal-backdrop" @click.self="showCreate = false"><form class="modal" role="dialog" aria-modal="true" aria-labelledby="create-room-title" @submit.prevent="createRoom"><button type="button" class="modal-close" aria-label="å…³é—­" @click="showCreate = false">Ã—</button><span class="modal-icon"><AppIcon name="plus" :size="25" /></span><h2 id="create-room-title">åˆ›å»ºæ–°æˆ¿é—´</h2><p>æˆ¿é—´åˆ›å»ºåä¼šç”Ÿæˆ 8 ä½é‚€è¯·ç ã€‚</p><label>æˆ¿é—´åç§°<input v-model="roomName" maxlength="48" autofocus placeholder="ä¾‹å¦‚ï¼šå‘¨æœ«è”æœº"></label><button class="button primary" :disabled="busy || !roomName.trim()">{{ busy ? 'æ­£åœ¨åˆ›å»ºâ€¦' : 'åˆ›å»ºæˆ¿é—´' }}</button></form></div>
-    <div v-if="showJoin" class="modal-backdrop" @click.self="showJoin = false"><form class="modal" role="dialog" aria-modal="true" aria-labelledby="join-room-title" @submit.prevent="joinRoom"><button type="button" class="modal-close" aria-label="å…³é—­" @click="showJoin = false">Ã—</button><span class="modal-icon"><AppIcon name="room" :size="25" /></span><h2 id="join-room-title">åŠ å…¥æˆ¿é—´</h2><p>è¾“å…¥æœ‹å‹åˆ†äº«çš„ 8 ä½é‚€è¯·ç ã€‚</p><label>é‚€è¯·ç <input v-model="inviteCode" maxlength="8" autofocus autocapitalize="characters" spellcheck="false" placeholder="ABCD2345"></label><button class="button primary" :disabled="busy || inviteCode.trim().length !== 8">{{ busy ? 'æ­£åœ¨åŠ å…¥â€¦' : 'ç¡®è®¤åŠ å…¥' }}</button></form></div>
-    <div v-if="showInvite" class="modal-backdrop" @click.self="showInvite = false"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="invite-friend-title"><button type="button" class="modal-close" aria-label="å…³é—­" @click="showInvite = false">Ã—</button><span class="modal-icon"><AppIcon name="users" :size="25" /></span><h2 id="invite-friend-title">é‚€è¯·å¥½å‹</h2><p>å¥½å‹å°†ç›´æ¥åŠ å…¥â€œ{{ selectedRoom?.name }}â€ã€‚</p><div v-if="inviteCandidates.length" class="invite-list"><button v-for="friend in inviteCandidates" :key="friend.id" :disabled="busy" @click="inviteFriend(friend.id)"><b>{{ initials(friend.display_name) }}</b><span><strong>{{ friend.display_name }}</strong><small>{{ friend.online ? 'åœ¨çº¿' : 'ç¦»çº¿' }}</small></span><em>é‚€è¯·</em></button></div><div v-else class="small-empty">æ²¡æœ‰å¯é‚€è¯·çš„å¥½å‹</div></section></div>
-
-    <Transition name="toast"><div v-if="toastMessage" class="toast" :class="{ error: toastError }" :role="toastError ? 'alert' : 'status'" aria-live="polite"><AppIcon :name="toastError ? 'alert' : 'check'" :size="17" /><span>{{ toastMessage }}</span></div></Transition>
-  </div>
-</template>
+    preflight.value×Ï;ŞÚ$z{-®éÜj×Ò'WFFT6Æ÷6T&V†f–÷"‚vW†—Br’#ãÇ7ããÇ7G&öæsîy»Nhê^X[>™zÓÂ÷7G&öæsãÇ6ÖÆÃîzˆ¾[¨ş˜X{®i{nYÎjÚ^ijŞ[ÈˆNiË®j[ø>Y(Î‰™®h¹ş{ÙXÚÂ÷6ÖÆÃãÂ÷7ããÂöÆ&VÃãÂö'F–6ÆSãÂöF—càĞ¢ÆF—bbÖVÇ6RÖ–cÒ'6WGF–æw5F"ÓÓÒvæWGv÷&²r"6Æ73Ò'6WGF–æw2Öw&–B#ãÆ'F–6ÆR6Æ73Ò'æVÂ6öæf–rÖ6&B#ãÆƒ#îˆz®Xª{Ù{¹Î˜XŞ{ÚãÂöƒ#ãÆÆ&VÃîXØş‹>iÈŞXªYš‚U$ÃÆ–çWB§fÇVSÒ'7FFSòæ6öæf–ræ6ö÷&F–æF÷%÷W&Â"&VFöæÇ“ãÂöÆ&VÃãÆF—b6Æ73Ò&6öæf–r×—"#ãÆÆ&VÃå5ETâYËYØÆ–çWB§fÇVSÒ'7FFSòæ6öæf–rç7GVâ"&VFöæÇ“ãÂöÆ&VÃãÆÆ&VÃîKŠŞ{º~YËYØÆ–çWB§fÇVSÒ'7FFSòæ6öæf–rç&VÆ’"&VFöæÇ“ãÂöÆ&VÃãÂöF—cãÇîiz~x˜›¹ŠêNYËYØKÉ®YÊY
+şXªi{nˆz®XªXØ~{ª~ûÉ¾Xú®iÈˆz®[»®˜:{Û.h˜Ş™ÈŠhh˜¾[z^KúîiK8#Â÷ãÂö'F–6ÆSãÆ'F–6ÆR6Æ73Ò'æVÂæWGv÷&²Ö÷fW'f–Wr#ãÆƒ#î[Ù>X˜Ş‹ùîhêSÂöƒ#ãÆF—bbÖ–cÒ&æWGv÷&´W'&÷$†–çBbb²vW'&÷"rÂwG&ç7÷'EööæÇ’uÒæ–æ6ÇVFW2†æWGv÷&³òç7FGW2ÇÂrr’"6Æ73Ò&æWGv÷&²×v&æ–ær#ãÄ–6öâæÖSÒ&ÆW'B"§6—¦SÒ#r"óãÇ7ããÇ7G&öæsî‰™®h¹ş{ÙXÚiÊ®[{º£Â÷7G&öæsãÇ6ÖÆÃç·²æWGv÷&´W'&÷$†–çB×ÓÂ÷6ÖÆÃãÂ÷7ããÂöF—cãÆFÃãÆF—cãÆGCî‰™®h¹ş{ÙXÚx«nhÂöGCãÆFB¦6Æ73Ò&æWGv÷&³òç7FGW2#ç·²7W'&VçDæWGv÷&´Æ&VÂ×ÓÂöFCãÂöF—cãÆF—cãÆGCî‰™®h¹ò•ÂöGCãÆFCç·²æWGv÷&³òç7FGW2ÓÓÒv6öææV7FVBròæWGv÷&²çf—'GVÅö—ÇÂ~jÚ>YÊXˆn˜XÒr¢~iÊ®Y
+şyJ‚r×ÓÂöFCãÂöF—cãÆF—cãÆGCå%y»N‹ùîi[˜xóÂöGCãÆFCç·²æWGv÷&³òæF—&V7E÷VW'2ÇÂ×ÓÂöFCãÂöF—cãÆF—cãÆGCîj~Xxb”4SÂöGCãÆFCç·²–6T6öææV7FVD6÷VçBòG¶–6T6öææV7FVD6÷VçGÒiÚ[{.‹ùîhêV¢~jÚ>YÊj8iú^X	˜‹zş[èBr×ÓÂöFCãÂöF—cãÆF—cãÆGCå%h™>kIîYËYØÂöGCãÆFCç·²7W'&VçDF—&V7DVæGö–çDÆ&VÂ×ÓÂöFCãÂöF—cãÆF—cãÆGCî‹zşyKYšzºşXú>iŠ[CÂöGCãÆFCç·²÷'DÖ–ætÆ&VÂ×ÓÂöFCãÂöF—cãÆF—cãÆGCåv–æF÷w2™‹.x¾Z)“ÂöGCãÆFCç·²7FFSòæf—&WvÆÃòç'VÆU÷&W6VçBò~K‰>yJ‚TEŠxNX‰jÚ>[‹‚r¢7FFSòæf—&WvÆÃòæW'&÷"ÇÂ~™ÈŠhKúîZHÒr×ÓÂöFCãÂöF—cãÆF—cãÆGCîKŠŞ{º~Y¹î˜ÂöGCãÆFCç·²6VÆV7FVE&VÆ•F‚òG·6VÆV7FVE&VÆ•F‚ç&Vv–öâÇÂ~›¹ŠêNYËXË¢wÒ+rG·6VÆV7FVE&VÆ•F‚çG&ç7÷'BçFõWW$66R‚—Ö¢æWGv÷&³òç&VÆ•öf–Æ&ÆRò~iÈŞXªYš[{.zîŠêBr¢~iÊ®zîŠêNXúş‹ëâr×ÓÂöFCãÂöF—cãÂöFÃãÂö'F–6ÆSãÆ'F–6ÆRbÖ–cÒ&æWGv÷&³òç&VÆ•÷F‡3òæÆVæwF‚"6Æ73Ò'æVÂ&VÆ’×66÷&RÖ6&B#ãÆ†VFW#ãÆF—cãÆƒ#îZéîi{nKŠŞ{º~{«ş‹zşŠøNXˆcÂöƒ#ãÇî{»ÎY[»n‹ùş8h©nXª8KŠ.XÈ^8KÊ‹é>ik[ÈşY(ÎKÉXX{ª~ˆz®Xª˜hºûÉ¾[ş[˜^k:.XªKˆŞKÉ®š){˜Xˆ~{«ş8#Â÷ãÂöF—cãÇ7ãç·²6VÆV7FVE&VÆ•F‚ò[Ù>X˜ÒG·6VÆV7FVE&VÆ•F‚æ–GÖ¢~zØ[è^X^[«~{«ş‹zòr×ÓÂ÷7ããÂö†VFW#ãÆF—b6Æ73Ò'&VÆ’×66÷&RÖÆ—7B#ãÆ'F–6ÆRbÖf÷#Ò'F‚–âæWGv÷&²ç&VÆ•÷F‡2"¦¶W“Ò'F‚æ–B"¦6Æ73Ò'²6VÆV7FVC¢F‚ç6VÆV7FVBÂVæf–Æ&ÆS¢F‚æf–Æ&ÆRÒ#ãÆ“ç·²F‚çG&ç7÷'BçFõWW$66R‚’×ÓÂö“ãÇ7ããÇ7G&öæsç·²F‚ç&Vv–öâÇÂ~›¹ŠêNYËXË¢r×Ò+r·²F‚æ–B×ÓÂ÷7G&öæsãÇ6ÖÆÃç·²F‚æFG&W72×ÓÂ÷6ÖÆÃãÂ÷7ããÆVÓãÇ7G&öæsç·²F‚ç66÷&RãÒòF‚ç66÷&RçFôf—†VBƒ’¢~(	Br×ÓÂ÷7G&öæsãÇ6ÖÆÃç·²&VÆ•VÆ—G’‡F‚’×ÓÂ÷6ÖÆÃãÂöVÓãÂö'F–6ÆSãÂöF—cãÂö'F–6ÆSãÆ'F–6ÆR6Æ73Ò'æVÂ&W—"Ö6&B#ãÇ7â6Æ73Ò'&W—"Ö–6öâ#ãÄ–6öâæÖSÒ'6WGF–æw2"§6—¦SÒ##""óãÂ÷7ããÆF—cãÆƒ#îKúîZHÒv–æF÷w2™‹.x¾Z)“Âöƒ#ãÇîXú®K‹®[Ù>X˜Ò6Æ–VçBæW†R˜xŞ[»¢TEXZ^z¹Y(ÂäBz›ş˜şŠxNX‰ûÉ¾KˆŞKÉ®X[>™zŞ™‹.x¾Z)8[ÈiKîY»®Zé®zºşXú>h‰nXŠ™šNX[nK¹nzˆ¾[¨şŠxNX‰8#Â÷ãÇ6ÖÆÃç·²7FFSòæf—&WvÆÃòç'VÆU÷&W6VçBò~ŠxNX‰[{.Y
+şyJ[›n{¹Zé®[Ù>X˜Şzˆ¾[¨ş‹zş[èN8"r¢7FFSòæf—&WvÆÃòæW'&÷"ÇÂ~j8kX¾X‹ŠxNX‰{Ë®ZKh‰n‹zş[èN[{.XùXÉn8"r×ÓÂ÷6ÖÆÃãÂöF—cãÆ'WGFöâ6Æ73Ò&'WGFöâ&–Ö'’"¦F—6&ÆVCÒ&'W7’ÇÂ&VfÆ–v‡CòæFÖ–æ—7G&F÷"ÇÂ7FFSòæf—&WvÆÃòç'VÆU÷&W6VçB"6Æ–6³Ò'&W—$f—&WvÆÅ'VÆW2#ç·²7FFSòæf—&WvÆÃòç'VÆU÷&W6VçBò~iz™ÈKúîZHÒr¢~Kˆ™JîKúîZHÒr×ÓÂö'WGFöããÂö'F–6ÆSãÆ'F–6ÆR6Æ73Ò'æVÂ&W—"Ö6&B#ãÇ7â6Æ73Ò'&W—"Ö–6öâ#ãÄ–6öâæÖSÒ'6WGF–æw2"§6—¦SÒ##""óãÂ÷7ããÆF—cãÆƒ#îKúîZHŞ‰™®h¹ş{ÙXÚÂöƒ#ãÇîXÎjÚ.iÊÎzˆ¾[¨ş{Ù{¹ÎûÈÎj8iú^Y»®Zé®{ÙXÚ‹ª¾K»Ş8Zéik’v–çGVâš›XªY(Îi[hÚîxêşûÈÎkˆ^ybf—'GVÄÄây¨Nizr•KˆâÖ–æV7&gB‹zşyKûÈÎxKnYîˆz®Xªh.ZHŞ‹ùîhê^8#Â÷ãÇ6ÖÆÃç·²&W—%7VÖÖ'’ÇÂ~Xú®ZHNybf—'GVÄÄîûÈÎKˆŞKÉ®XŠ™šBU^8eâh‰nX[nK¹n‹ÚşK»ny¨N‰™®h¹ş{ÙXÚ8"r×ÓÂ÷6ÖÆÃãÂöF—cãÆ'WGFöâ6Æ73Ò&'WGFöâ&–Ö'’"¦F—6&ÆVCÒ&'W7’ÇÂ&VfÆ–v‡CòæFÖ–æ—7G&F÷""6Æ–6³Ò'&W—%f—'GVÄFFW"#ç·²'W7’bbæWGv÷&³òç7FGW2ÓÓÒw&W—&–ærrò~jÚ>YÊKúîZHŞ(
+br¢~[ÈZx¾KúîZHÒr×ÓÂö'WGFöããÂö'F–6ÆSãÂöF—cà¢ÆF—bbÖVÇ6R6Æ73Ò&Æöw2ÖÆ–÷WB#ãÆ'F–6ÆR6Æ73Ò'æVÂF–væ÷7F–72×7VÖÖ'’#ãÆƒ#îŠø®ijŞiŠhÂöƒ#ãÆF—cãÇ7ãî‹ùŠÎx«nhÇ7G&öæsç·²æWGv÷&³òç7FGW2×ÓÂ÷7G&öæsãÂ÷7ããÇ7ãî‰™®h¹ò•Ç7G&öæsç·²æWGv÷&³òç7FGW2ÓÓÒv6öææV7FVBròæWGv÷&²çf—'GVÅö—ÇÂ~jÚ>YÊXˆn˜XÒr¢~iÊ®Y
+şyJ‚r×ÓÂ÷7G&öæsãÂ÷7ããÇ7ãîy»N‹ùî‹zş[èCÇ7G&öæsç·²æWGv÷&³òæF—&V7E÷VW'2ÇÂ×ÓÂ÷7G&öæsãÂ÷7ããÇ7ãîh™>kIîYËYØÇ7G&öæsç·²7W'&VçDF—&V7DVæGö–çDÆ&VÂ×ÓÂ÷7G&öæsãÂ÷7ããÇ7ãîKŠŞ{º~x«nhÇ7G&öæsç·²æWGv÷&³òç&VÆ•öf–Æ&ÆRò~iÈŞXªYš[{.zîŠêBr¢~iÊ®zîŠêNXúş‹ëâr×ÓÂ÷7G&öæsãÂ÷7ããÂöF—cãÂö'F–6ÆSãÆ'F–6ÆR6Æ73Ò'æVÂÆörÖ6öç6öÆR#ãÆ†VFW#ãÆƒ#î{Ù{¹Îiz^[ùsÂöƒ#ãÇ7ãîXú®yJK¨îhé.iú^‹ùîhê^™zîš)ƒÂ÷7ããÂö†VFW#ãÇ&Sç·²æWGv÷&³òæÆöw3òæ¦ö–â‚uÆâr’ÇÂ~zØ[è^‹ùîhê^(
+br×ÓÂ÷&SãÂö'F–6ÆSãÂöF—càĞ¢Â÷6V7F–öãàĞ¢ÂöF—càĞ¢ÂõG&ç6—F–öãàĞ¢ÂöÖ–ãàĞ Ğ¢Æfö÷FW"6Æ73Ò'7FGW6&"#ãÇ7ãåf—'GVÂÄç·²fW'6–öâòbG¶fW'6–öçÖ¢rr×Ò+r·²7FFSòæW'&÷"ò~iÈŞXª[È.[‹‚r¢~j[ø>iÈŞXªjÚ>[‹‚r×ÓÂ÷7ããÆF—cãÇ7ãç·²6VÆV7FVE&ööÔ6öææV7FVBò~‰™®h¹ş{Ù{¹Î[{.‹ùîhêRr¢6VÆV7FVE&ööÕG&ç7÷'DöæÇ’òu%h™>kIî[{.[»®z¸¾ûÈÎ‰™®h¹ş{ÙXÚiÊ®Y
+şXª‚r¢~‰™®h¹ş{Ù{¹ÎiÊ®‹ùîhêRr×ÓÂ÷7ããÆ#ç·²6VÆV7FVE&ööÔ6öææV7FVBòæWGv÷&³òçf—'GVÅö—ÇÂ~(	Br¢6VÆV7FVE&ööÕG&ç7÷'DöæÇ’òF—&V7DVæGö–çDÆ&VÂ¢~(	Br×ÓÂö#ãÂöF—cãÂöfö÷FW#àĞ¢ÂöF—càĞ Ğ¢ÅG&ç6—F–öâæÖSÒ&ÖöFÂ#àĞ¢ÆF—bbÖ–cÒ'6†÷tf–ÆUG&ç6fW""6Æ73Ò&ÖöFÂÖ&6¶G&÷"6Æ–6²ç6VÆcÒ'6†÷tf–ÆUG&ç6fW"ÒfÇ6R#àĞ¢Ç6V7F–öâ6Æ73Ò&ÖöFÂfVGW&RÖÖöFÂf–ÆR×G&ç6fW"ÖÖöFÂ"&öÆSÒ&F–Æör"&–ÖÖöFÃÒ'G'VR"&–ÖÆ&VÃÒ.ih~K»nKÊ‹é2#ãÆ'WGFöâG—SÒ&'WGFöâ"6Æ73Ò&ÖöFÂÖ6Æ÷6R"&–ÖÆ&VÃÒ.X[>™zÒ"6Æ–6³Ò'6†÷tf–ÆUG&ç6fW"ÒfÇ6R#ì9sÂö'WGFöããÆ†VFW#ãÇ7â6Æ73Ò&ÖöFÂÖ–6öâ#ãÄ–6öâæÖSÒ&föÆFW""§6—¦SÒ##B"óãÂ÷7ããÆF—cãÆƒ#îKÊ‹é>ih~K»cÂöƒ#ãÇî˜hºh‹ş™{Nh‰YûÈÎih~K»nKÉ®ˆz®XªKùŞZÙX‹Zûiky¨N(	ÎKˆ¾‹ÛÕÅf—'GVÂÄî(	Ş8#Â÷ãÂöF—cãÂö†VFW#ãÆF—b6Æ73Ò&fVGW&RÖÖöFÂÖ&öG’#ãÆ6–FR6Æ73Ò'&V6—–VçB×–6¶W"#ãÆƒ3îXù˜{¹“Âöƒ3ãÆ'WGFöâbÖf÷#Ò&ÖVÖ&W"–âf–ÆU&V6—–VçG2"¦¶W“Ò&ÖVÖ&W"çW6W"æ–B"¦6Æ73Ò'²6VÆV7FVC¢f–ÆU&V6—–VçBÓÓÒÖVÖ&W"çW6W"æ–BÒ"6Æ–6³Ò&f–ÆU&V6—–VçBÒÖVÖ&W"çW6W"æ–B#ãÆ#ç·²–æ—F–Ç2†ÖVÖ&W"çW6W"æF—7Æ•öæÖR’×ÓÂö#ãÇ7ããÇ7G&öæsç·²ÖVÖ&W"çW6W"æF—7Æ•öæÖR×ÓÂ÷7G&öæsãÇ6ÖÆÃç·²ÖVÖ&W%F‚†ÖVÖ&W"’æÆ&VÂ×Ò+r·²ÖVÖ&W%F‚†ÖVÖ&W"’æ—×ÓÂ÷6ÖÆÃãÂ÷7ããÆ“ãÂö“ãÂö'WGFöããÆF—bbÖ–cÒ"f–ÆU&V6—–VçG2æÆVæwF‚"6Æ73Ò'6ÖÆÂÖV×G’#î[Ù>X˜Şk*iÈYÊ{«şh‰YƒÂöF—cãÆ'WGFöâ6Æ73Ò&'WGFöâ&–Ö'’6†ö÷6RÖf–ÆRÖ'WGFöâ"¦F—6&ÆVCÒ"6VÆV7FVE&ööÔ6öææV7FVBÇÂf–ÆU&V6—–VçB"6Æ–6³Ò'6VæDf–ÆR#ãÄ–6öâæÖSÒ'WÆöB"§6—¦SÒ#r"óâ˜hºih~K»n[›nXù˜Âö'WGFöããÂö6–FSãÇ6V7F–öâ6Æ73Ò&6ö×7B×G&ç6fW'2#ãÆƒ3îKÊ‹é>K»¾XªÆVÓç·²7F—fUG&ç6fW'2æÆVæwF‚×ÓÂöVÓãÂöƒ3ãÆF—bbÖ–cÒ&7F—fUG&ç6fW'2æÆVæwF‚"6Æ73Ò'G&ç6fW"ÖÆ—7B#ãÆ'F–6ÆRbÖf÷#Ò&—FVÒ–â7F—fUG&ç6fW'2"¦¶W“Ò&—FVÒæ–B#ãÇ7â6Æ73Ò&f–ÆR×G—R#ãÄ–6öâ¦æÖSÒ&—FVÒç&V6—–VçEö–BÓÓÒ6æ6†÷CòæÖRæ–BòvF÷væÆöBr¢wWÆöBr"§6—¦SÒ##"óãÂ÷7ããÆF—b6Æ73Ò'G&ç6fW"ÖÖ–â#ãÆ†VFW#ãÇ7ããÇ7G&öæsç·²—FVÒæf–ÆUöæÖR×ÓÂ÷7G&öæsãÇ6ÖÆÃç·²f÷&ÖD'—FW2†—FVÒç6—¦R’×Ò+r·²G&ç6fW%7FGW2†—FVÒ’×ÓÂ÷6ÖÆÃãÂ÷7ããÆVÓç·²—FVÒæÆö6Ãòç7VVEö'—FW5÷W%÷6V6öæBòG¶f÷&ÖD'—FW2†—FVÒæÆö6Âç7VVEö'—FW5÷W%÷6V6öæB—Ò÷6¢f÷&ÖEF‚†—FVÒçG&ç7÷'E÷F‚’×ÓÂöVÓãÂö†VFW#ãÆF—b6Æ73Ò'&öw&W72#ãÆ’§7G–ÆSÒ'²v–GFƒ¢G¶f–ÆU&öw&W72†—FVÒ—ÒVÒ#ãÂö“ãÂöF—cãÂöF—cãÆF—b6Æ73Ò'G&ç6fW"Ö7F–öç2#ãÆ'WGFöâbÖ–cÒ&—FVÒæÆö6Ãòç7FGW2ÓÓÒwG&ç6fW'&–ærr"6Æ–6³Ò&f–ÆT7F–öâ‚wW6RrÂ—FVÒæ–B’#îi¨.XÃÂö'WGFöããÆ'WGFöâbÖ–cÒ%²wW6VBrÂvf–ÆVBuÒæ–æ6ÇVFW2†—FVÒæÆö6Ãòç7FGW2ÇÂrr’"6Æ–6³Ò&f–ÆT7F–öâ‚w&W7VÖRrÂ—FVÒæ–B’#î{º~{ºÓÂö'WGFöããÆ'WGFöâ6Æ73Ò'&VÖ÷fR"6Æ–6³Ò&f–ÆT7F–öâ‚v6æ6VÂrÂ—FVÒæ–B’#îXùnkhƒÂö'WGFöããÂöF—cãÂö'F–6ÆSãÂöF—cãÆF—bbÖVÇ6R6Æ73Ò'6ÖÆÂÖV×G’#îi¨.i{nk*iÈKÊ‹é>K»¾XªÂöF—cãÆFWF–Ç2bÖ–cÒ'G&ç6fW$†—7F÷'’æÆVæwF‚#ãÇ7VÖÖ'“îXènXû.Šë[Ù^ûÈ‡·²G&ç6fW$†—7F÷'’æÆVæwF‚×ŞûÈ“Â÷7VÖÖ'“ãÆF—b6Æ73Ò&†—7F÷'’ÖÆ—7B#ãÆ'F–6ÆRbÖf÷#Ò&—FVÒ–âG&ç6fW$†—7F÷'’ç6Æ–6RƒÂ‚’"¦¶W“Ò&—FVÒæ–B#ãÇ7â¦6Æ73Ò&—FVÒæÆö6Ãòç7FGW2ÇÂ—FVÒç7FGW2#ãÄ–6öâ¦æÖSÒ"†—FVÒæÆö6Ãòç7FGW2ÇÂ—FVÒç7FGW2’ÓÓÒv6ö×ÆWFVBròv6†V6²r¢vÆW'Br"§6—¦SÒ#b"óãÂ÷7ããÆF—cãÇ7G&öæsç·²—FVÒæf–ÆUöæÖR×ÓÂ÷7G&öæsãÇ6ÖÆÃç·²f÷&ÖD'—FW2†—FVÒç6—¦R’×Ò+r·²G&ç6fW%7FGW2†—FVÒ’×ÓÂ÷6ÖÆÃãÂöF—cãÂö'F–6ÆSãÂöF—cãÂöFWF–Ç3ãÂ÷6V7F–öããÂöF—cãÂ÷6V7F–öãàĞ¢ÂöF—càĞ¢ÂõG&ç6—F–öãàĞ Ğ¢ÅG&ç6—F–öâæÖSÒ&ÖöFÂ#àĞ¢ÆF—bbÖ–cÒ'6†÷ufö–6TF–ÆW""6Æ73Ò&ÖöFÂÖ&6¶G&÷"6Æ–6²ç6VÆcÒ'6†÷ufö–6TF–ÆW"ÒfÇ6R#àĞ¢Ç6V7F–öâ6Æ73Ò&ÖöFÂfVGW&RÖÖöFÂfö–6RÖF–ÆW""&öÆSÒ&F–Æör"&–ÖÖöFÃÒ'G'VR"&–ÖÆ&VÃÒ.Xù‹[~ŠúŞ™û>˜	®ŠùÒ#ãÆ'WGFöâG—SÒ&'WGFöâ"6Æ73Ò&ÖöFÂÖ6Æ÷6R"&–ÖÆ&VÃÒ.X[>™zÒ"6Æ–6³Ò'6†÷ufö–6TF–ÆW"ÒfÇ6R#ì9sÂö'WGFöããÆ†VFW#ãÇ7â6Æ73Ò&ÖöFÂÖ–6öâ#ãÄ–6öâæÖSÒ'†öæR"§6—¦SÒ##B"óãÂ÷7ããÆF—cãÆƒ#îŠúŞ™û>˜	®ŠùÓÂöƒ#ãÇî˜hºKˆKØŞh‰YXÙ^xºÎYÎXú¾ûÈÎh‰n˜hºZI®K«®Xù‹[~{êN{¸NŠúŞ™û>8#Â÷ãÂöF—cãÂö†VFW#ãÆF—b6Æ73Ò'fö–6R×&V6—–VçBÖw&–B#ãÆ'WGFöâbÖf÷#Ò&ÖVÖ&W"–âf–ÆU&V6—–VçG2"¦¶W“Ò&ÖVÖ&W"çW6W"æ–B"¦6Æ73Ò'²6VÆV7FVC¢fö–6U&V6—–VçG2æ–æ6ÇVFW2†ÖVÖ&W"çW6W"æ–B’Ò"6Æ–6³Ò'FövvÆUfö–6U&V6—–VçB†ÖVÖ&W"çW6W"æ–B’#ãÆ#ç·²–æ—F–Ç2†ÖVÖ&W"çW6W"æF—7Æ•öæÖR’×ÓÂö#ãÇ7ããÇ7G&öæsç·²ÖVÖ&W"çW6W"æF—7Æ•öæÖR×ÓÂ÷7G&öæsãÇ6ÖÆÃç·²ÖVÖ&W%F‚†ÖVÖ&W"’æÆ&VÂ×ÓÂ÷6ÖÆÃãÂ÷7ããÆ“ãÄ–6öâbÖ–cÒ'fö–6U&V6—–VçG2æ–æ6ÇVFW2†ÖVÖ&W"çW6W"æ–B’"æÖSÒ&6†V6²"§6—¦SÒ#2"óãÂö“ãÂö'WGFöããÂöF—cãÆF—bbÖ–cÒ"f–ÆU&V6—–VçG2æÆVæwF‚"6Æ73Ò'6ÖÆÂÖV×G’#î[Ù>X˜Şk*iÈXúşKº^YÎXú¾y¨NYÊ{«şh‰YƒÂöF—cãÆfö÷FW#ãÇ7ãî[{.˜hº’·²fö–6U&V6—–VçG2æÆVæwF‚×ÒK«£Â÷7ããÆ'WGFöâ6Æ73Ò&'WGFöâ&–Ö'’"¦F—6&ÆVCÒ"6VÆV7FVE&ööÔ6öææV7FVBÇÂfö–6U&V6—–VçG2æÆVæwF‚"6Æ–6³Ò&6ÆÅ6VÆV7FVDÖVÖ&W'2#ãÄ–6öâæÖSÒ'†öæR"§6—¦SÒ#r"óâ·²fö–6U&V6—–VçG2æÆVæwF‚âò~Xù‹[~{êN{¸NŠúŞ™û2r¢~YÎXú¾h‰Y‚r×ÓÂö'WGFöããÂöfö÷FW#ãÂ÷6V7F–öãàĞ¢ÂöF—càĞ¢ÂõG&ç6—F–öãàĞ Ğ¢ÅG&ç6—F–öâæÖSÒ&ÖöFÂ#àĞ¢ÆF—bbÖ–cÒ'fö–6Ræ7F—fRçfÇVR"6Æ73Ò'fö–6RÖ÷fW&Æ’#àĞ¢Ç6V7F–öâ6Æ73Ò'fö–6RÖF–Æör"&öÆSÒ&F–Æör"&–ÖÖöFÃÒ'G'VR"&–ÖÆ&VÃÒ.ŠúŞ™û>˜	®ŠùÒ#ãÆ†VFW#ãÆF—cãÄ–6öâæÖSÒ&Ö–2"§6—¦SÒ##""óãÆƒ#îŠúŞ™û>˜	®ŠùÓÂöƒ#ãÂöF—cãÇ7ããÆ“ãÂö“ç·²fö–6Rç7FGW4Æ&VÂçfÇVR×ÓÂ÷7ããÂö†VFW#ãÆF—b6Æ73Ò'fö–6R×W'6öâ#ãÆ"¦6Æ73Ò'²7V¶–æs¢fö–6Rç7FFRç7V¶–ærÒ#ç·²–æ—F–Ç2‡fö–6Rç7FFRçVW$æÖR’×ÓÂö#ãÆƒ3ç·²fö–6Rç7FFRçVW$æÖR×ÓÂöƒ3ãÇç·²fö–6Ræ6öææV7FVBçfÇVRòfö–6Rç7FFRæGW&F–öâ¢fö–6Rç7FGW4Æ&VÂçfÇVR×ÓÂ÷ãÂöF—cãÆF—b6Æ73Ò&FWf–6R×&÷r#ãÆÆ&VÃî›ªnXX¾š8ãÇ6VÆV7BbÖÖöFVÃÒ'fö–6Rç7FFRæÖ–7&÷†öæT”B"6†ævSÒ'fö–6Ræ6†ævTÖ–7&÷†öæR#ãÆ÷F–öâfÇVSÒ"#î{;¾{¹ş›¹ŠêN›ªnXX¾š8ãÂö÷F–öããÆ÷F–öâbÖf÷#Ò&FWf–6R–âfö–6RæÖ–7&÷†öæW2çfÇVR"¦¶W“Ò&FWf–6RæFWf–6T–B"§fÇVSÒ&FWf–6RæFWf–6T–B#ç·²FWf–6RæÆ&VÂÇÂ~›ªnXX¾š8îŠëîZHrr×ÓÂö÷F–öããÂ÷6VÆV7CãÂöÆ&VÃãÆÆ&VÃîhšÎZ;YšƒÇ6VÆV7BbÖÖöFVÃÒ'fö–6Rç7FFRç7V¶W$”B"6†ævSÒ'fö–6RæÇ•7V¶W"#ãÆ÷F–öâfÇVSÒ"#î{;¾{¹ş›¹ŠêNhšÎZ;YšƒÂö÷F–öããÆ÷F–öâbÖf÷#Ò&FWf–6R–âfö–6Rç7V¶W'2çfÇVR"¦¶W“Ò&FWf–6RæFWf–6T–B"§fÇVSÒ&FWf–6RæFWf–6T–B#ç·²FWf–6RæÆ&VÂÇÂ~hšÎZ;YšŠëîZHrr×ÓÂö÷F–öããÂ÷6VÆV7CãÂöÆ&VÃãÂöF—cãÆF—b6Æ73Ò'fö–6RÖ7F–öç2#ãÆ'WGFöâbÖ–cÒ'fö–6Ræ–æ6öÖ–ærçfÇVR"6Æ73Ò&66WBÖ6ÆÂ"F—FÆSÒ.hê^Y
+Â"&–ÖÆ&VÃÒ.hê^Y
+Â"6Æ–6³Ò'fö–6Ræ66WD6ÆÂ#ãÄ–6öâæÖSÒ'†öæR"§6—¦SÒ##2"óãÂö'WGFöããÆ'WGFöâbÖ–cÒ'fö–6Ræ–æ6öÖ–ærçfÇVR"6Æ73Ò&†æwW"F—FÆSÒ.h¹.{¹Ò"&–ÖÆ&VÃÒ.h¹.{¹Ò"6Æ–6³Ò'fö–6Rç&V¦V7D6ÆÂ#ãÄ–6öâæÖSÒ'†öæTöfb"§6—¦SÒ##2"óãÂö'WGFöããÇFV×ÆFRbÖVÇ6SãÆ'WGFöâ¦6Æ73Ò'²7F—fS¢fö–6Rç7FFRæ×WFVBÒ"§F—FÆSÒ'fö–6Rç7FFRæ×WFVBò~Xùnkh™Ù™û2r¢~™Ù™û2r"¦&–ÖÆ&VÃÒ'fö–6Rç7FFRæ×WFVBò~Xùnkh™Ù™û2r¢~™Ù™û2r"6Æ–6³Ò'fö–6RçFövvÆT×WFR#ãÄ–6öâ¦æÖSÒ'fö–6Rç7FFRæ×WFVBòvÖ–4öfbr¢vÖ–2r"§6—¦SÒ##""óãÂö'WGFöããÆ'WGFöâ6Æ73Ò&†æwW"F—FÆSÒ.hÈ.ijÒ"&–ÖÆ&VÃÒ.hÈ.ijÒ"6Æ–6³Ò'fö–6Ræ†æwW#ãÄ–6öâæÖSÒ'†öæTöfb"§6—¦SÒ##B"óãÂö'WGFöããÆ'WGFöâ¦6Æ73Ò'²7F—fS¢fö–6Rç7FFRç7V¶W$×WFVBÒ"§F—FÆSÒ'fö–6Rç7FFRç7V¶W$×WFVBò~h.ZHŞhšÎZ;Yš‚r¢~™Ù™û>hšÎZ;Yš‚r"¦&–ÖÆ&VÃÒ'fö–6Rç7FFRç7V¶W$×WFVBò~h.ZHŞhšÎZ;Yš‚r¢~™Ù™û>hšÎZ;Yš‚r"6Æ–6³Ò'fö–6RçFövvÆU7V¶W"#ãÄ–6öâæÖSÒ'föÇVÖR"§6—¦SÒ##""óãÂö'WGFöããÂ÷FV×ÆFSãÂöF—cãÆfö÷FW#ãÇ7ããÄ–6öâæÖSÒ'6†–VÆB"§6—¦SÒ#R"óâ›ªnXX¾š8îK¸^YÊiÊÎjÊ˜	®ŠùŞKŠŞKÛşyJƒÂ÷7ããÇ7G&öæsç·²fö–6Rç7FFRçVÆ—G’×ÓÂ÷7G&öæsãÂöfö÷FW#ãÆVF–ò§&VcÒ&&–æE&VÖ÷FTVF–ò"WF÷Æ“ãÂöVF–óãÂ÷6V7F–öãàĞ¢ÂöF—càĞ¢ÂõG&ç6—F–öãàĞ Ğ¢ÆF—bbÖ–cÒ'6†÷t7&VFR"6Æ73Ò&ÖöFÂÖ&6¶G&÷"6Æ–6²ç6VÆcÒ'6†÷t7&VFRÒfÇ6R#ãÆf÷&Ò6Æ73Ò&ÖöFÂ"&öÆSÒ&F–Æör"&–ÖÖöFÃÒ'G'VR"&–ÖÆ&VÆÆVF'“Ò&7&VFR×&ööÒ×F—FÆR"7V&Ö—Bç&WfVçCÒ&7&VFU&ööÒ#ãÆ'WGFöâG—SÒ&'WGFöâ"6Æ73Ò&ÖöFÂÖ6Æ÷6R"&–ÖÆ&VÃÒ.X[>™zÒ"6Æ–6³Ò'6†÷t7&VFRÒfÇ6R#ì9sÂö'WGFöããÇ7â6Æ73Ò&ÖöFÂÖ–6öâ#ãÄ–6öâæÖSÒ'ÇW2"§6—¦SÒ##R"óãÂ÷7ããÆƒ"–CÒ&7&VFR×&ööÒ×F—FÆR#îX‰¾[»®ikh‹ş™{CÂöƒ#ãÇîh‹ş™{NX‰¾[»®YîKÉ®yIşh‰‚KØŞ˜(Šû~z8#Â÷ãÆÆ&VÃîh‹ş™{NYŞz{Æ–çWBbÖÖöFVÃÒ'&ööÔæÖR"Ö†ÆVæwFƒÒ#C‚"WFöfö7W2Æ6V†öÆFW#Ò.Kè¾Zh.ûÉ®YiÊ¾ˆNiË¢#ãÂöÆ&VÃãÆ'WGFöâ6Æ73Ò&'WGFöâ&–Ö'’"¦F—6&ÆVCÒ&'W7’ÇÂ&ööÔæÖRçG&–Ò‚’#ç·²'W7’ò~jÚ>YÊX‰¾[»®(
+br¢~X‰¾[»®h‹ş™{Br×ÓÂö'WGFöããÂöf÷&ÓãÂöF—càĞ¢ÆF—bbÖ–cÒ'6†÷t¦ö–â"6Æ73Ò&ÖöFÂÖ&6¶G&÷"6Æ–6²ç6VÆcÒ'6†÷t¦ö–âÒfÇ6R#ãÆf÷&Ò6Æ73Ò&ÖöFÂ"&öÆSÒ&F–Æör"&–ÖÖöFÃÒ'G'VR"&–ÖÆ&VÆÆVF'“Ò&¦ö–â×&ööÒ×F—FÆR"7V&Ö—Bç&WfVçCÒ&¦ö–å&ööÒ#ãÆ'WGFöâG—SÒ&'WGFöâ"6Æ73Ò&ÖöFÂÖ6Æ÷6R"&–ÖÆ&VÃÒ.X[>™zÒ"6Æ–6³Ò'6†÷t¦ö–âÒfÇ6R#ì9sÂö'WGFöããÇ7â6Æ73Ò&ÖöFÂÖ–6öâ#ãÄ–6öâæÖSÒ'&ööÒ"§6—¦SÒ##R"óãÂ÷7ããÆƒ"–CÒ&¦ö–â×&ööÒ×F—FÆR#îXªXZ^h‹ş™{CÂöƒ#ãÇî‹é>XZ^iÈ¾Xø¾XˆnKª¾y¨B‚KØŞ˜(Šû~z8#Â÷ãÆÆ&VÃî˜(Šû~zÆ–çWBbÖÖöFVÃÒ&–çf—FT6öFR"Ö†ÆVæwFƒÒ#‚"WFöfö7W2WFö6—FÆ—¦SÒ&6†&7FW'2"7VÆÆ6†V6³Ò&fÇ6R"Æ6V†öÆFW#Ò$$4C#3CR#ãÂöÆ&VÃãÆ'WGFöâ6Æ73Ò&'WGFöâ&–Ö'’"¦F—6&ÆVCÒ&'W7’ÇÂ–çf—FT6öFRçG&–Ò‚’æÆVæwF‚ÓÒ‚#ç·²'W7’ò~jÚ>YÊXªXZ^(
+br¢~zîŠêNXªXZRr×ÓÂö'WGFöããÂöf÷&ÓãÂöF—càĞ¢ÆF—bbÖ–cÒ'6†÷t–çf—FR"6Æ73Ò&ÖöFÂÖ&6¶G&÷"6Æ–6²ç6VÆcÒ'6†÷t–çf—FRÒfÇ6R#ãÇ6V7F–öâ6Æ73Ò&ÖöFÂ"&öÆSÒ&F–Æör"&–ÖÖöFÃÒ'G'VR"&–ÖÆ&VÆÆVF'“Ò&–çf—FRÖg&–VæB×F—FÆR#ãÆ'WGFöâG—SÒ&'WGFöâ"6Æ73Ò&ÖöFÂÖ6Æ÷6R"&–ÖÆ&VÃÒ.X[>™zÒ"6Æ–6³Ò'6†÷t–çf—FRÒfÇ6R#ì9sÂö'WGFöããÇ7â6Æ73Ò&ÖöFÂÖ–6öâ#ãÄ–6öâæÖSÒ'W6W'2"§6—¦SÒ##R"óãÂ÷7ããÆƒ"–CÒ&–çf—FRÖg&–VæB×F—FÆR#î˜(Šû~Z[ŞXø³Âöƒ#ãÇîZ[ŞXø¾[ny»Nhê^XªXZ^(	Ç·²6VÆV7FVE&ööÓòææÖR×Ş(	Ş8#Â÷ãÆF—bbÖ–cÒ&–çf—FT6æF–FFW2æÆVæwF‚"6Æ73Ò&–çf—FRÖÆ—7B#ãÆ'WGFöâbÖf÷#Ò&g&–VæB–â–çf—FT6æF–FFW2"¦¶W“Ò&g&–VæBæ–B"¦F—6&ÆVCÒ&'W7’"6Æ–6³Ò&–çf—FTg&–VæB†g&–VæBæ–B’#ãÆ#ç·²–æ—F–Ç2†g&–VæBæF—7Æ•öæÖR’×ÓÂö#ãÇ7ããÇ7G&öæsç·²g&–VæBæF—7Æ•öæÖR×ÓÂ÷7G&öæsãÇ6ÖÆÃç·²g&–VæBæöæÆ–æRò~YÊ{«òr¢~zk¾{«òr×ÓÂ÷6ÖÆÃãÂ÷7ããÆVÓî˜(ŠûsÂöVÓãÂö'WGFöããÂöF—cãÆF—bbÖVÇ6R6Æ73Ò'6ÖÆÂÖV×G’#îk*iÈXúş˜(Šû~y¨NZ[ŞXø³ÂöF—cãÂ÷6V7F–öããÂöF—càĞ Ğ¢ÅG&ç6—F–öâæÖSÒ'Fö7B#ãÆF—bbÖ–cÒ'Fö7DÖW76vR"6Æ73Ò'Fö7B"¦6Æ73Ò'²W'&÷#¢Fö7DW'&÷"Ò"§&öÆSÒ'Fö7DW'&÷"òvÆW'Br¢w7FGW2r"&–ÖÆ—fSÒ'öÆ—FR#ãÄ–6öâ¦æÖSÒ'Fö7DW'&÷"òvÆW'Br¢v6†V6²r"§6—¦SÒ#r"óãÇ7ãç·²Fö7DÖW76vR×ÓÂ÷7ããÂöF—cãÂõG&ç6—F–öãàĞ¢ÂöF—càĞ£Â÷FV×ÆFSàĞ

@@ -66,6 +66,7 @@ services:
       - /app/relay-server
       - -listen=:3479
       - -http-listen=:8081
+      - -region=${VIRTUAL_LAN_RELAY_REGION:-default}
       - -ticket-ttl=${VIRTUAL_LAN_TICKET_TTL:-10m}
       - -ticket-introspection-url=http://coordinator:8080/v1/tickets/introspect
       - -bandwidth-rate=${VIRTUAL_LAN_RELAY_RATE:-33554432}

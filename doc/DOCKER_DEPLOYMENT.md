@@ -109,7 +109,19 @@ Coordinator 和 Relay 应为 `healthy`，STUN 与 Relay 日志应分别显示监
 
 ### 使用 1Panel/OpenResty（已占用 80/443）
 
-如果服务器已有 1Panel OpenResty，继续使用现有的 Compose 覆盖文件停用 Caddy。Relay 容器会把 WSS 内部端口映射到宿主机回环地址 `127.0.0.1:18081`。在站点 `server {}` 已包含的 `proxy/*.conf` 中加入一个不与现有 `location ^~ /` 冲突的精确路径：
+如果服务器已有 1Panel OpenResty，使用仓库内的 `compose.openresty.yml` 覆盖文件，不要启动 Caddy。该覆盖文件把 Coordinator 和 Relay HTTP 端口仅发布到宿主机回环地址，同时保留 Coordinator 到 Relay 的 Docker 内网通信：
+
+```bash
+docker compose -f compose.yml -f compose.openresty.yml up -d --build coordinator stun relay
+```
+
+启用 QUIC 时同时叠加证书覆盖文件：
+
+```bash
+docker compose -f compose.yml -f compose.openresty.yml -f compose.quic.yml up -d --build coordinator stun relay
+```
+
+Relay 容器会把 WSS 内部端口映射到宿主机回环地址 `127.0.0.1:18081`。在站点 `server {}` 已包含的 `proxy/*.conf` 中加入一个不与现有 `location ^~ /` 冲突的精确路径：
 
 ```nginx
 location = /v1/relay {
@@ -135,6 +147,8 @@ curl http://127.0.0.1:18081/healthz
 ```
 
 Cloudflare 橙云可以代理这条 WSS 443 连接；`node.shuan.space` 的 STUN/UDP Relay 记录仍应保持“仅 DNS”。
+
+如果 QUIC 与 OpenResty 共用 Certbot 证书，续期部署钩子必须在证书更新后复制/更新容器实际挂载的证书文件、校验并重载 OpenResty，再强制重建 Relay 容器。只执行 `certbot renew` 而不重建 Relay，现有 QUIC 进程仍会继续使用启动时加载的旧证书。
 
 ## 4. 客户端地址
 

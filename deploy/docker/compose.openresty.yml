@@ -1,0 +1,7 @@
+services:
+  coordinator:
+    networks:
+      - backend
+      - edge
+    ports:
+      - "127.0.0.1:${VIRTUAL_LAN_COORDINATOR_HTTP_PORT:-18080}:8080/tcp"

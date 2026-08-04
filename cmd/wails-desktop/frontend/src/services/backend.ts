@@ -76,8 +76,8 @@ const previewState: BootstrapState = {
   setup_required: false,
   config: {
     coordinator_url: 'https://shuan.space',
-    stun: '38.76.183.75:3478,stun.l.google.com:19302',
-    relay: '38.76.183.75:3479,wss://shuan.space/v1/relay',
+    stun: 'node.shuan.space:3478,stun.l.google.com:19302,global.stun.twilio.com:3478',
+    relay: 'udp://node.shuan.space:3479?id=server-103-udp&region=primary,quic://node.shuan.space:3480?id=server-103-quic&region=primary,wss://shuan.space/v1/relay?id=server-103-wss&region=primary',
     username: 'player_one',
     display_name: 'player_one',
     tun_name: 'VirtualLAN',
